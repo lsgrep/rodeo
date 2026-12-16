@@ -48,11 +48,22 @@ function QuickStart() {
   );
 }
 
-export function HomePage({ mode = 'local' }: { mode?: 'local' | 'public' }) {
+export function HomePage({ mode = 'local', children }: { mode?: 'local' | 'public'; children?: React.ReactNode }) {
   const local = mode === 'local';
   useEffect(() => {
     document.title = 'Rodeo — A local workspace for coding agents';
   }, []);
+
+  const intro = (
+    <>
+      <h1>Run coding agents<br />in <span>one workspace.</span></h1>
+      <p className="home-lead">
+        Use Claude Code, Codex, and Antigravity side by side.
+        Compare diffs and resume sessions across Git worktrees.
+      </p>
+      {local ? <Workspace /> : <QuickStart />}
+    </>
+  );
 
   return (
     <div className="home-shell">
@@ -68,13 +79,9 @@ export function HomePage({ mode = 'local' }: { mode?: 'local' | 'public' }) {
         </div>
       </header>
 
-      <main className="home-hero">
-        <h1>Run coding agents<br />in <span>one workspace.</span></h1>
-        <p className="home-lead">
-          Use Claude Code, Codex, and Antigravity side by side.
-          Compare diffs and resume sessions across Git worktrees.
-        </p>
-        {local ? <Workspace /> : <QuickStart />}
+      <main className={children ? 'home-showcase' : 'home-hero'}>
+        {children ? <div className="home-hero">{intro}</div> : intro}
+        {children}
       </main>
 
       <footer className="home-footer">

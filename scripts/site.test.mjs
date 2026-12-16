@@ -36,3 +36,21 @@ test('the static site restores appearance before styling and ships every theme a
     assert.deepEqual(readFileSync('dist/site' + path), readFileSync('apps/web/public' + path), path);
   }
 });
+
+test('the public tour ships its self-hosted videos and poster', () => {
+  assert.match(read('_headers'), /media-src 'self'/);
+  const clips = [...html.matchAll(/data-video="([^"]+)"/g)].map(match => match[1]);
+  assert.equal(new Set(clips).size, 3);
+  assert.ok(html.includes('src="' + clips[0] + '"'));
+  for (const path of [...clips, '/demos/preview.jpg']) {
+    assert.ok(readFileSync('dist/site' + path).length > 0);
+  }
+});
+
+test('workflow examples are available without JavaScript on the public homepage', () => {
+  for (const name of ['Session search', 'Agent handoffs', 'Automatic pipelines', 'Routines', 'Saved checks', 'System Upgrades']) {
+    assert.ok(html.includes(name + '</h3>'));
+  }
+  assert.equal(html.match(/<details>/g)?.length, 6);
+  assert.match(html, /@run.*@pipeline/);
+});

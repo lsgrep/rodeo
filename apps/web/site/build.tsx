@@ -1,4 +1,6 @@
+import { Features } from './Features';
 import React from 'react';
+import { Tour } from './Tour';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { copyFile, cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
@@ -31,7 +33,7 @@ const assets = Object.fromEntries(Object.entries(metafile.outputs)
 
 function Page({ missing = false }) {
   const title = missing ? 'Page not found · Rodeo' : 'Rodeo — A local workspace for coding agents';
-  const description = 'Run Claude Code, Codex, and Antigravity from a local dashboard. Compare changes in Git worktrees, review diffs, and schedule recurring tasks.';
+  const description = 'Run Claude Code, Codex, and Antigravity from a local dashboard. Search sessions, share context between agents, generate pipelines, and schedule recurring tasks.';
   return (
     <html lang="en" data-theme={defaultTheme} data-font={defaultFont}>
       <head>
@@ -56,7 +58,7 @@ function Page({ missing = false }) {
           </main>
         ) : (
           <>
-            <HomePage mode="public" />
+            <HomePage mode="public"><Tour /><Features /></HomePage>
             <script defer src={assets['appearance.tsx']} />
           </>
         )}
@@ -65,6 +67,7 @@ function Page({ missing = false }) {
   );
 }
 
+await cp(join(root, 'demos'), join(out, 'demos'), { recursive: true });
 await cp(join(root, '../public/fonts'), join(out, 'fonts'), { recursive: true });
 await copyFile(join(root, '../public/rodeo.svg'), join(out, 'rodeo.svg'));
 await copyFile(join(root, '../src/ridgeline.svg'), join(out, 'ridgeline.svg'));
