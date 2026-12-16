@@ -11,7 +11,7 @@ test('the public homepage offers the documented npm command and keeps the dashbo
   assert.ok(command);
   assert.ok(html.includes(`<code id="commands">${command}</code>`));
   assert.doesNotMatch(html, /href="(?:\/arena|\/api\/|http:\/\/127\.0\.0\.1)/);
-  assert.match(read('_headers'), /connect-src 'none'/);
+
 });
 
 test('the static site restores appearance before styling and ships every theme and font', () => {
@@ -53,4 +53,18 @@ test('workflow examples are available without JavaScript on the public homepage'
   }
   assert.equal(html.match(/<details>/g)?.length, 6);
   assert.match(html, /@run.*@pipeline/);
+});
+
+test('the public site initializes analytics and loads one async GTM container', () => {
+  const tag = 'https://www.googletagmanager.com/gtm.js?id=GTM-TXQ3KMBC';
+  for (const page of [html, read('404.html')]) {
+    const init = page.match(/src="\/(init-\w+\.js)"/)[1];
+    assert.match(read(init), /dataLayer/);
+    assert.match(read(init), /gtag\("js",new Date/);
+    assert.equal(page.split(tag).length, 2);
+    assert.match(page.match(/<script[^>]+gtm\.js[^>]+>/)[0], / async/);
+  }
+  const headers = read('_headers');
+  assert.ok(headers.includes("script-src 'self' https://www.googletagmanager.com;"));
+  assert.match(headers, /connect-src [^;]*google-analytics\.com/);
 });

@@ -46,6 +46,7 @@ function Page({ missing = false }) {
         {!missing && <link rel="canonical" href="https://rdo.run/" />}
         <link rel="icon" type="image/svg+xml" href="/rodeo.svg" />
         <script src={assets['init.ts']} />
+        <script async src="https://www.googletagmanager.com/gtm.js?id=GTM-TXQ3KMBC" />
         <link rel="stylesheet" href={assets['site.css']} />
       </head>
       <body>
