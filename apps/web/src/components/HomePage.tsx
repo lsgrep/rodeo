@@ -1,133 +1,90 @@
-import React, { useEffect, useState } from 'react';
-import type { DashboardSnapshot } from '@rodeo/protocol';
-import { HomeLayout } from './HomeLayout';
+import React, { useEffect } from 'react';
+import { Copy, Github, Terminal } from 'lucide-react';
+import { version } from '../../package.json';
 import { arenaHref, navigateSpa, shouldInterceptNavigation } from '../routing';
 import { RodeoIcon } from './Icons';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
-const workspaceLinks = [
-  ['projects', 'Projects', '#projects'],
-  ['runs', 'Runs', '#runs'],
-  ['routines', 'Routines', '#routines'],
-  ['savedChecks', 'Saved checks', '#checks'],
-] as const;
+const repo = 'https://github.com/lsgrep/rodeo';
+const shortcuts = ['Inbox', 'Runs', 'Pipelines', 'Routines'] as const;
 
-type Counts = Record<typeof workspaceLinks[number][0], number>;
+function Workspace() {
+  function open(event: React.MouseEvent<HTMLAnchorElement>) {
+    if (!shouldInterceptNavigation(event)) return;
+    event.preventDefault();
+    navigateSpa(event.currentTarget.href);
+  }
 
-function ArenaLink({
-  hash = '',
-  className,
-  children,
-}: {
-  hash?: string;
-  className?: string;
-  children: React.ReactNode;
-}) {
-  const href = arenaHref(hash);
   return (
-    <a
-      href={href}
-      className={className}
-      onClick={(e) => {
-        if (!shouldInterceptNavigation(e)) return;
-        e.preventDefault();
-        navigateSpa(href);
-      }}
-    >
-      {children}
-    </a>
+    <>
+      <a className="home-enter" href={arenaHref()} onClick={open}>
+        Enter Arena <RodeoIcon name="arrowRight" size={17} />
+      </a>
+      <nav className="home-links" aria-label="Workspace">
+        {shortcuts.map(label => (
+          <a key={label} href={arenaHref(label.toLowerCase())} onClick={open}>{label}</a>
+        ))}
+      </nav>
+    </>
   );
 }
 
-export function HomePage() {
-  const [counts, setCounts] = useState<Counts | 'unavailable' | null>(null);
+function QuickStart() {
+  return (
+    <>
+      <div className="home-command">
+        <Terminal size={18} aria-hidden="true" />
+        <code id="commands">npx rdo.run start</code>
+        <button id="copy" hidden type="button" aria-label="Copy start command">
+          <Copy size={15} aria-hidden="true" />
+          <span role="status">Copy</span>
+        </button>
+      </div>
+      <p className="home-hint">
+        Run in your project folder with Node.js 24+.{' '}
+        <a href={repo + '#quick-start'}>Setup guide</a>
+      </p>
+    </>
+  );
+}
 
+export function HomePage({ mode = 'local' }: { mode?: 'local' | 'public' }) {
+  const local = mode === 'local';
   useEffect(() => {
-    document.title = 'Rodeo — Local coding workspace';
-    const controller = new AbortController();
-    fetch('/api/snapshot', { signal: controller.signal })
-      .then((res): Promise<DashboardSnapshot> => {
-        if (!res.ok) throw new Error(res.statusText);
-        return res.json();
-      })
-      .then((snap) => setCounts({
-        projects: snap.projects.length,
-        runs: snap.runsTotal ?? snap.runs.length,
-        routines: snap.routines.length,
-        savedChecks: snap.savedChecks.length,
-      }))
-      .catch(() => {
-        if (!controller.signal.aborted) setCounts('unavailable');
-      });
-    return () => controller.abort();
-  }, []);
-
-  // Scroll to section anchor inside .home-shell when hash changes
-  useEffect(() => {
-    const scrollToHash = () => {
-      const id = window.location.hash.replace(/^#/, '');
-      if (!id) return;
-      const el = document.getElementById(id);
-      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    };
-    scrollToHash();
-    window.addEventListener('hashchange', scrollToHash);
-    return () => window.removeEventListener('hashchange', scrollToHash);
+    document.title = 'Rodeo — A local workspace for coding agents';
   }, []);
 
   return (
-    <HomeLayout
-      headerActions={
-        <>
-          <ThemeSwitcher />
-          <ArenaLink className="home-btn home-btn-primary">
-            <span>Enter Arena</span>
-            <RodeoIcon name="arrowRight" size={14} />
-          </ArenaLink>
-        </>
-      }
-      actions={
-        <>
-          <ArenaLink className="home-btn home-btn-primary home-btn-lg" hash="#inbox">
-            Open Inbox
-            <RodeoIcon name="arrowRight" size={15} />
-          </ArenaLink>
-          <ArenaLink className="home-btn home-btn-secondary home-btn-lg" hash="#system">
-            Agent settings
-          </ArenaLink>
-        </>
-      }
-      panel={
-        <section className="home-workspace" aria-labelledby="workspace-title">
-          <h2 id="workspace-title">Local workspace</h2>
-          {(!counts || counts === 'unavailable') && (
-            <p role="status">{counts ? 'Could not load workspace counts.' : 'Loading workspace…'}</p>
-          )}
-          {workspaceLinks.map(([key, label, hash]) => (
-            <ArenaLink key={key} hash={hash} className="home-workspace-row">
-              <span>{label}</span>
-              {counts && counts !== 'unavailable' && <strong>{counts[key].toLocaleString()}</strong>}
-              <RodeoIcon name="arrowRight" size={14} />
-            </ArenaLink>
-          ))}
-        </section>
-      }
-      featureLink={(item) => (
-        <ArenaLink hash={item.arenaHash} className="home-inline-link">
-          <span>{item.linkLabel}</span>
-          <RodeoIcon name="arrowRight" size={13} />
-        </ArenaLink>
-      )}
-      overview={<ArenaLink hash="#system" className="home-inline-link">Overview</ArenaLink>}
-      footerLinks={
-        <>
-          <ArenaLink>Arena</ArenaLink>
-          <ArenaLink hash="#routines">Routines</ArenaLink>
-          <ArenaLink hash="#runs">Runs</ArenaLink>
-          <ArenaLink hash="#search">History Search</ArenaLink>
-          <ArenaLink hash="#system">System</ArenaLink>
-        </>
-      }
-    />
+    <div className="home-shell">
+      <header className="home-header">
+        <a href="/" className="home-brand">
+          <RodeoIcon name="rodeoMark" size={28} /> Rodeo
+        </a>
+        <div className="home-actions">
+          {local ? <ThemeSwitcher /> : <div id="appearance" />}
+          <a className="home-github" href={repo} aria-label="GitHub">
+            <Github size={16} aria-hidden="true" /><span>GitHub</span>
+          </a>
+        </div>
+      </header>
+
+      <main className="home-hero">
+        <h1>Run coding agents<br />in <span>one workspace.</span></h1>
+        <p className="home-lead">
+          Use Claude Code, Codex, and Antigravity side by side.
+          Compare diffs and resume sessions across Git worktrees.
+        </p>
+        {local ? <Workspace /> : <QuickStart />}
+      </main>
+
+      <footer className="home-footer">
+        <span>Rodeo v{version}</span>
+        <nav className="home-links" aria-label="Resources">
+          <a href={repo + '/blob/main/docs/usage.md'}>User guide</a>
+          <a href="https://www.npmjs.com/package/rdo.run">npm</a>
+          <a href={repo + '/issues'}>Issues</a>
+        </nav>
+      </footer>
+    </div>
   );
 }

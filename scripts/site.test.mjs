@@ -15,13 +15,18 @@ test('the public homepage offers the documented npm command and keeps the dashbo
 });
 
 test('the static site restores appearance before styling and ships every theme and font', () => {
-  assert.match(html, /src="\/init\.js".*href="\/site\.css"/s);
-  assert.match(html, /id="appearance".*src="\/appearance\.js"/s);
-  const css = read('site.css');
-  const controls = read('appearance.js');
+  assert.match(html, /data-theme="daylight" data-font="geist"/);
+  const init = html.match(/src="\/(init-\w+\.js)".*href="\/(site-\w+\.css)"/s);
+  const appearance = html.match(/id="appearance".*src="\/(appearance-\w+\.js)"/s);
+  assert.ok(init && appearance);
+  assert.match(read(init[1]), /rodeo\.theme/);
+  const css = read(init[2]);
+  const controls = read(appearance[1]);
+  assert.doesNotMatch(css, /@import/);
+  assert.match(css, /\.appearance-portal\{[^}]*z-index:\s*[1-9]/);
   for (const [kind, options] of [['theme', themes], ['font', fonts]]) {
     for (const { id, name } of options) {
-      assert.ok(css.includes(`[data-${kind}="${id}"]`), id);
+      assert.ok(css.includes(`[data-${kind}=${id}]`) || css.includes(`[data-${kind}="${id}"]`), id);
       assert.ok(controls.includes(name), name);
     }
   }

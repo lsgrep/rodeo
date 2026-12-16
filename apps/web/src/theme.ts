@@ -17,7 +17,7 @@ export const themes = [
 
 export type ThemeId = (typeof themes)[number]['id'];
 export const themeKey = 'rodeo.theme';
-export const defaultTheme: ThemeId = 'midnight';
+export const defaultTheme: ThemeId = 'daylight';
 
 export function themeById(id?: string | null) {
   return themes.find((theme) => theme.id === id);
@@ -58,13 +58,14 @@ export const fonts = [
 
 export type FontId = (typeof fonts)[number]['id'];
 export const fontKey = 'rodeo.font';
+export const defaultFont: FontId = 'geist';
 
 export function storedFont(): FontId {
   try {
     const saved = window.localStorage.getItem(fontKey);
-    return fonts.find((font) => font.id === saved)?.id ?? fonts[0].id;
+    return fonts.find((font) => font.id === saved)?.id ?? defaultFont;
   } catch {
-    return fonts[0].id;
+    return defaultFont;
   }
 }
 

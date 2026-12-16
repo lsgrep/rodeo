@@ -275,6 +275,8 @@
 }
 
 .appearance-controls { display: flex; gap: 5px; }
+/* Both menus render under body, outside the page's stacking context. */
+.appearance-portal { position: relative; z-index: 1000; }
 .theme-trigger, .font-trigger {
   display: inline-flex;
   align-items: center;

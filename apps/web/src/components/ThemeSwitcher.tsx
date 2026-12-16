@@ -97,8 +97,8 @@ function AppearanceMenu<Id extends string>({
       >
         {isTheme ? <><span aria-hidden="true" className="theme-wheel" />Theme</> : 'Aa'}
       </Menu.Trigger>
-      <Menu.Portal>
-        <Menu.Positioner className="ui-positioner" align="end" sideOffset={9} collisionPadding={10}>
+      <Menu.Portal className="appearance-portal">
+        <Menu.Positioner positionMethod="fixed" align="end" sideOffset={9} collisionPadding={10}>
           <Menu.Popup className="theme-picker" aria-label={heading}>
             <header>{heading}</header>
             <Menu.RadioGroup
@@ -109,12 +109,12 @@ function AppearanceMenu<Id extends string>({
               {isTheme ? (
                 <>
                   <Menu.Group>
-                    <Menu.GroupLabel className="theme-group-label">Dark</Menu.GroupLabel>
-                    {options.filter((option) => !option.light).map(renderItem)}
-                  </Menu.Group>
-                  <Menu.Group>
                     <Menu.GroupLabel className="theme-group-label">Light</Menu.GroupLabel>
                     {options.filter((option) => option.light).map(renderItem)}
+                  </Menu.Group>
+                  <Menu.Group>
+                    <Menu.GroupLabel className="theme-group-label">Dark</Menu.GroupLabel>
+                    {options.filter((option) => !option.light).map(renderItem)}
                   </Menu.Group>
                 </>
               ) : (

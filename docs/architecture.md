@@ -35,7 +35,7 @@ Open [Vite on port 5173](http://127.0.0.1:5173/arena). Its [proxy](../apps/web/v
 
 ## Public website
 
-The [public site](https://rdo.run/) shares the dashboard’s homepage layout, themes, and fonts. Its [static build](../apps/web/site/build.tsx) renders the page and bundles the appearance controls. The dashboard and session host run locally. The `npx rdo.run start` command installs the CLI from npm.
+The [public site](https://rdo.run/) and local app render the same [homepage](../apps/web/src/components/HomePage.tsx). The [static build](../apps/web/site/build.tsx) shows the `npx rdo.run start` command. The local app links directly to Arena. Both default to Soft Daylight and Geist Mono and respect saved preferences.
 
 To update production from a checkout with dependencies installed and Wrangler signed in, run
 

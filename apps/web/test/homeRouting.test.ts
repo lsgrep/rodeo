@@ -3,7 +3,6 @@ import { test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { HomePage } from '../src/components/HomePage.tsx';
-import { CORE_CAPABILITIES } from '../src/homeCatalog.ts';
 import {
   arenaHref,
   isArenaPathname,
@@ -70,16 +69,27 @@ test('SPA click interception respects modifier keys and non-primary mouse button
   assert.equal(shouldInterceptNavigation({ button: 0, defaultPrevented: true }), false);
 });
 
-test('HomePage renders core capabilities and /arena entrypoints without monetization surfaces', () => {
-  assert.ok(CORE_CAPABILITIES.length >= 6);
-  const html = renderToStaticMarkup(React.createElement(HomePage));
-  assert.match(html, /href="\/arena"/);
-  assert.doesNotMatch(html, /#goals|#problems|Investigations|Apple (?:Container )?VM/);
-  assert.match(html, /href="\/arena#pipelines"/);
-  assert.match(html, /href="\/arena#runs"/);
-  assert.match(html, /Enter Arena/);
-  assert.match(html, /Local workspace/);
-  assert.match(html, /Loading workspace/);
-  assert.doesNotMatch(html, /home-stage|@rodeo\/cli@latest|42\/42/);
-  assert.doesNotMatch(html, /Pricing|Add-on|Pro Builder|License Key|\$\d/);
+test('both homepages share the same introduction and offer the right action', () => {
+  const local = renderToStaticMarkup(React.createElement(HomePage));
+  const site = renderToStaticMarkup(React.createElement(HomePage, { mode: 'public' }));
+  const intro = /<h1>.*?<\/h1><p class="home-lead">.*?<\/p>/;
+  assert.match(local, intro);
+  assert.equal(local.match(intro)?.[0], site.match(intro)?.[0]);
+  for (const html of [local, site]) {
+    assert.match(html, /href="https:\/\/github.com\/lsgrep\/rodeo"/);
+    assert.doesNotMatch(html, /#goals|#problems|Investigations|Apple (?:Container )?VM/);
+    assert.doesNotMatch(html, /home-stage|@rodeo\/cli@latest|42\/42/);
+    assert.doesNotMatch(html, /Pricing|Add-on|Pro Builder|License Key|\$\d/);
+    assert.doesNotMatch(html, /Loading workspace|home-core-card|home-faq/);
+  }
+  assert.match(local, /href="\/arena"/);
+  assert.match(local, /Enter Arena/);
+  for (const hash of ['inbox', 'runs', 'pipelines', 'routines']) {
+    assert.ok(local.includes('href="/arena#' + hash + '"'));
+  }
+  assert.match(local, /Theme, currently Soft Daylight/);
+  assert.match(local, /Interface font, currently Geist Mono/);
+  assert.doesNotMatch(local, /npx rdo\.run/);
+  assert.match(site, /npx rdo\.run start/);
+  assert.doesNotMatch(site, /href="\/arena/);
 });

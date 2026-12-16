@@ -1,105 +1,20 @@
+@import '../src/themes.css';
+@import '../src/fonts.css';
+@import '../src/home.css';
+
 :root {
   --ridge: url('/ridgeline.svg');
-  --radius: 11px;
-  --radius-sm: 8px;
-  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   background: var(--bg-canvas);
   color: var(--text-primary);
   font: 14px/1.55 var(--font-mono);
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
-code, pre, button { font: inherit; }
+code, button { font: inherit; }
 button { cursor: pointer; }
-.ui-positioner { z-index: 1000; }
 #appearance { min-width: 108px; }
-.appearance-controls { justify-content: flex-end; }
-.appearance-controls button { height: 36px; }
-.font-trigger { width: 36px; }
-.home-shell { height: auto; overflow: visible; }
-.home-section, #top { scroll-margin-top: 60px; }
-.home-hero-grid > * { min-width: 0; }
-.home-cta-row { margin-bottom: 0; }
-.home-lead { font-size: 15px; }
-.home-core-card p, .home-faq-item p { font-size: 13.5px; }
-.home-faq-item h3, .home-core-card h3 { font-size: 16px; }
 .rodeo-mark {
   display: inline-block;
   background: currentColor;
   mask: url('/rodeo.svg') center / contain no-repeat;
-}
-.version-chip {
-  padding: 2px 6px;
-  font-size: 11px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  color: var(--text-secondary);
-}
-
-.install {
-  padding: 0;
-  border-color: var(--border-strong);
-  box-shadow: var(--highlight-top), 0 18px 44px var(--shadow);
-  overflow: hidden;
-}
-.install-head, .install h2, #copy:not([hidden]) {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.install-head {
-  justify-content: space-between;
-  padding: 12px 20px;
-  min-height: 56px;
-}
-.install h2 { margin: 0; font-size: 14px; }
-.install h2 svg, .install p code { color: var(--accent-bright); }
-#copy {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 5px 10px;
-  background: var(--bg-surface);
-  color: var(--text-primary);
-  cursor: pointer;
-  font-size: 12px;
-}
-#copy:hover { background: var(--bg-surface-hover); }
-.install pre {
-  border-block: 1px solid var(--border);
-  background: var(--bg-input);
-  padding: 18px 20px;
-  font-size: 14px;
-  line-height: 1.95;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.install p {
-  margin: 0;
-  padding: 15px 20px;
-  color: var(--text-secondary);
-  line-height: 1.7;
-  font-size: 12.5px;
-}
-.install p + p { padding-top: 0; }
-
-@media (min-width: 681px) and (max-width: 980px) {
-  .home-core-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-}
-
-@media (max-width: 620px) {
-  .home-shell::before { opacity: 0.1; }
-  .home-container { width: calc(100% - 32px); }
-  .home-cta-row { gap: 8px; }
-  .home-btn-lg { padding: 0 12px; font-size: 12px; }
-  .home-hero-grid { gap: 26px; }
-  .home-section { padding: 32px 0; }
-  .install pre { font-size: 12px; padding: 14px; }
-  .install-head, .install p { padding-inline: 14px; }
-}
-
-@media (max-width: 450px) {
-  .home-header-actions { gap: 5px; }
-  .site-github { width: 36px; padding: 0; }
-  .site-github span, .version-chip { display: none; }
 }
