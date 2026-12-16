@@ -1,0 +1,29 @@
+{
+  "name": "rodeo-monorepo",
+  "version": "2.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,web -c magenta,cyan \"npm run dev -w @rodeo/server\" \"npm run dev -w @rodeo/web\"",
+    "dev:server": "npm run dev -w @rodeo/server",
+    "dev:web": "npm run dev -w @rodeo/web",
+    "build": "npm run build -w @rodeo/protocol && npm run build -w @rodeo/web && npm run build -w @rodeo/server",
+    "start": "npm run start -w @rodeo/server",
+    "typecheck": "npm run typecheck -w @rodeo/protocol && npm run typecheck -w @rodeo/server && npm run typecheck -w @rodeo/web",
+    "build:cli": "npm run build && node scripts/build-cli.mjs",
+    "test:restart": "node --import tsx --test scripts/restart.test.mjs apps/web/test/terminalReconnect.test.ts",
+    "test:modules": "node --test scripts/modules.test.mjs && node --import tsx --test apps/server/test/launchReferences.test.ts apps/web/test/workspaceSearch.test.ts",
+    "test:cli": "npm run build:cli && node --test scripts/cli.test.mjs",
+    "setup:apple": "sh apps/server/apple/setup.sh"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "concurrently": "^9.1.2",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

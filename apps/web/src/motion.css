@@ -1,0 +1,97 @@
+/* The resting frame also carries the status when motion is disabled. */
+.run-activity {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  color: var(--success);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.run-caption .run-activity { margin-left: auto; }
+.run-wave, .orbit {
+  display: inline-block;
+  flex: none;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.run-wave { mask-image: linear-gradient(90deg, transparent, black 15% 85%, transparent); }
+.run-wave path, .loading-scene path { transform-box: view-box; }
+.activity-heading .run-wave { color: var(--success); }
+.loading-scene {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.loading-scene svg {
+  color: var(--accent-bright);
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, black 25% 75%, transparent);
+}
+.workspace-loading {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 16px;
+  height: 100%;
+  color: var(--text-secondary);
+}
+.btn[aria-busy=true]:disabled { opacity: .9; cursor: progress; }
+@media (prefers-reduced-motion: no-preference) {
+  .run-wave path { animation: wave-travel 1.65s linear infinite; }
+  .run-wave path:first-child { animation-direction: reverse; animation-duration: 2.4s; }
+  .orbit ellipse:last-child { animation: orbit-travel 1.12s ease-in-out infinite; }
+  .orbit circle { transform-origin: center; animation: orbit-beat 1.12s ease-in-out infinite; }
+  .loading-scene { animation: scene-in .22s .12s both var(--ease-out); }
+  .loading-scene path { animation: wave-travel 8s linear infinite; }
+  .loading-scene path:nth-child(2) { animation-duration: 5.5s; }
+  .loading-scene path:last-child { animation-duration: 3.8s; }
+  .loading-scene circle { animation: sun-rise 3.8s ease-in-out infinite; }
+  .run-item[aria-current=true]::after { animation: run-select .24s var(--ease-out); }
+  .activity-event.running { animation: scene-in .2s var(--ease-out); }
+  .studio-right { animation: details-enter .22s var(--ease-out); }
+  @keyframes wave-travel { to { transform: translateX(-100%); } }
+  @keyframes orbit-travel { to { stroke-dashoffset: -100; } }
+  @keyframes orbit-beat { 50% { transform: scale(.62); } }
+  @keyframes sun-rise { 50% { transform: translateY(-6px); } }
+  @keyframes scene-in { from { opacity: 0; transform: translateY(4px); } }
+  @keyframes run-select { from { transform: scaleY(.25); opacity: 0; } }
+  @keyframes details-enter { from { transform: translateX(16px); opacity: 0; } }
+}
+
+.work-mark {
+  display: inline-block;
+  vertical-align: middle;
+  flex: none;
+  overflow: visible;
+  color: var(--accent-bright);
+}
+.work-mark.work-live { color: var(--success); }
+.work-mark.work-review { color: var(--warn); }
+.work-mark.work-error { color: var(--danger); }
+.work-mark :is(.work-track, .work-bar, .work-ripple, .work-core) {
+  transform-box: view-box;
+  transform-origin: center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-track { animation: work-lap 1.9s linear infinite; }
+  .work-bar { animation: work-level 1.05s ease-in-out infinite; }
+  .work-bar:nth-child(2) { animation-delay: -.36s; }
+  .work-bar:nth-child(3) { animation-delay: -.68s; }
+  .work-ripple { animation: work-ring 3.2s ease-out infinite; }
+  .work-core { animation: work-breathe 3.2s ease-in-out infinite; }
+  @keyframes work-lap { to { transform: rotate(1turn); } }
+  @keyframes work-level { 0%,100% { transform: scaleY(.48); } 50% { transform: scaleY(1.22); } }
+  @keyframes work-ring {
+    0%, 35% { opacity: 0; transform: scale(.62); }
+    47% { opacity: .85; }
+    79%, 100% { opacity: 0; transform: scale(1.28); }
+  }
+  @keyframes work-breathe {
+    0%, 100% { opacity: .62; transform: scale(.8); }
+    45%, 60% { opacity: 1; transform: scale(1); }
+  }
+}

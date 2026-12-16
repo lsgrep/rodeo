@@ -1,0 +1,36 @@
+/* Mira utilities only. Keep Tailwind's reset out of the terminal and transcript. */
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@import "tw-animate-css";
+@source "./components/ui";
+@custom-variant dark (&:where(.dark, .dark *));
+@custom-variant data-open (&[data-open]);
+@custom-variant data-closed (&[data-closed]);
+@custom-variant data-disabled (&[data-disabled]);
+@custom-variant data-checked (&[data-checked]);
+@custom-variant data-unchecked (&[data-unchecked]);
+@custom-variant data-pressed (&[data-pressed]);
+@custom-variant data-highlighted (&[data-highlighted]);
+
+@theme inline {
+  --spacing: 4px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --color-background: var(--bg-canvas);
+  --color-foreground: var(--text-primary);
+  --color-popover: var(--bg-elevated);
+  --color-popover-foreground: var(--text-primary);
+  --color-muted: var(--bg-surface-hover);
+  --color-muted-foreground: var(--text-secondary);
+  --color-primary: var(--action);
+  --color-primary-foreground: var(--action-text);
+  --color-accent: var(--accent-bg);
+  --color-accent-foreground: var(--text-primary);
+  --color-secondary: var(--bg-elevated);
+  --color-secondary-foreground: var(--text-primary);
+  --color-destructive: var(--danger);
+  --color-ring: var(--accent-bright);
+  --color-input: var(--control-hover);
+  --color-border: var(--border-strong);
+}

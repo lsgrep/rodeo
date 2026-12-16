@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 120" fill="none">
+  <defs>
+    <linearGradient id="dusk">
+      <stop stop-color="#9594ff" stop-opacity="0"/>
+      <stop offset=".42" stop-color="#968bff"/>
+      <stop offset=".76" stop-color="#cbb0ff"/>
+      <stop offset="1" stop-color="#7fe4ea"/>
+    </linearGradient>
+    <path id="ridge" d="M-10 88C58 80 112 102 175 66S231 40 264 42C315 46 327 -2 373 9S434 66 510 10"/>
+    <g id="range">
+      <use href="#ridge"/>
+      <use href="#ridge" transform="translate(-4 5)"/>
+      <use href="#ridge" transform="translate(-7 10)"/>
+      <use href="#ridge" transform="translate(-9 15)"/>
+    </g>
+  </defs>
+  <g stroke="url(#dusk)" stroke-width=".95">
+    <use href="#range"/>
+    <use href="#range" transform="translate(-10 20)"/>
+    <use href="#range" transform="translate(-10 40)"/>
+    <use href="#range" transform="translate(-7 60)"/>
+    <use href="#range" transform="translate(-1 80)"/>
+    <use href="#range" transform="translate(9 100)"/>
+  </g>
+</svg>

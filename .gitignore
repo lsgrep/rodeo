@@ -1,0 +1,13 @@
+node_modules
+dist/
+*.tsbuildinfo
+.DS_Store
+.env
+.env.*
+.rodeo/
+__pycache__/
+*.pyc
+*.log
+*.db
+*.db-*
+*.sqlite*

@@ -1,0 +1,60 @@
+# Using Rodeo
+
+[Back to the README](../README.md)
+
+## Start a session
+
+Open [Inbox](http://127.0.0.1:4310/arena#inbox). Choose the project, agent, and workspace mode. A Git worktree keeps changes on a separate checkout. In-place work edits the selected directory directly. Both modes allow commands to run with your account’s permissions.
+
+Paste text or a screenshot into Quick Launch. Type `@` to find a project, routine, saved check, run, or pipeline. Select a result with Enter or Tab.
+
+- `@run` attaches a snapshot of the selected conversation, including available tool summaries.
+- `@pipeline` includes the stages, task conversations, results, and judgments available at launch.
+
+The agent gets a preview and a path to the local snapshot. Later messages stay in the original session. Review the context before sharing it with a provider.
+
+**Runs** shows transcripts, diffs, and live terminals. **History** searches locally indexed CLI conversations, including sessions started outside Rodeo.
+
+## Sign-in and agent defaults
+
+Sign in through the agent CLI in a terminal under the same OS account that starts Rodeo. If a run says “Not logged in”, open that CLI in the project and complete sign-in. For Claude Code, use `/login`. Keep your regular `HOME` when changing Rodeo’s data directory. Retry the run after sign-in.
+
+In **System → Overview**, check which agents are installed and which quotas their CLIs report. An unavailable reading means the CLI supplied no usable value. Under **Agent defaults**, select the provider, model, and reasoning effort for new work. Choose **CLI default** to leave an option to the provider. Existing sessions and assigned routines keep their selections.
+
+## Restart or stop
+
+Ctrl+C stops the listener. A separate host keeps running agents, terminals, and schedules alive while work remains. Start Rodeo again with the same data directory and port to reconnect. Use **Stop** in the run and close open terminals to end work deliberately.
+
+Once the last listener disconnects and work finishes, the host exits. To load a change to host code or environment, let the host exit before restarting. A reboot or host crash can still interrupt a turn. Check **System → Logs** for recent events.
+
+## Routines and checks
+
+- In **Routines → New Routine**, choose a project, trigger, agent, and approval settings. Review the command or prompt. Schedules use local time. Check the wake catch-up setting before enabling a recurring task.
+- In **Saved Checks → New Check**, describe a repository command or [product report](reporting.md). Review the proposed command, including any package script or Make target, before applying it.
+- Use **Run check** to record one result or **Run Project Checks** to run matching checks. Creating a check alone records no measurements.
+
+## Change workspace settings
+
+In **System → Upgrades**, describe the change and use `@` to select specific items. **Preview changes** can share your request, project names, relevant configuration, connection names, and repository excerpts with the selected agent. Additional review steps can make more model calls.
+
+Review the affected projects, commands, and changes before selecting **Apply**. A preview expires after 15 minutes or a configuration change. Applying a proposal creates a version. You can preview a restore for one item or a full configuration. A restore creates another version and retains run history and measurements. It cannot undo a command that already ran.
+
+Under **Projects & Rules**, review shared rules before syncing them to agent instruction files. Restoring a rule in Rodeo requires another sync to update those files.
+
+## Local configuration
+
+| Variable | Behavior |
+| --- | --- |
+| `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core`. Use an absolute path. |
+| `PORT` | Sets the loopback listener port. Defaults to `4310`. |
+| `RODEO_AUTO_TRUST` | Set to `0` to leave CLI trust settings unchanged. By default Rodeo can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
+| `RODEO_WORKSPACE_ROOTS` | Adds directories for repository discovery alongside `~/code`. Separate paths with commas or colons. |
+| `RODEO_SEEDS_PATH` | Selects an optional JSON file with user-defined `workspaceRoots`, `playbooks`, `rsiLoops`, and `learnedRules`. Defaults to `seeds.json` in the data directory. |
+
+To run a separate local workspace from the same build, use
+
+```sh
+PORT=4311 RODEO_AUTO_TRUST=0 RODEO_DATA_DIR="$HOME/.rodeo-core-test" npm start
+```
+
+Each data directory has its own configuration and session host. Workspaces under the same OS account can still read the same native CLI transcripts and use the same provider accounts. Treat the data directory as private.

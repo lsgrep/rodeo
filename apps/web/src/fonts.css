@@ -1,0 +1,98 @@
+/* Light uses the next lighter file at every UI weight so headings retain their contrast. */
+@font-face { font-family: "JetBrains Mono NL"; font-weight: 400; src: url("/fonts/JetBrainsMonoNL-Regular.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL"; font-weight: 500; src: url("/fonts/JetBrainsMonoNL-Medium.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL"; font-weight: 600; src: url("/fonts/JetBrainsMonoNL-SemiBold.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL"; font-weight: 700; src: url("/fonts/JetBrainsMonoNL-Bold.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "JetBrains Mono NL Light"; font-weight: 400; src: url("/fonts/JetBrainsMonoNL-Light.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL Light"; font-weight: 500; src: url("/fonts/JetBrainsMonoNL-Regular.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL Light"; font-weight: 600; src: url("/fonts/JetBrainsMonoNL-Medium.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "JetBrains Mono NL Light"; font-weight: 700; src: url("/fonts/JetBrainsMonoNL-SemiBold.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Geist Mono"; font-weight: 400; src: url("/fonts/geist-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono"; font-weight: 500; src: url("/fonts/geist-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono"; font-weight: 600; src: url("/fonts/geist-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono"; font-weight: 700; src: url("/fonts/geist-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Geist Mono Light"; font-weight: 400; src: url("/fonts/geist-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono Light"; font-weight: 500; src: url("/fonts/geist-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono Light"; font-weight: 600; src: url("/fonts/geist-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Geist Mono Light"; font-weight: 700; src: url("/fonts/geist-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; src: url("/fonts/ibm-plex-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 500; src: url("/fonts/ibm-plex-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 600; src: url("/fonts/ibm-plex-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 700; src: url("/fonts/ibm-plex-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "IBM Plex Mono Light"; font-weight: 400; src: url("/fonts/ibm-plex-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono Light"; font-weight: 500; src: url("/fonts/ibm-plex-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono Light"; font-weight: 600; src: url("/fonts/ibm-plex-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "IBM Plex Mono Light"; font-weight: 700; src: url("/fonts/ibm-plex-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Fira Code"; font-weight: 400; src: url("/fonts/fira-code-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code"; font-weight: 500; src: url("/fonts/fira-code-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code"; font-weight: 600; src: url("/fonts/fira-code-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code"; font-weight: 700; src: url("/fonts/fira-code-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Fira Code Light"; font-weight: 400; src: url("/fonts/fira-code-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code Light"; font-weight: 500; src: url("/fonts/fira-code-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code Light"; font-weight: 600; src: url("/fonts/fira-code-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Fira Code Light"; font-weight: 700; src: url("/fonts/fira-code-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Commit Mono"; font-weight: 400; src: url("/fonts/commit-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono"; font-weight: 500; src: url("/fonts/commit-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono"; font-weight: 600; src: url("/fonts/commit-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono"; font-weight: 700; src: url("/fonts/commit-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Commit Mono Light"; font-weight: 400; src: url("/fonts/commit-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono Light"; font-weight: 500; src: url("/fonts/commit-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono Light"; font-weight: 600; src: url("/fonts/commit-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono Light"; font-weight: 700; src: url("/fonts/commit-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Cascadia Mono"; font-weight: 400; src: url("/fonts/cascadia-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono"; font-weight: 500; src: url("/fonts/cascadia-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono"; font-weight: 600; src: url("/fonts/cascadia-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono"; font-weight: 700; src: url("/fonts/cascadia-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Cascadia Mono Light"; font-weight: 400; src: url("/fonts/cascadia-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono Light"; font-weight: 500; src: url("/fonts/cascadia-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono Light"; font-weight: 600; src: url("/fonts/cascadia-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Cascadia Mono Light"; font-weight: 700; src: url("/fonts/cascadia-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Source Code Pro"; font-weight: 400; src: url("/fonts/source-code-pro-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro"; font-weight: 500; src: url("/fonts/source-code-pro-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro"; font-weight: 600; src: url("/fonts/source-code-pro-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro"; font-weight: 700; src: url("/fonts/source-code-pro-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Source Code Pro Light"; font-weight: 400; src: url("/fonts/source-code-pro-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro Light"; font-weight: 500; src: url("/fonts/source-code-pro-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro Light"; font-weight: 600; src: url("/fonts/source-code-pro-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Source Code Pro Light"; font-weight: 700; src: url("/fonts/source-code-pro-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Red Hat Mono"; font-weight: 400; src: url("/fonts/red-hat-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; font-weight: 500; src: url("/fonts/red-hat-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; font-weight: 600; src: url("/fonts/red-hat-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono"; font-weight: 700; src: url("/fonts/red-hat-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Red Hat Mono Light"; font-weight: 400; src: url("/fonts/red-hat-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono Light"; font-weight: 500; src: url("/fonts/red-hat-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono Light"; font-weight: 600; src: url("/fonts/red-hat-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Red Hat Mono Light"; font-weight: 700; src: url("/fonts/red-hat-mono-600.woff2") format("woff2"); font-display: swap; }
+
+:root { --mono-fallback: "JetBrains Mono NL", "SF Mono", Menlo, Consolas, monospace; }
+:root, [data-font="jetbrains"] { --font-mono: var(--mono-fallback); }
+[data-font="jetbrains-light"] { --font-mono: "JetBrains Mono NL Light", var(--mono-fallback); }
+[data-font="geist"] { --font-mono: "Geist Mono", var(--mono-fallback); }
+[data-font="geist-light"] { --font-mono: "Geist Mono Light", var(--mono-fallback); }
+[data-font="plex"] { --font-mono: "IBM Plex Mono", var(--mono-fallback); }
+[data-font="plex-light"] { --font-mono: "IBM Plex Mono Light", var(--mono-fallback); }
+[data-font="fira"] { --font-mono: "Fira Code", var(--mono-fallback); }
+[data-font="fira-light"] { --font-mono: "Fira Code Light", var(--mono-fallback); }
+[data-font="commit"] { --font-mono: "Commit Mono", var(--mono-fallback); }
+[data-font="commit-light"] { --font-mono: "Commit Mono Light", var(--mono-fallback); }
+[data-font="cascadia"] { --font-mono: "Cascadia Mono", var(--mono-fallback); }
+[data-font="cascadia-light"] { --font-mono: "Cascadia Mono Light", var(--mono-fallback); }
+[data-font="source"] { --font-mono: "Source Code Pro", var(--mono-fallback); }
+[data-font="source-light"] { --font-mono: "Source Code Pro Light", var(--mono-fallback); }
+[data-font="redhat"] { --font-mono: "Red Hat Mono", var(--mono-fallback); }
+[data-font="redhat-light"] { --font-mono: "Red Hat Mono Light", var(--mono-fallback); }

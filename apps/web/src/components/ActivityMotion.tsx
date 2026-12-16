@@ -1,0 +1,62 @@
+import React from 'react';
+import type { LiveRunProgress, RunRecord } from '@rodeo/protocol';
+
+// Each path repeats after one viewBox width so the seam stays outside the frame.
+export function RunWave() {
+  return (
+    <svg className="run-wave" width="22" height="14" viewBox="0 0 22 14" fill="none" stroke="currentColor" aria-hidden="true">
+      <path opacity=".4" d="M0 7q5.5 9 11 0t11 0t11 0t11 0" />
+      <path strokeWidth="1.7" d="M0 7c4 0 3-5 6-5s2 10 5 10 2-5 6-5h5c4 0 3-5 6-5s2 10 5 10 2-5 6-5h5" />
+    </svg>
+  );
+}
+
+export function Orbit() {
+  return (
+    <svg className="orbit" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true">
+      <g transform="rotate(-32 10 10)">
+        <ellipse cx="10" cy="10" rx="9" ry="6" strokeWidth="1.5" opacity=".25" />
+        <ellipse cx="10" cy="10" rx="9" ry="6" strokeWidth="2.2" pathLength="100" strokeDasharray="32 68" strokeLinecap="round" />
+      </g>
+      <circle cx="10" cy="10" r="2" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function LoadingScene({ children }: { children: string }) {
+  return (
+    <span className="loading-scene">
+      <svg width="144" height="46" viewBox="0 0 144 46" fill="none" aria-hidden="true">
+        <circle cx="72" cy="13" r="6" fill="currentColor" />
+        <g stroke="currentColor" strokeWidth="1.6">
+          <path opacity=".36" d="M0 24q18-14 36 0t36 0t36 0t36 0t36 0t36 0t36 0t36 0" />
+          <path opacity=".65" d="M0 28c22 0 25 10 48 3s18-14 36-9 35 6 60 6c22 0 25 10 48 3s18-14 36-9 35 6 60 6" />
+          <path d="M0 35c25 0 34-16 60-6s19 14 47 7 23-1 37-1c25 0 34-16 60-6s19 14 47 7 23-1 37-1" />
+        </g>
+      </svg>
+      {children}
+    </span>
+  );
+}
+
+const phases = {
+  starting: 'Starting',
+  thinking: 'Thinking',
+  tool_running: 'Using tool',
+  tool_result: 'Reading result',
+  responding: 'Responding',
+  waiting_api: 'Waiting for API',
+  done: '',
+} satisfies Record<LiveRunProgress['phase'], string>;
+
+export function runActivity(run: Pick<RunRecord, 'status'>, progress?: Pick<LiveRunProgress, 'phase'>) {
+  if (progress) return phases[progress.phase];
+  if (run.status === 'collaborating') return 'Collaborating';
+  return run.status === 'running' ? 'Running' : '';
+}
+
+export function RunActivity({ label }: { label: string }) {
+  return <span className="run-activity"><RunWave />{label}</span>;
+}
+
+// The inner shape identifies the state even with animations disabled.

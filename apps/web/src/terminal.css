@@ -1,0 +1,31 @@
+@font-face {
+  font-family: 'Rodeo Symbols';
+  src: url('/fonts/JetBrainsMonoNL-NerdSymbols.woff2') format('woff2');
+  font-display: swap;
+}
+
+/* FitAddon measures the full size of xterm's parent, including its padding. */
+.pty-frame {
+  display: flex;
+  flex: 1;
+  width: 100%;
+  padding: 8px 10px;
+  background: var(--bg-input);
+  overflow: hidden;
+  font-feature-settings: normal;
+  font-variant: normal;
+  letter-spacing: normal;
+}
+.pty-host {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.terminal-topbar > :first-child { min-width: 0; }
+.terminal-topbar > :last-child { flex-shrink: 0; }
+.terminal-topbar .mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
