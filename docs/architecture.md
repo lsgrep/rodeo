@@ -37,14 +37,7 @@ Open [Vite on port 5173](http://127.0.0.1:5173/arena). Its [proxy](../apps/web/v
 
 The [public site](https://rdo.run/) and local app render the same [homepage](../apps/web/src/components/HomePage.tsx). The [static build](../apps/web/site/build.tsx) shows the `npx rdo.run start` command. The local app links directly to Arena. Both default to Soft Daylight and Geist Mono and respect saved preferences.
 
-To update production from a checkout with dependencies installed and Wrangler signed in, run
-
-```sh
-npm run build:site
-npx wrangler pages deploy dist/site --project-name rodeo-core --branch main
-```
-
-Cloudflare Pages uses direct uploads. Pushing to GitHub alone leaves the deployed version unchanged.
+Follow [Publishing rdo.run](publishing.md) to test, upload, verify or roll back the site. Cloudflare Pages uses direct uploads. Pushing to GitHub alone leaves the deployed version unchanged.
 
 ## Verify changes
 
