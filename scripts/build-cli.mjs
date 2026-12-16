@@ -13,7 +13,7 @@ await build({
   entryPoints: { server: 'apps/server/src/runtime/facade.ts', core: 'apps/server/src/core.ts' },
   outdir: out,
   platform: 'node',
-  target: 'node22',
+  target: 'node24',
   format: 'esm',
   bundle: true,
   alias: { '@rodeo/protocol': resolve('packages/protocol/src/index.ts') },
@@ -27,15 +27,22 @@ for (const file of await readdir('apps/server/src/apple')) {
 }
 await cp('apps/web/dist', out + '/web', { recursive: true });
 await copyFile('scripts/rodeo.mjs', out + '/rodeo.mjs');
+const repo = 'https://github.com/lsgrep/rodeo';
+const readme = await readFile('README.md', 'utf8');
+await writeFile(out + '/README.md', readme.replaceAll('](docs/', '](' + repo + '/blob/main/docs/'));
 const manifest = {
-  // Keep local builds private until a public release is approved.
-  private: true,
-  name: '@rodeo/cli',
+  name: 'rdo.run',
   version: server.version,
-  description: 'Run the Rodeo agent dashboard locally',
+  description: 'A local dashboard for Claude Code, Codex, and Antigravity',
+  homepage: 'https://rdo.run/',
+  repository: { type: 'git', url: 'git+' + repo + '.git' },
+  bugs: { url: repo + '/issues' },
+  publishConfig: { access: 'public' },
+  files: ['rodeo.mjs', 'server.js', 'core.js', 'pty_bridge.py', '*.cjs', 'web'],
   type: 'module',
   bin: { rodeo: 'rodeo.mjs' },
-  engines: { node: '>=22.13.0' },
+  engines: { node: '>=24' },
+  os: ['darwin', 'linux'],
   dependencies,
 };
 await writeFile(out + '/package.json', JSON.stringify(manifest, null, 2) + '\n');

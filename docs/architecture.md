@@ -33,6 +33,19 @@ RODEO_AUTO_TRUST=0 RODEO_DATA_DIR="$HOME/.rodeo-core-dev" npm run dev
 
 Open [Vite on port 5173](http://127.0.0.1:5173/arena). Its [proxy](../apps/web/vite.config.ts) forwards `/api` and `/ws` to port 4310. A host with live sessions keeps its existing code through a listener restart.
 
+## Public website
+
+The [public site](https://rdo.run/) shares the dashboard’s homepage layout, themes, and fonts. Its [static build](../apps/web/site/build.tsx) renders the page and bundles the appearance controls. The dashboard and session host run locally. The `npx rdo.run start` command installs the CLI from npm.
+
+To update production from a checkout with dependencies installed and Wrangler signed in, run
+
+```sh
+npm run build:site
+npx wrangler pages deploy dist/site --project-name rodeo-core --branch main
+```
+
+Cloudflare Pages uses direct uploads. Pushing to GitHub alone leaves the deployed version unchanged.
+
 ## Verify changes
 
 Run these commands from the repository root. The full server suite includes Apple Container integration tests on Apple Silicon Macs. Use `npm run setup:apple` there to prepare the local image.
@@ -42,8 +55,9 @@ npm run typecheck
 npm run test:modules
 npm run test:restart
 npm run test:cli
+npm run test:site
 node --import tsx --test --test-concurrency=4 apps/server/test/*.test.ts
 (cd apps/web && node --import tsx --test test/*.test.ts)
 ```
 
-The module tests check dependency boundaries, the database schema, and API routes. The restart suite exercises listener shutdown, reattachment, and terminal replay. The CLI test builds a local package, installs it in a temporary directory, and checks the first workspace and dashboard assets.
+The module tests check dependency boundaries, the database schema, and API routes. The restart suite exercises listener shutdown, reattachment, and terminal replay. The CLI test runs the packed download with `npx` in a temporary project and checks the workspace, dashboard assets, and agent profiles. The site tests check the published start command, appearance controls, and self-hosted fonts.

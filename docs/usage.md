@@ -47,7 +47,7 @@ Under **Projects & Rules**, review shared rules before syncing them to agent ins
 | --- | --- |
 | `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core`. Use an absolute path. |
 | `PORT` | Sets the loopback listener port. Defaults to `4310`. |
-| `RODEO_AUTO_TRUST` | Set to `0` to leave CLI trust settings unchanged. By default Rodeo can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
+| `RODEO_AUTO_TRUST` | The packaged CLI leaves trust settings alone unless set to `1`. When running from source, set this to `0` for the same behavior. Enabling auto-trust can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
 | `RODEO_WORKSPACE_ROOTS` | Adds directories for repository discovery alongside `~/code`. Separate paths with commas or colons. |
 | `RODEO_SEEDS_PATH` | Selects an optional JSON file with user-defined `workspaceRoots`, `playbooks`, `rsiLoops`, and `learnedRules`. Defaults to `seeds.json` in the data directory. |
 

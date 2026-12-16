@@ -14,9 +14,11 @@
     "start": "npm run start -w @rodeo/server",
     "typecheck": "npm run typecheck -w @rodeo/protocol && npm run typecheck -w @rodeo/server && npm run typecheck -w @rodeo/web",
     "build:cli": "npm run build && node scripts/build-cli.mjs",
+    "build:site": "tsc --noEmit -p apps/web/site && tsx apps/web/site/build.tsx",
     "test:restart": "node --import tsx --test scripts/restart.test.mjs apps/web/test/terminalReconnect.test.ts",
     "test:modules": "node --test scripts/modules.test.mjs && node --import tsx --test apps/server/test/launchReferences.test.ts apps/web/test/workspaceSearch.test.ts",
     "test:cli": "npm run build:cli && node --test scripts/cli.test.mjs",
+    "test:site": "npm run build:site && node --import tsx --test scripts/site.test.mjs",
     "setup:apple": "sh apps/server/apple/setup.sh"
   },
   "devDependencies": {
