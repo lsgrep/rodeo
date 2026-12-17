@@ -4,7 +4,27 @@ import { test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { initialAgents, type DashboardSnapshot } from '@rodeo/protocol';
-import { AgentSettings } from '../src/components/AgentSettings.tsx';
+import { AgentSettings, VmConnection } from '../src/components/AgentSettings.tsx';
+import { LaunchModelMenu, launchOptions } from '../src/components/LaunchOptions.tsx';
+
+test('Antigravity shows browser handoff and quota failure separately from sign-in failure', () => {
+  const connection = (phase: 'finishing' | 'idle') => renderToStaticMarkup(
+    React.createElement(VmConnection, {
+      provider: 'agy',
+      configured: false,
+      state: { mode: 'profile', phase, ready: false, busy: phase !== 'idle', issue: 'quota' },
+      onAction: async () => {},
+    })
+  );
+  const pending = connection('finishing');
+  assert.match(pending, /Finishing sign-in/);
+  assert.doesNotMatch(pending, /Approve sign-in|Quota exhausted/);
+  const limited = connection('idle');
+  assert.match(limited, /Quota exhausted/);
+  assert.match(limited, /Sign-in saved/);
+  assert.match(limited, /Test connection/);
+  assert.doesNotMatch(limited, /Reconnect|Approve sign-in/);
+});
 
 test('Antigravity highlights the chosen model family without hiding the other quota', () => {
   const html = renderToStaticMarkup(
@@ -25,8 +45,8 @@ test('Antigravity highlights the chosen model family without hiding the other qu
   assert.match(extra, /Gemini Models.*60% left/);
 });
 
-test('agent cards show local defaults and quota without VM sign-in, even with an older snapshot', () => {
-  const runtime = { installed: true, activeCount: 0, vmAuthConfigured: false };
+test('the agent header chooses a default, with model, effort and quota on each card', () => {
+  const runtime = { installed: true, activeCount: 0 };
   const snapshot = {
     agentDefaults: {
       ...initialAgents,
@@ -34,11 +54,7 @@ test('agent cards show local defaults and quota without VM sign-in, even with an
       codex: { model: 'my-model', effort: 'high' },
     },
     systemVersion: 3,
-    runtimes: {
-      claude: runtime,
-      codex: { ...runtime, vmAuthConfigured: true },
-      agy: { ...runtime, installed: false },
-    },
+    runtimes: { claude: runtime, codex: runtime, agy: { installed: false, activeCount: 0 } },
   } as DashboardSnapshot;
   const html = renderToStaticMarkup(
     React.createElement(AgentSettings, {
@@ -48,7 +64,6 @@ test('agent cards show local defaults and quota without VM sign-in, even with an
       children: (id) => 'limits-' + id,
     })
   );
-  assert.doesNotMatch(html, /Apple VM|Connect in VM|vm-connection|Checking VM account/);
   assert.doesNotMatch(html, /type="radio"|Save defaults|Discard|<form/);
   assert.equal(html.match(/aria-pressed="true"/g)?.length, 1);
   assert.match(html, /Use Codex by default" aria-pressed="true"/);
@@ -96,4 +111,28 @@ test('quota cards keep secondary windows accessible and flag low balances in the
   assert.match(extra, /Disabled/);
   assert.match(extra, /Awaiting reset/);
   assert.equal(extra.match(/role="meter"/g)?.length, 1);
+});
+
+test('the Inbox composer shows the current model and effort and only keeps choices the agent supports', () => {
+  const saved = { model: 'opus', effort: 'high' };
+  assert.deepEqual(launchOptions('claude', saved), { model: '', effort: '' });
+  assert.deepEqual(launchOptions('claude', saved, { model: 'opus', effort: 'high' }), { model: '', effort: '' });
+  assert.deepEqual(launchOptions('claude', saved, { model: 'haiku', effort: 'max' }), { model: 'haiku', effort: 'max' });
+  assert.deepEqual(launchOptions('claude', saved, { model: '', effort: 'ultra' }), { model: '', effort: '' });
+  assert.deepEqual(launchOptions('codex', initialAgents.codex, { model: '', effort: 'ultra' }), { model: '', effort: 'ultra' });
+  const agy = { model: 'gemini-4-neon-medium', effort: 'medium' };
+  assert.deepEqual(launchOptions('agy', agy, { model: 'gemini-4-carbon-high', effort: 'low' }), {
+    model: 'gemini-4-carbon-high',
+    effort: '',
+  });
+
+  const render = (provider: 'claude' | 'agy', defaults: typeof saved, value: typeof saved) => renderToStaticMarkup(
+    React.createElement(LaunchModelMenu, { provider, defaults, models: [], value, onChange: () => {} })
+  );
+  assert.match(render('claude', saved, { model: '', effort: '' }), />opus · High</);
+  assert.match(render('claude', saved, { model: 'sonnet', effort: 'xhigh' }), />sonnet · Extra high</);
+  assert.match(render('claude', { model: '', effort: '' }, { model: '', effort: '' }), />Default model</);
+  const antigravity = render('agy', agy, { model: 'gemini-4-carbon-high', effort: '' });
+  assert.match(antigravity, />gemini-4-carbon-high</);
+  assert.match(antigravity, /aria-label="Antigravity model, currently gemini-4-carbon-high"/);
 });

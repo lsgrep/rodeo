@@ -1,34 +1,40 @@
-import { agentNames } from '@rodeo/protocol';
+import { agentNames, metricTargets } from '@rodeo/protocol';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Picker, projectOptions } from './Controls';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
+  GoalSettings,
   RoutineSettings,
   emptyBlueprint,
+  type GoalFields,
   type RoutineFields,
 } from './CreationSettings';
 import { ChevronDown, SlidersHorizontal } from 'lucide-react';
 import { UpgradeMentions, mentionChoices, resolveMentions } from './UpgradeMentions';
-import type { ProviderId, Project, SearchHit, ShipCommand } from '@rodeo/protocol';
+import type { Goal, ProviderId, Project, ShipCommand } from '@rodeo/protocol';
 import { api } from '../api';
 import { RodeoIcon } from './Icons';
 
+type RoutineSeed = { title: string; prompt: string; repoPath?: string };
+
 export type EditorTarget =
-  { kind: 'project' } | { kind: 'routine'; hit?: SearchHit } | { kind: 'rule' };
+  { kind: 'project' } | { kind: 'goal' } | { kind: 'routine'; seed?: RoutineSeed } | { kind: 'rule' };
 
 interface EditorProps {
   target: EditorTarget;
   projects: Project[];
+  goals: Goal[];
   defaultProject: Project | null;
   defaultAgent: ProviderId;
   onClose: () => void;
-  onSaved: (projectId?: string) => void;
+  onSaved: (projectId?: string, goalId?:string) => void;
 }
 
 const labels = {
   project: 'Project',
+  goal: 'Goal',
   routine: 'Routine',
   rule: 'Shared Rule',
 };
@@ -90,8 +96,10 @@ function EditorForm({
           setError('');
           setSaving(true);
           try {
-            await save((name) => String(data.get(name) ?? '').trim());
-            onSaved();
+            const saved = await save((name) => String(data.get(name) ?? '').trim());
+            const goalId = target.kind==='goal' && saved && typeof saved==='object' && 'goal' in saved
+              ? (saved.goal as Goal).id : undefined;
+            onSaved(undefined,goalId);
           } catch (err) {
             composer?.showSettings();
             setError(err instanceof Error ? err.message : 'Could not save changes.');
@@ -101,7 +109,7 @@ function EditorForm({
       >
         <div className="editor-heading">
           <h3 id="editor-title">
-            {composer && <RodeoIcon name="routine" size={20} />}
+            {composer && <RodeoIcon name={target.kind === 'goal' ? 'goal' : 'routine'} size={20} />}
             New {labels[target.kind]}
           </h3>
           {composer && <fieldset disabled={saving || drafting}>{composer.project}</fieldset>}
@@ -148,11 +156,12 @@ export function DefinitionEditor(props: EditorProps) {
   const { target, defaultProject } = props;
   switch (target.kind) {
     case 'routine':
+    case 'goal':
       return (
         <CreationEditor
           {...props}
           kind={target.kind}
-          hit={target.hit}
+          seed={target.kind === 'routine' ? target.seed : undefined}
         />
       );
     case 'project':
@@ -285,21 +294,30 @@ function describeTrigger(routine: RoutineFields) {
   }
 }
 
-function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit }) {
-  const { projects, defaultProject, kind, hit } = props;
+function CreationEditor(props: EditorProps & { kind: 'goal' | 'routine'; seed?: RoutineSeed }) {
+  const { projects, goals, defaultProject, kind, seed } = props;
+  const isGoal = kind === 'goal';
   const matched =
-    hit?.cwd &&
+    seed?.repoPath &&
     projects.find((p) =>
-      p.repos.some((repo) => hit.cwd === repo || hit.cwd?.startsWith(repo + '/'))
+      p.repos.some((repo) => seed.repoPath === repo || seed.repoPath?.startsWith(repo + '/'))
     );
-  const [project, setProject] = useState((matched || defaultProject)?.id ?? 'all');
+  const [project, setProject] = useState((matched || defaultProject)?.id ?? (isGoal ? '' : 'all'));
+  const [linkedGoal, setLinkedGoal] = useState('');
   const [targetRepo, setTargetRepo] = useState('');
-  const [prompt, setPrompt] = useState(hit?.subtitle || hit?.title || '');
+  const [prompt, setPrompt] = useState(seed?.prompt ?? '');
   const [previewed, setPreviewed] = useState('');
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [title, setTitle] = useState(hit?.title.slice(0, 60) ?? '');
+  const [title, setTitle] = useState(seed?.title.slice(0, 60) ?? '');
+  const [goal, setGoal] = useState<GoalFields>({
+    metricLabel: '',
+    baselineValue: '',
+    targetValue: '',
+    direction: 'higher',
+    brief: '',
+  });
   const [routine, setRoutine] = useState<RoutineFields>({
     triggerKind: 'schedule',
     cronExpr: '0 9 * * 1-5',
@@ -308,18 +326,21 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
     provider: props.defaultAgent,
     workspaceMode: 'worktree',
     gateMode: 'worktree_inbox',
-    promptTemplate: hit?.subtitle || hit?.title || '',
+    promptTemplate: seed?.prompt ?? '',
   });
   const [blueprint, setBlueprint] = useState(emptyBlueprint);
   const choices = mentionChoices({
     projects,
+    goals: isGoal ? [] : goals,
     routines: [],
     rules: [],
     savedChecks: [],
   });
   const { selected, unresolved, hasRequest } = resolveMentions(prompt, choices);
   const projectRefs = selected.filter((c) => c.kind === 'project');
-  const pinned = projectRefs[0]?.id;
+  const goalRefs = selected.filter((c) => c.kind === 'goal');
+  const mentionedGoal = goals.find((g) => g.id === goalRefs[0]?.id);
+  const pinned = projectRefs[0]?.id ?? mentionedGoal?.projectId;
   const projectId = pinned ?? project;
   const currentProject = projects.find((p) => p.id === projectId);
   const repos =
@@ -327,10 +348,14 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
       ? [...new Set(projects.flatMap((p) => p.repos))]
       : (currentProject?.repos ?? []);
   const repo = repos.includes(targetRepo) ? targetRepo : (currentProject?.primaryRepo ?? repos[0]);
+  const availableGoals = goals.filter((g) => projectId === 'all' || g.projectId === projectId);
+  const link = mentionedGoal ?? availableGoals.find((g) => g.id === linkedGoal);
   const issue = unresolved
     ? 'Choose an item from the @ menu or remove the unfinished mention.'
-    : projectRefs.length > 1
-      ? 'Choose one project.'
+    : projectRefs.length > 1 ||
+        goalRefs.length > 1 ||
+        (mentionedGoal && mentionedGoal.projectId !== projectId)
+      ? 'Choose one project and at most one goal in that project.'
       : !currentProject && projectId !== 'all'
         ? 'Select a project before continuing.'
         : '';
@@ -352,8 +377,13 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
       const result = await api.draftDefinition(kind, request);
       if (result.kind !== kind) throw new Error('Unexpected draft type. Try again.');
       setTitle(result.title);
-      const { title: _title, kind: _kind, ...fields } = result;
-      update(fields);
+      if (result.kind === 'goal') {
+        const { title, kind, ...fields } = result;
+        setGoal(fields);
+      } else {
+        const { title, kind, ...fields } = result;
+        update({ ...fields, cronExpr: result.cronExpr, checkCommand: result.checkCommand });
+      }
       setPreviewed(request);
       setOpen(false);
     } catch (err) {
@@ -370,7 +400,7 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
       const draft = await api.draftRsiBlueprint({
         title,
         targetRepo: repo,
-        objectiveHint: title,
+        goalHint: title,
       });
       setBlueprint(draft.blueprint);
       if (draft.warning) setError(draft.warning);
@@ -383,6 +413,21 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
 
   function save() {
     const name = required(title.trim(), 'a ' + kind + ' title');
+    if (isGoal)
+      return api.saveGoal({
+        projectId,
+        title: name,
+        brief: goal.brief.trim() || name,
+        metricLabel: goal.targetValue.trim() ? required(goal.metricLabel.trim(), 'a metric name') : goal.metricLabel.trim(),
+        baselineValue: goal.baselineValue.trim(),
+        targetValue: goal.metricLabel.trim() ? required(goal.targetValue.trim(), 'a target') : '',
+        additionalMetrics: goal.additionalMetrics?.map((m) => ({
+          ...m,
+          metricLabel: required(m.metricLabel.trim(), 'a name for every metric'),
+          targetValue: required(m.targetValue.trim(), 'a target for every metric'),
+        })),
+        direction: goal.direction,
+      });
     const checkCommand = usesCommand
       ? required(routine.checkCommand?.trim() || '', 'a shell command')
       : undefined;
@@ -395,6 +440,7 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
     return api.saveRoutine({
       title: name,
       projectId,
+      goalId: link?.id,
       targetRepo: required(repo || '', 'a repository'),
       triggerKind,
       shape,
@@ -415,7 +461,7 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
   return (
     <EditorForm
       {...props}
-      onSaved={() => props.onSaved(projectId)}
+      onSaved={(_,goalId) => props.onSaved(projectId,goalId)}
       save={save}
       drafting={busy}
       composer={{
@@ -433,11 +479,14 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
             title={pinned ? 'Set by your @ mention' : 'Project'}
             onChange={(next) => {
               setProject(next);
+              setLinkedGoal('');
               setTargetRepo('');
             }}
             className="compact-select"
             options={
-              [...projectOptions(projects), { value: 'all', label: 'All projects' }]
+              isGoal
+                ? projectOptions(projects)
+                : [...projectOptions(projects), { value: 'all', label: 'All projects' }]
             }
           />
         ),
@@ -446,9 +495,11 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
       <div className="creation-prompt">
         <UpgradeMentions
           inputId="creation-request"
-          label="What should happen, and when?"
+          label={isGoal ? 'What do you want to achieve?' : 'What should happen, and when?'}
           placeholder={
-            'Every weekday at 9 AM, have Codex review open PRs and summarize blockers in my inbox.'
+            isGoal
+              ? 'Reach 1,500 registered users and 50 daily active users.'
+              : 'Every weekday at 9 AM, have Codex review open PRs and summarize blockers in my inbox.'
           }
           choices={choices}
           selected={selected}
@@ -467,10 +518,30 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
       {showSummary && (
         <section className="creation-summary" aria-label="Preview" aria-live="polite">
           <strong>{title}</strong>
+          {isGoal ? (
+            <>
+              {!metricTargets(goal).length && <p>You can add measurements later.</p>}
+              {metricTargets(goal).map((metric, i) => (
+                <div className="goal-metric-line preview-metric" key={i}>
+                  <span>{metric.metricLabel}</span>
+                  <strong>
+                    {metric.baselineValue && metric.baselineValue + ' → '}
+                    {metric.direction === 'higher' ? '↑' : '↓'} {metric.targetValue}
+                  </strong>
+                </div>
+              ))}
+              {metricTargets(goal).some((m) => !m.baselineValue) && (
+                <small>Each missing baseline starts with its first measurement.</small>
+              )}
+              {goal.brief && goal.brief.replace(/[.!]$/, '') !== title && <p>{goal.brief}</p>}
+            </>
+          ) : (
+            <>
               <div>
                 {describeTrigger(routine)}
                 {triggerKind === 'schedule' && routine.catchUpOnWake ? ' · Catch up on wake' : ''}
               </div>
+              {link && <p>Goal · {link.title}</p>}
               <p>{repo}</p>
               {usesCommand && <pre>{routine.checkCommand}</pre>}
               {!savedCheck && (
@@ -489,6 +560,8 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
                   <p>{shape === 'blueprint' ? blueprint.objective : routine.promptTemplate}</p>
                 </>
               )}
+            </>
+          )}
         </section>
       )}
       <div className="creation-settings">
@@ -513,11 +586,14 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
                   size="sm"
                   onClick={() => {
                     setTitle(title || request.split('\n')[0].slice(0, 80));
+                    if (isGoal) setGoal({ ...goal, brief: request });
+                    else
                       update({
                         promptTemplate: request,
                         triggerKind: previewed ? triggerKind : 'manual',
                       });
                     setProject(projectId);
+                    setLinkedGoal(link?.id || '');
                     setPrompt('');
                     setPreviewed('');
                     setError('');
@@ -531,6 +607,23 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
               {labels[kind]} Title
               <Input name="title" required value={title} onChange={(e) => setTitle(e.target.value)} />
             </label>
+            {isGoal ? (
+              <GoalSettings goal={goal} setGoal={setGoal} />
+            ) : (
+              <>
+                <label>
+                  Goal
+                  <Picker
+                    value={link?.id ?? ''}
+                    disabled={!!mentionedGoal}
+                    onChange={(next) => setLinkedGoal(next)}
+                    label="Goal"
+                    options={[
+                      { value: '', label: 'None (standalone)' },
+                      ...availableGoals.map((g) => ({ value: g.id, label: g.title })),
+                    ]}
+                  />
+                </label>
                 <label>
                   Target Repository
                   <Picker
@@ -554,12 +647,16 @@ function CreationEditor(props: EditorProps & { kind: 'routine'; hit?: SearchHit 
                   setBlueprint={setBlueprint}
                   draftBlueprint={draftBlueprint}
                 />
+              </>
+            )}
           </div>
         )}
       </div>
       <p className="creation-hint">
         {preview
-          ? agentNames[props.defaultAgent] + ' drafts a preview. Nothing is saved until you create it.'
+          ? isGoal
+            ? 'Include one or more targets. Baselines are optional. Complex requests use ' + agentNames[props.defaultAgent] + '.'
+            : agentNames[props.defaultAgent] + ' drafts a preview. Nothing is saved until you create it.'
           : 'Creating this ' + kind + ' saves a new system version.'}
       </p>
     </EditorForm>

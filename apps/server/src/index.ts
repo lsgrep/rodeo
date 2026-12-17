@@ -8,7 +8,13 @@ import {
 } from './services/projectIcons.js';
 import { previewAgent } from './services/previewAgent.js';
 import { accountManager, registerAccounts } from './apple/accounts.js';
-import { agentSchema, modelChoices } from './services/agentDefaults.js';
+import { appleProviderConfigured } from './apple/gateway.js';
+import {
+  agentSchema,
+  launchAgentOptionsSchema,
+  launchOptionsSchema,
+  modelChoices,
+} from './services/agentDefaults.js';
 import { mrReviewSchema } from './services/mrReview.js';
 import { z } from 'zod';
 import { registerSystemLog } from './db/systemLog.js';
@@ -16,11 +22,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify from 'fastify';
-import cors from '@fastify/cors';
+import { ruleTargets, workspaceRoot } from './services/workspaceAccess.js';
+import { protectHost, issueToken } from './runtime/access.js';
+import { sessionPaths } from './runtime/paths.js';
 import websocket from '@fastify/websocket';
 import { registerWebStaticRoutes } from './webStatic.js';
 import type { WebSocket } from 'ws';
 import {
+  agentNames,
   compileRsiBlueprint,
   hasCronSchedule,
   type ActiveMonitor,
@@ -39,7 +48,6 @@ import {
   type ServerWsMessage,
   type SessionSortMode,
   type SoloSession,
-  type TaskMasterRoutePlan,
   type WorkspaceMode,
   type ProjectSuggestion,
   type WorkQueue,
@@ -58,19 +66,21 @@ import { GitService } from './git/gitService.js';
 import { PtyManager } from './pty/ptyManager.js';
 import { hasActiveAgents, isTargetProcessActive, resolveCliBinary } from './adapters/cliRunner.js';
 import { getBootstrapStatus, pretrustLocalWorkspaces } from './adapters/agentBootstrap.js';
-import { SwarmOrchestrator } from './orchestrator/swarmOrchestrator.js';
+import { SessionOrchestrator } from './orchestrator/sessionOrchestrator.js';
 import { PipelineOrchestrator } from './orchestrator/pipelineOrchestrator.js';
 import { registerPipelineRoutes } from './pipelineRoutes.js';
-import { TaskMasterService } from './orchestrator/taskMaster.js';
 import { draftStructuredRsiBlueprint } from './orchestrator/rsiDrafter.js';
 import { MonitorService } from './services/monitorService.js';
-import { PlaybookScheduler } from './services/playbookScheduler.js';
 import { reportSettings, setupNeeded } from './services/productReport.js';
 import { RoutineEngine } from './services/routineEngine.js';
 import { getAgentQuota } from './services/agentQuota.js';
 import { getSystemInventory } from './services/systemInventory.js';
 import { registerUpgradeRoutes } from './upgradeRoutes.js';
+import type { RegisterServerExtension } from './extension.js';
 import { registerDefinitionRoutes } from './definitionRoutes.js';
+import { CloudAccount } from './cloud/account.js';
+import { Mesh } from './cloud/mesh.js';
+import { registerCloudRoutes } from './cloud/routes.js';
 import { RuleSyncService } from './services/ruleSyncService.js';
 import { SmartShipService } from './services/smartShipService.js';
 
@@ -78,11 +88,13 @@ import { hasPendingWork, runInBackground, trackHandlers } from './runtime/work.j
 
 export async function createSessionHost(
   repoRoot: string,
-  webDist: string
+  webDist: string,
+  registerExtension?: RegisterServerExtension
 ) {
   const app = Fastify({ logger: false });
-  await app.register(cors, { origin: true });
-  await app.register(websocket);
+  const token = issueToken(RODEO_HOME);
+  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
+  protectHost(app, token);
   trackHandlers(app);
 
   const clients = new Set<WebSocket>();
@@ -184,7 +196,7 @@ export async function createSessionHost(
     broadcast({ type: 'state.updated' });
   });
   const ptyMgr = new PtyManager(broadcast, () => db.versions.agents());
-  const orchestrator = new SwarmOrchestrator(
+  const orchestrator = new SessionOrchestrator(
     db,
     git,
     broadcast,
@@ -206,20 +218,23 @@ export async function createSessionHost(
       useWorktree: p.useWorktree,
       autonomyMode: 'autonomous',
       projectId: p.projectId,
+      goalId: p.goalId,
       runOrigin: 'quick_launch',
       runOriginLabel: 'Rodeo · Solo',
     });
     return { solo, run: db.getRun(solo.id) };
   });
   const isSoloActive = (id: string) => orchestrator.isStartingSolo(id) || isTargetProcessActive(id);
-  const taskMaster = new TaskMasterService(db, indexer, orchestrator);
   const monitorSvc = new MonitorService(db, orchestrator, broadcast);
-  const playbookScheduler = new PlaybookScheduler(db, orchestrator, broadcast);
   const routineEngine = new RoutineEngine(db, orchestrator, broadcast);
+  const extension = registerExtension?.({
+    app, db, git, orchestrator, broadcast,
+    refreshReport: (series) => routineEngine.refreshReport(series),
+  });
   const smartShip = new SmartShipService(db, git, broadcast);
   const ruleSyncSvc = new RuleSyncService(db, broadcast);
 
-  // Zero-Friction Bootstrap: Pre-trust local ~/code/* repos & ~/.rodeo-core/worktrees/* across Claude, Codex, and Antigravity
+  // Trust discovered workspaces only when the user opts in with RODEO_AUTO_TRUST=1.
   pretrustLocalWorkspaces([repoRoot, ...db.listProjects(false).flatMap((p) => p.repos)]);
 
   // Only a cold session host owns recovery. Listener restarts never open the database.
@@ -235,8 +250,7 @@ export async function createSessionHost(
       indexer.refreshSingleSoloFromDisk(solo);
   }
   db.syncSessionsToRuns();
-  // Resolve icons locally on startup. Generating an icon with an agent requires a user action.
-  syncProjectIcons(db);
+  refreshProjectIcons();
   refreshProjectSuggestions();
   setImmediate(() => {
     indexer.indexAllIncremental();
@@ -297,6 +311,7 @@ export async function createSessionHost(
       pipeline: z.boolean(),
       gateMode: z.enum(['auto', 'plan_inbox', 'worktree_inbox']),
       worktree: z.boolean(),
+      agentOptions: launchAgentOptionsSchema,
     }).strict().safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Check the launch preferences.' });
     db.saveLaunchPreferences(parsed.data);
@@ -392,22 +407,8 @@ export async function createSessionHost(
     });
 
     const approvals = db.listPendingApprovals();
-    const escalations = db.listOpenEscalations();
     const bridgedInbox: InboxItem[] = [
       ...db.listOpenInbox(),
-      ...escalations.map((e) => ({
-        id: `esc-inb-${e.id}`,
-        projectId: db.listProjects(false)[0]?.id || 'rodeo',
-        sessionId: e.targetId,
-        kind: 'auth_or_escalation' as const,
-        categoryLabel: e.kind === 'auth' ? 'Auth Required' : 'Decision Needed',
-        title: e.title,
-        summary: e.summary,
-        primaryAction: 'acknowledge' as const,
-        primaryLabel: 'Resolve',
-        status: 'open' as const,
-        createdAt: e.createdAt,
-      })),
       ...approvals.map((a) => ({
         id: `app-inb-${a.id}`,
         projectId: db.matchProjectForCwd(a.cwd),
@@ -425,6 +426,7 @@ export async function createSessionHost(
     ];
 
     return {
+      ...(extension?.snapshot(solos) ?? { goals: [], investigationsEnabled: false }),
       systemVersion: db.versions.current(),
       agentDefaults: db.versions.agents(),
       mrReview: db.versions.mrReview(),
@@ -440,11 +442,9 @@ export async function createSessionHost(
       savedChecks: db.listSavedChecks().map(check=>check.reportSources
         ? {...check,setupNeeded:setupNeeded(reportSettings(check.projectId,db.getProject(check.projectId)),check.reportSources)}
         : check),
-      swarms: db.listSwarms(),
       pipelines: db.listPipelines(),
       solos,
       approvals,
-      escalations,
       playbooks: db.listPlaybooks(),
       monitors: db.listMonitors(),
       rules: db.listRules(),
@@ -452,16 +452,19 @@ export async function createSessionHost(
       runtimes: {
         claude: {
           installed: Boolean(claudeBin),
+          vmAuthConfigured: appleProviderConfigured('claude'),
           path: claudeBin ?? undefined,
           activeCount: orchestrator.getActiveCount('claude') + ptyMgr.activeCountFor('claude'),
         },
         codex: {
           installed: Boolean(codexBin),
+          vmAuthConfigured: appleProviderConfigured('codex'),
           path: codexBin ?? undefined,
           activeCount: orchestrator.getActiveCount('codex') + ptyMgr.activeCountFor('codex'),
         },
         agy: {
           installed: Boolean(agyBin),
+          vmAuthConfigured: appleProviderConfigured('agy'),
           path: agyBin ?? undefined,
           activeCount: orchestrator.getActiveCount('agy') + ptyMgr.activeCountFor('agy'),
         },
@@ -492,8 +495,6 @@ export async function createSessionHost(
       }
       const pipeline = db.getPipeline(id);
       if (pipeline) return { kind: 'pipeline' as const, pipeline, run: runRecord };
-      const swarm = db.getSwarm(id);
-      if (swarm) return { kind: 'swarm' as const, swarm, run: runRecord };
 
       let solo = db.getSolo(id, true);
       if (!solo && runRecord && (runRecord.sessionKind === 'ship' || runRecord.sessionKind === 'check')) {
@@ -710,6 +711,7 @@ export async function createSessionHost(
     const scratch = path.join(RODEO_HOME, 'reviews');
     if (!repo) fs.mkdirSync(scratch, { recursive: true });
     const launched = await app.inject({
+      headers: { host: 'localhost', authorization: 'Bearer ' + token },
       method: 'POST',
       url: '/api/runs/launch',
       payload: {
@@ -741,6 +743,7 @@ export async function createSessionHost(
     let id = base;
     for (let n = 2; db.getProject(id); n++) id = `${base}-${n}`;
     const created = await app.inject({
+      headers: { host: 'localhost', authorization: 'Bearer ' + token },
       method: 'POST',
       url: '/api/projects',
       payload: {
@@ -773,12 +776,13 @@ export async function createSessionHost(
   });
 
   // ============================================================================
-  // RODEO V2 ENDPOINTS: PROJECTS, ROUTINES, RUNS, INBOX & SMART SHIP
+  // RODEO V2 ENDPOINTS: PROJECTS, GOALS, ROUTINES, RUNS, INBOX & SMART SHIP
   // ============================================================================
 
+  const referenceCatalog = () => launchReferences(db, extension?.references());
   app.get('/api/runs/references', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    return launchReferences(db).map(({ resolve, ...label }) => label);
+    return referenceCatalog().map(({ resolve, ...label }) => label);
   });
 
   app.get<{ Params: { dir: string; file: string } }>('/api/attachments/:dir/:file', async (req, reply) => {
@@ -790,6 +794,7 @@ export async function createSessionHost(
   app.post<{
     Body: {
       projectId?: string;
+      goalId?: string;
       provider?: ProviderId;
       mode?: 'auto' | 'solo' | 'pipeline';
       pipelinePattern?: import('@rodeo/protocol').PipelinePattern;
@@ -804,6 +809,7 @@ export async function createSessionHost(
       repoPath?: string;
       useWorktree?: boolean;
       gateMode?: RoutineGateMode;
+      settings?: unknown;
     };
   }>('/api/runs/launch', { bodyLimit: launchBodyLimit }, async (req, reply) => {
     const instruction = (req.body.instruction || '').trim();
@@ -816,16 +822,17 @@ export async function createSessionHost(
     let repoPath = req.body.repoPath || proj?.primaryRepo || repoRoot;
 
     const references = req.body.mentions != null || instruction.includes('@[')
-      ? { mentions: req.body.mentions, entries: req.body.mentions ? launchReferences(db) : [] }
+      ? { mentions: req.body.mentions, entries: req.body.mentions ? referenceCatalog() : [] }
       : undefined;
 
-    // Prefer a repository named in the instruction.
+    // Smart sub-repo matching for multi-repo projects (e.g., mentioning "extension" or "overlay2" inside Overlay)
     if (!req.body.repoPath && proj && proj.repos.length > 1) {
       const lower = instruction.replace(/@\[[^\]]*\]/g, '').toLowerCase();
       for (const candidateRepo of proj.repos) {
         const base = path.basename(candidateRepo).toLowerCase();
         if (
           lower.includes(base) ||
+          (base === 'overlay2' && /\b(extension|chrome|mv3|service worker)\b/.test(lower)) ||
           (base.includes('cli') && /\bcli\b/.test(lower))
         ) {
           repoPath = candidateRepo;
@@ -836,6 +843,12 @@ export async function createSessionHost(
 
     const projectId = proj?.id || db.matchProjectForCwd(repoPath);
     const provider: ProviderId = req.body.provider || db.versions.agents().provider;
+    const settings = req.body.settings === undefined
+      ? undefined
+      : launchOptionsSchema(provider).safeParse(req.body.settings);
+    if (settings && !settings.success) {
+      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentNames[provider] + ' supports.' });
+    }
 
     const { prompt, imagePaths, discard } = await prepareLaunch(
       RODEO_HOME, instruction, req.body.images, req.body.texts, references
@@ -854,6 +867,7 @@ export async function createSessionHost(
       try {
         const { pipeline, run } = pipelineOrchestrator.createDraft({
           projectId,
+          goalId: req.body.goalId || undefined,
           title: req.body.title || instruction.slice(0, 72),
           objective: prompt,
           repoPath,
@@ -880,6 +894,7 @@ export async function createSessionHost(
     const intake = await pipelineOrchestrator
       .intakeRequest({
         projectId,
+        goalId: req.body.goalId || undefined,
         title: req.body.title,
         objective: prompt,
         repoPath,
@@ -908,15 +923,16 @@ export async function createSessionHost(
     }
 
     const solo = await orchestrator.dispatchSolo({
-      provider: req.body.provider || intake.provider || provider,
+      provider,
+      settings: settings?.data,
       title: req.body.title || intake.title || instruction.slice(0, 64),
       prompt,
       imagePaths,
       repoPath,
-      useWorktree:
-        typeof req.body.useWorktree === 'boolean' ? req.body.useWorktree : intake.useWorktree,
+      useWorktree: intake.useWorktree,
       autonomyMode: 'autonomous',
       projectId,
+      goalId: req.body.goalId || undefined,
       runOrigin: 'quick_launch',
       runOriginLabel: 'Rodeo · Solo',
       gateMode: req.body.gateMode,
@@ -933,6 +949,10 @@ export async function createSessionHost(
   // ---- SAVED DEFINITIONS ----
   registerDefinitionRoutes(app, db, broadcast);
   registerUpgradeRoutes(app, db, broadcast);
+  const cloud = new CloudAccount(RODEO_HOME);
+  const mesh = new Mesh(cloud, RODEO_HOME, { socket: sessionPaths().mesh });
+  registerCloudRoutes(app, cloud, mesh);
+  void mesh.resume();
 
   // ---- ROUTINES ----
   app.post<{ Params: { id: string } }>('/api/routines/:id/toggle', async (req) => {
@@ -964,22 +984,12 @@ export async function createSessionHost(
   }>('/api/inbox/:id/resolve', async (req, reply) => {
     const { id } = req.params;
 
-    // Handle bridged approvals & escalations transparently
+    // Handle bridged approvals transparently
     if (id.startsWith('app-inb-')) {
       const appId = id.slice('app-inb-'.length);
       await orchestrator.executeApprovedCommand(appId, req.body.action !== 'dismiss');
       return { ok: true };
     }
-    if (id.startsWith('esc-inb-')) {
-      const escId = id.slice('esc-inb-'.length);
-      await orchestrator.resolveEscalationAndResume({
-        escalationId: escId,
-        action: req.body.action === 'dismiss' ? 'dismiss' : 'resume',
-        note: req.body.note,
-      });
-      return { ok: true };
-    }
-
     const item = db.getInboxItem(id);
     if (!item) return reply.code(404).send({ error: 'Inbox item not found' });
 
@@ -1014,6 +1024,7 @@ export async function createSessionHost(
         useWorktree: true,
         autonomyMode: 'autonomous',
         projectId: item.projectId,
+        goalId: item.goalId,
         runOrigin: 'routine_check',
         runOriginLabel: 'Inbox Escalation Fix',
         gateMode: 'worktree_inbox',
@@ -1067,156 +1078,7 @@ export async function createSessionHost(
     return { ok: true, executed };
   });
 
-  // ---- TASK MASTER INTELLIGENT INTAKE & ROUTER ----
-  app.post<{
-    Body: { rawInput: string; autoDispatch?: boolean; preferredProvider?: ProviderId };
-  }>('/api/task-master/intake', async (req, reply) => {
-    const rawInput = (req.body.rawInput || '').trim();
-    if (!rawInput) {
-      return reply.code(400).send({ error: 'rawInput is required' });
-    }
-    return taskMaster.handleIntake({
-      rawInput,
-      autoDispatch: req.body.autoDispatch !== false,
-      preferredProvider: req.body.preferredProvider || db.versions.agents().provider,
-    });
-  });
-
-  app.post<{
-    Body: { plan: TaskMasterRoutePlan };
-  }>('/api/task-master/execute-plan', async (req, reply) => {
-    if (!req.body?.plan) {
-      return reply.code(400).send({ error: 'plan is required' });
-    }
-    const launched = await taskMaster.executePlan(req.body.plan);
-    broadcast({ type: 'state.updated' });
-    return launched;
-  });
-
-  // ---- SWARMS & SOLOS ----
-  app.post<{
-    Body: {
-      title?: string;
-      objective: string;
-      repoPath?: string;
-      pattern?: 'collaborative' | 'arena' | 'playbook';
-      masterProvider?: ProviderId;
-      workspaceMode?: WorkspaceMode;
-      autonomyMode?: AutonomyMode;
-      members?: { provider: ProviderId; role: string; instruction?: string }[];
-    };
-  }>('/api/swarms', async (req) => {
-    const swarm = await orchestrator.dispatchSwarm({
-      title: req.body.title,
-      objective: req.body.objective,
-      repoPath: req.body.repoPath || repoRoot,
-      pattern: req.body.pattern || 'collaborative',
-      masterProvider: req.body.masterProvider,
-      workspaceMode: req.body.workspaceMode,
-      autonomyMode: req.body.autonomyMode,
-      members: req.body.members,
-    });
-    return { swarm };
-  });
-
-  app.post<{ Params: { id: string } }>('/api/swarms/:id/master-audit', async (req) => {
-    const judgment = await orchestrator.runMasterAuditOnSwarm(req.params.id);
-    return { ok: true, judgment };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body: { masterProvider: ProviderId };
-  }>('/api/swarms/:id/master-provider', async (req, reply) => {
-    const sw = db.getSwarm(req.params.id);
-    if (!sw) return reply.code(404).send({ error: 'Swarm not found' });
-    sw.masterProvider = req.body.masterProvider;
-    sw.updatedAt = new Date().toISOString();
-    db.upsertSwarm(sw);
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body: { action: 'resume' | 'dismiss'; note?: string };
-  }>('/api/escalations/:id/resolve', async (req) => {
-    await orchestrator.resolveEscalationAndResume({
-      escalationId: req.params.id,
-      action: req.body.action,
-      note: req.body.note,
-    });
-    return { ok: true };
-  });
-
-  app.post<{ Params: { id: string } }>('/api/swarms/:id/stop', async (req) => {
-    const killed = orchestrator.stopTarget(req.params.id);
-    return { ok: true, killed };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body?: { permanent?: boolean; reason?: string };
-  }>('/api/swarms/:id/close', async (req) => {
-    return orchestrator.closeSwarm(req.params.id, {
-      permanent: Boolean(req.body?.permanent),
-      reason: req.body?.reason,
-    });
-  });
-
-  app.post<{ Params: { id: string } }>('/api/swarms/:id/reopen', async (req, reply) => {
-    const sw = db.getSwarm(req.params.id);
-    if (!sw) return reply.code(404).send({ error: 'Swarm not found' });
-    sw.status = 'idle';
-    sw.closedAt = undefined;
-    sw.closeReason = undefined;
-    sw.updatedAt = new Date().toISOString();
-    db.upsertSwarm(sw);
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
-  });
-
-  app.post<{
-    Body?: { includeStalled?: boolean; permanent?: boolean };
-  }>('/api/swarms/close-failed', async (req) => {
-    const closedCount = orchestrator.closeFailedSwarms({
-      includeStalled: Boolean(req.body?.includeStalled),
-      permanent: Boolean(req.body?.permanent),
-    });
-    return { ok: true, closedCount };
-  });
-
-  app.post<{ Params: { id: string; idx: string } }>(
-    '/api/swarms/:id/members/:idx/retry',
-    async (req) => {
-      runInBackground(db.activity, 'Swarm retry', orchestrator.retrySwarmMember(req.params.id, Number(req.params.idx)));
-      return { ok: true };
-    }
-  );
-
-  app.post<{
-    Params: { id: string };
-    Body: { target?: string; text?: string; images?: string[]; texts?: string[] };
-  }>('/api/swarms/:id/messages', { bodyLimit: launchBodyLimit }, async (req, reply) => {
-    const { id } = req.params;
-    if (!db.getSwarm(id)) return reply.code(404).send({ error: 'Swarm not found' });
-    const { prompt, imagePaths, discard } = await prepareFollowUp(RODEO_HOME, req.body);
-    try {
-      db.touchTargetUsed(id);
-      await orchestrator.sendMessageToSwarm(id, req.body.target || '@swarm', prompt, imagePaths);
-    } catch (error) {
-      await discard();
-      throw error;
-    }
-    return { ok: true };
-  });
-
-  app.delete<{ Params: { id: string } }>('/api/swarms/:id', async (req) => {
-    db.deleteSwarm(req.params.id);
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
-  });
-
+  // ---- SOLOS ----
   app.post<{
     Body: {
       provider?: ProviderId;
@@ -1245,10 +1107,10 @@ export async function createSessionHost(
 
   app.post<{
     Params: { id: string };
-    Body: { text?: string; images?: string[]; texts?: string[] };
+    Body: { text?: string; images?: string[]; texts?: string[]; mentions?: unknown };
   }>('/api/solos/:id/messages', { bodyLimit: launchBodyLimit }, async (req, reply) => {
     const { id } = req.params;
-    const { prompt, imagePaths, discard } = await prepareFollowUp(RODEO_HOME, req.body);
+    const { prompt, imagePaths, discard } = await prepareFollowUp(RODEO_HOME, req.body, referenceCatalog);
     if (!db.getSolo(id, false)) {
       await discard();
       return reply.code(404).send({ error: 'Session not found' });
@@ -1285,14 +1147,6 @@ export async function createSessionHost(
       baseBranch: req.body.baseBranch || 'main',
       commitTitle: req.body.commitTitle || `Rodeo merge ${req.body.branchName}`,
     });
-    if (res.ok && req.body.targetId) {
-      const sw = db.getSwarm(req.body.targetId);
-      if (sw) {
-        sw.status = 'merged';
-        sw.updatedAt = new Date().toISOString();
-        db.upsertSwarm(sw);
-      }
-    }
     broadcast({ type: 'state.updated' });
     broadcast({ type: 'toast', message: res.message, level: res.ok ? 'success' : 'warn' });
     return res;
@@ -1301,7 +1155,7 @@ export async function createSessionHost(
   // ---- APPROVALS ----
   app.post<{
     Body: {
-      targetType: 'swarm' | 'solo';
+      targetType: 'solo';
       targetId: string;
       provider: ProviderId;
       agentLabel: string;
@@ -1348,17 +1202,6 @@ export async function createSessionHost(
     db.upsertPlaybook(pb);
     broadcast({ type: 'state.updated' });
     return { playbook: pb };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body: { repoPath?: string; workspaceMode?: WorkspaceMode };
-  }>('/api/playbooks/:id/invoke', async (req, reply) => {
-    const pb = db.getPlaybook(req.params.id);
-    if (!pb) return reply.code(404).send({ error: 'Playbook not found' });
-    const targetRepo = req.body?.repoPath?.trim() || pb.defaultRepoPath || repoRoot;
-    const swarm = await orchestrator.invokePlaybook(pb, targetRepo, req.body?.workspaceMode);
-    return { swarm };
   });
 
   app.post<{
@@ -1437,7 +1280,11 @@ export async function createSessionHost(
       targetRepo?: string;
       targets?: RuleTargetFile[];
     };
-  }>('/api/rules', async (req) => {
+  }>('/api/rules', async (req, reply) => {
+    if (!workspaceRoot(db, req.body.targetRepo || repoRoot) ||
+        (req.body.targets !== undefined && (!Array.isArray(req.body.targets) || req.body.targets.some(t => !ruleTargets.has(t))))) {
+      return reply.code(400).send({ error: 'Choose a registered repository and supported rule files.' });
+    }
     const rule: LearnedRule = {
       id: `rule-${crypto.randomUUID().slice(0, 8)}`,
       title: req.body.title,
@@ -1470,13 +1317,13 @@ export async function createSessionHost(
 
   // ---- RECURSIVE SELF-IMPROVEMENT (RSI) LOOPS ----
   app.post<{
-    Body: { title: string; targetRepo?: string; objectiveHint?: string };
+    Body: { title: string; targetRepo?: string; goalHint?: string };
   }>('/api/rsi-loops/draft', async (req) => {
     return draftStructuredRsiBlueprint({
       settings: db.versions.agents(),
       title: (req.body.title || 'New RSI Loop').trim(),
       targetRepo: (req.body.targetRepo || repoRoot).trim(),
-      objectiveHint: (req.body.objectiveHint || req.body.title || '').trim(),
+      goalHint: (req.body.goalHint || req.body.title || '').trim(),
     });
   });
 
@@ -1597,6 +1444,8 @@ export async function createSessionHost(
       try {
         const msg = JSON.parse(raw.toString('utf8')) as ClientWsMessage;
         if (msg.type === 'pty.attach') {
+          if (!['zsh', 'agy', 'claude', 'codex'].includes(msg.provider) ||
+              (msg.nativeSessionId && !/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(msg.nativeSessionId))) return;
           const targetPrefix = msg.ptyKey.split(':')[0];
           if (targetPrefix) db.touchTargetUsed(targetPrefix);
           const { ringBuffer } = ptyMgr.attachOrSpawn({
@@ -1606,6 +1455,7 @@ export async function createSessionHost(
             nativeSessionId: msg.nativeSessionId,
             autonomyMode: msg.autonomyMode,
             forceInteractive: msg.forceInteractive,
+            mirrorOnly: db.getRun(targetPrefix)?.origin === 'problem',
             cols: msg.cols,
             rows: msg.rows,
           });
@@ -1650,13 +1500,13 @@ export async function createSessionHost(
   return {
     app,
     busy: () => hasPendingWork() || hasActiveAgents() || ptyMgr.hasSessions() || orchestrator.hasActiveTurns()
-      || accounts.busy() || aiIconInFlight.size > 0,
+      || accounts.busy() || aiIconInFlight.size > 0 || !!extension?.busy(),
     async close() {
       db.activity.record('Server', 'Session host idle · shutting down');
       routineEngine.stop();
       monitorSvc.stopLoop();
-      playbookScheduler.stop();
       integrations.stop();
+      mesh.stop();
       await discovery.stop();
       await app.close();
       db.db.close();

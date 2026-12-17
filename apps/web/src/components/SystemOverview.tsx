@@ -16,7 +16,7 @@ import { api } from '../api';
 import { formatMessageTimestamp } from '../utils/time';
 import { RodeoIcon, type IconName } from './Icons';
 
-type Destination = 'logs' | 'upgrades' | 'routines' | 'search' | 'inbox';
+type Destination = 'logs' | 'upgrades' | 'routines' | 'runs' | 'inbox';
 
 const shortTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
 const resetDate = new Intl.DateTimeFormat(undefined, {
@@ -206,6 +206,7 @@ export function SystemOverview({
       rows: [
         ['System version', snapshot.systemVersion ? 'v' + snapshot.systemVersion : 'Unavailable'],
         ['Projects', snapshot.projects.length],
+        ['Goals', snapshot.goals.length],
         ['MR review checks', (snapshot.mrReview ?? initialMrReview).checks.filter((c) => c.enabled).length + ' active'],
         ['Shared rules', snapshot.rules.length],
       ],
@@ -228,13 +229,12 @@ export function SystemOverview({
       rows: [
         ['Inbox items', snapshot.inbox.length],
         ['Pending approvals', snapshot.approvals.filter((a) => a.status === 'pending').length],
-        ['Open escalations', snapshot.escalations.filter((e) => e.status === 'open').length],
         ['Default autonomy', snapshot.bootstrap?.defaultAutonomy ?? '—'],
       ],
     },
     {
-      title: 'History index',
-      to: 'search',
+      title: 'Session index',
+      to: 'runs',
       icon: 'search',
       rows: [
         [

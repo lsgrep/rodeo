@@ -8,6 +8,7 @@ import path from 'node:path';
 import type { AutonomyMode, LiveRunProgress, LiveStepItem, ProviderId } from '@rodeo/protocol';
 import { buildUnattendedAgentEnv, ensureWorkspacesTrusted } from './agentBootstrap.js';
 
+// Goal work uses the same native CLI permissions as an autonomous run.
 // The launch environment owns filesystem/network isolation.
 export function autonomousArgs(provider: ProviderId): string[] {
   return provider === 'codex'
@@ -34,12 +35,23 @@ function terminateTurn(child: ChildProcess) {
   // must never turn an interrupted run into a successful patch import.
   const cancel = cancelVM.get(child);
   if (cancel) return cancel();
-  try {
-    if (child.pid) process.kill(-child.pid, 'SIGTERM');
-    else child.kill('SIGTERM');
-  } catch {
-    child.kill('SIGTERM');
-  }
+  const send = (sig: NodeJS.Signals) => {
+    try {
+      if (child.pid) process.kill(-child.pid, sig);
+      else child.kill(sig);
+    } catch {
+      try { child.kill(sig); } catch { /* already exited */ }
+    }
+  };
+  send('SIGTERM');
+  // Escalate to SIGKILL after 5s if the child ignores SIGTERM (DEF-10).
+  const killTimer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      send('SIGKILL');
+    }
+  }, 5000);
+  killTimer.unref();
+  child.once('exit', () => clearTimeout(killTimer));
 }
 
 export const CODEX_DISABLE_GUI_PLUGINS_ARGS = [
@@ -59,10 +71,33 @@ export interface HeadlessSlotStream {
   buffer: string;
   child?: ChildProcess;
   nativeSessionId?: string;
+  updatedAt?: number;
 }
 
 const headlessSlotStreams = new Map<string, HeadlessSlotStream>();
 const MAX_SLOT_BUFFER = 256 * 1024;
+const MAX_IDLE_SLOT_STREAMS = 64;
+const IDLE_SLOT_TTL_MS = 30 * 60_000;
+
+function evictStaleSlotStreams() {
+  const now = Date.now();
+  const idle: [string, number][] = [];
+  for (const [key, s] of headlessSlotStreams.entries()) {
+    if (s.running) continue;
+    const ts = s.updatedAt ?? 0;
+    if (now - ts > IDLE_SLOT_TTL_MS) {
+      headlessSlotStreams.delete(key);
+    } else {
+      idle.push([key, ts]);
+    }
+  }
+  if (idle.length > MAX_IDLE_SLOT_STREAMS) {
+    idle.sort((a, b) => a[1] - b[1]);
+    for (const [key] of idle.slice(0, idle.length - MAX_IDLE_SLOT_STREAMS)) {
+      headlessSlotStreams.delete(key);
+    }
+  }
+}
 
 export function getHeadlessSlotStream(
   keyOrPtyKey: string,
@@ -148,6 +183,20 @@ export function isTargetProcessActive(targetId: string): boolean {
   return startingVMs.has(targetId) || Boolean(set && set.size > 0);
 }
 
+export function registerTargetProcess(targetId: string, child: ChildProcess): () => void {
+  let set = activeTargetProcesses.get(targetId);
+  if (!set) {
+    set = new Set();
+    activeTargetProcesses.set(targetId, set);
+  }
+  set.add(child);
+  return () => {
+    const cur = activeTargetProcesses.get(targetId);
+    cur?.delete(child);
+    if (cur?.size === 0) activeTargetProcesses.delete(targetId);
+  };
+}
+
 export function cancelProcessesForTarget(targetId: string): number {
   const starting = startingVMs.get(targetId);
   starting?.abort();
@@ -187,6 +236,7 @@ export interface HeadlessTurnResult {
   toolSummary?: string;
   nativeSessionId?: string;
   exitCode: number;
+  interrupted?: boolean;
 }
 
 export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<HeadlessTurnResult> {
@@ -194,12 +244,12 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     if (!bin) {
       const fallback = `[${opts.provider} CLI not found on PATH — switch to another agent or install '${opts.provider}']`;
       opts.onDelta?.(fallback);
-      return { text: fallback, exitCode: 127 };
+      return { text: fallback, exitCode: 127, interrupted: true };
     }
 
     const exists = fs.existsSync(opts.cwd);
     if (opts.isolatedPrototype && (opts.nativeSessionId || !exists)) {
-      return { text: 'An isolated prototype requires a new session in an existing worktree.', exitCode: 1 };
+      return { text: 'An isolated prototype requires a new session in an existing worktree.', exitCode: 1, interrupted: true };
     }
     const safeCwd = exists ? path.resolve(opts.cwd) : os.homedir();
     const autonomy: AutonomyMode = opts.autonomyMode || 'autonomous';
@@ -209,6 +259,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
 
     let args: string[] = [];
     // Resumed native sessions keep the model they were started with.
+    if (opts.nativeSessionId?.startsWith('-')) throw Error('Invalid session ID');
     const flags = modelArgs(opts.provider, opts.nativeSessionId ? undefined : opts.settings, opts.effort);
 
     const images = opts.isolatedPrototype ? opts.imagePaths?.map((file, index) => '/input/images/' + index + path.extname(file)) : opts.imagePaths;
@@ -332,12 +383,14 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     };
 
     if (opts.slotKey) {
+      evictStaleSlotStreams();
       headlessSlotStreams.set(opts.slotKey, {
         slotKey: opts.slotKey,
         running: true,
         buffer: headlessSlotStreams.get(opts.slotKey)?.buffer || '',
         child,
         nativeSessionId: opts.nativeSessionId,
+        updatedAt: Date.now(),
       });
       pushAnsi(
         `\r\n\x1b[1;36m━━━ [${opts.provider.toUpperCase()}${
@@ -763,6 +816,9 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         fullText = (cleanErr || stderrBuf.trim()).slice(0, 1500);
       }
 
+      const wasInterrupted = Boolean(
+        timeoutReason || (!sawCleanEndResult && (signal || (code !== null && code !== 0)))
+      );
       const exitCode = timeoutReason || signal ? 1 : (code ?? 1);
       // Claude can assign a session ID before sign-in fails. An ID alone is not a checkpoint.
       if (!vm && opts.provider === 'claude' && exitCode !== 0 &&
@@ -771,7 +827,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         fullText = fullText.trim() + notice;
         opts.onDelta?.(notice);
         pushAnsi(notice + '\n');
-      } else if (timeoutReason || (!sawCleanEndResult && (signal || (code !== null && code !== 0)))) {
+      } else if (wasInterrupted) {
         const why =
           timeoutReason ||
           (signal ? `terminated by signal ${signal}` : `exited with non-zero code ${code}`);
@@ -790,6 +846,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         if (cur) {
           cur.running = false;
           cur.child = undefined;
+          cur.updatedAt = Date.now();
         }
         pushAnsi(exitCode !== 0
           ? `\r\n\x1b[1;33mTurn stopped (exit ${exitCode})\x1b[0m\r\n`
@@ -797,6 +854,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
             detectedSessionId ? ` • Ready for interactive TUI (--resume ${detectedSessionId.slice(0, 8)})` : ''
           }\x1b[0m\r\n`
         );
+        evictStaleSlotStreams();
       }
       resolve({
         finalAnswer: sawCleanEndResult ? finalAnswer?.trim() : undefined,
@@ -804,6 +862,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         toolSummary: summarizeToolList(toolsUsed),
         nativeSessionId: detectedSessionId,
         exitCode,
+        interrupted: wasInterrupted,
       });
     });
   });

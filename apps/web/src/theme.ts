@@ -17,17 +17,17 @@ export const themes = [
 
 export type ThemeId = (typeof themes)[number]['id'];
 export const themeKey = 'rodeo.theme';
-export const defaultTheme: ThemeId = 'daylight';
+export const defaultTheme: ThemeId = 'midnight';
 
 export function themeById(id?: string | null) {
   return themes.find((theme) => theme.id === id);
 }
 
-export function storedTheme(): ThemeId {
+export function storedTheme(fallback: ThemeId = defaultTheme): ThemeId {
   try {
-    return themeById(window.localStorage.getItem(themeKey))?.id ?? defaultTheme;
+    return themeById(window.localStorage.getItem(themeKey))?.id ?? fallback;
   } catch {
-    return defaultTheme;
+    return fallback;
   }
 }
 
@@ -58,17 +58,42 @@ export const fonts = [
 
 export type FontId = (typeof fonts)[number]['id'];
 export const fontKey = 'rodeo.font';
-export const defaultFont: FontId = 'geist';
 
-export function storedFont(): FontId {
+export function storedFont(fallback: FontId = fonts[0].id): FontId {
   try {
     const saved = window.localStorage.getItem(fontKey);
-    return fonts.find((font) => font.id === saved)?.id ?? defaultFont;
+    return fonts.find((font) => font.id === saved)?.id ?? fallback;
   } catch {
-    return defaultFont;
+    return fallback;
   }
 }
 
+export const siteTheme = () => storedTheme('obsidian');
+export const siteFont = () => storedFont('geist');
+
 export function applyFont(id: FontId) {
   document.documentElement.dataset.font = id;
+}
+
+// The dashboard and its embedded workspace have separate storage origins.
+// Only exchange committed appearance choices with the expected frame.
+export function linkAppearance(peer: Window, origins: string[]) {
+  // The first message from the dashboard identifies production or preview.
+  let target = origins.length === 1 ? origins[0] : undefined;
+  function send(event: Event) {
+    const { key, id } = (event as CustomEvent).detail;
+    if (target) peer.postMessage({ type: 'rodeo:appearance', key, id }, target);
+  }
+  function receive(event: MessageEvent) {
+    if (event.source !== peer || !origins.includes(event.origin) || event.data?.type !== 'rodeo:appearance') return;
+    const { key, id } = event.data;
+    target = event.origin;
+    window.dispatchEvent(new CustomEvent('rodeo:apply-appearance', { detail: { key, id } }));
+  }
+  window.addEventListener('rodeo:appearance', send);
+  window.addEventListener('message', receive);
+  return () => {
+    window.removeEventListener('rodeo:appearance', send);
+    window.removeEventListener('message', receive);
+  };
 }

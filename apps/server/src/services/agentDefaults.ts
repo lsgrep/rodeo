@@ -26,6 +26,21 @@ export const agentSchema = z
     agy: options('agy'),
   })
   .strict();
+export const launchOptionsSchema = options;
+export const launchAgentOptionsSchema = z
+  .object({
+    claude: options('claude').optional(),
+    codex: options('codex').optional(),
+    agy: options('agy').optional(),
+  })
+  .strict();
+
+// A launch may choose its own model and effort. Blank fields keep the saved defaults.
+// Antigravity model IDs name their effort, so a chosen Antigravity model drops the saved effort.
+export function withDefaults(provider: ProviderId, defaults: AgentOptions, launch?: AgentOptions): AgentOptions {
+  if (provider === 'agy' && launch?.model) return { model: launch.model, effort: launch.effort };
+  return { model: launch?.model || defaults.model, effort: launch?.effort || defaults.effort };
+}
 
 export function modelArgs(
   provider: ProviderId,

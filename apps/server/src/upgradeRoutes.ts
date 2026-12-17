@@ -18,7 +18,7 @@ import {
 } from './services/upgradeContext.js';
 import { reportSettings, reportConnections, setupNeeded } from './services/productReport.js';
 import type { ReportSource, DefinitionRef, ServerWsMessage, UpgradePreview } from '@rodeo/protocol';
-import type { RodeoDb } from './db/database.js';
+import { goalProgress, type RodeoDb } from './db/database.js';
 import { differences, fail, keyOf, labelOf, type Config } from './db/systemVersions.js';
 import {
   projectOutcomes,
@@ -53,7 +53,7 @@ function restore(current: Config, target: Config, scope?: DefinitionRef) {
   if (prior) next.set(key, prior);
   else next.delete(key);
   if (scope.kind === 'routine') {
-    // Keep the linked check command consistent on selective restore.
+    // Keep the linked check command and default goal cycle consistent on selective restore.
     for (const [otherKey, item] of next) {
       const previous = target.get(otherKey);
       if (
@@ -62,6 +62,12 @@ function restore(current: Config, target: Config, scope?: DefinitionRef) {
         previous?.values.routineId === scope.id
       ) {
         item.values.command = previous.values.command;
+      }
+      if (item.kind === 'goal') {
+        if (item.values.routineId === scope.id && previous?.values.routineId !== scope.id)
+          delete item.values.routineId;
+        if (!item.values.routineId && previous?.values.routineId === scope.id)
+          item.values.routineId = scope.id;
       }
     }
   }
@@ -80,6 +86,22 @@ function checkLinks(before: Config, next: Config) {
     ) {
       fail('A linked definition needs this project. Restore the whole version instead.', 409);
     }
+    if (item.kind === 'routine' && v.goalId) {
+      const goal = next.get('goal:' + v.goalId);
+      if (!goal || (v.projectId !== 'all' && goal.values.projectId !== v.projectId)) {
+        if (old?.goalId !== v.goalId || before.has('goal:' + v.goalId))
+          fail('Choose a goal in this project or restore the whole version.', 409);
+      }
+    }
+    if (
+      item.kind === 'goal' &&
+      v.routineId &&
+      next.get('routine:' + v.routineId)?.values.goalId !== item.id &&
+      (old?.routineId !== v.routineId ||
+        before.get('routine:' + v.routineId)?.values.goalId === item.id)
+    ) {
+      fail('This goal and its cycle routine are linked. Restore them together.', 409);
+    }
   }
 }
 
@@ -96,6 +118,7 @@ function writeConfig(
     const entry = next.get(keyOf(change));
     if (!entry) {
       if (kind === 'routine') db.deleteRoutine(id);
+      if (kind === 'goal') db.deleteGoal(id);
       if (kind === 'project') {
         db.versions.archive(change, db.getProject(id)!);
         db.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
@@ -119,10 +142,17 @@ function writeConfig(
       case 'project': {
         const folder = registrations.get(id);
         const base = folder
-          ? { ...projectDefaults(labelOf(entry), folder), id, ciStatus: 'Not checked', createdAt: now, updatedAt: now }
+          ? { ...projectDefaults(labelOf(entry), folder), id, ciStatus: 'Armed', createdAt: now, updatedAt: now }
           : db.getProject(id);
         const project = db.versions.merge('project', entry, base);
         db.upsertProject({ ...project, updatedAt: now });
+        break;
+      }
+      case 'goal': {
+        const goal = db.versions.merge('goal', entry, db.getGoal(id));
+        if (before.has(keyOf(entry)) && changed('baselineValue', 'targetValue', 'direction'))
+          goal.progressPct = goalProgress(goal);
+        db.upsertGoal({ ...goal, updatedAt: now });
         break;
       }
       case 'routine': {
@@ -209,7 +239,7 @@ export function registerUpgradeRoutes(
       } else {
         publish?.({
           kind: 'step',
-          title: 'Matching your request to projects, routines and data sources',
+          title: 'Matching your request to projects, goals, routines and data sources',
         });
         const match = await inferUpgradeScope(
           current,
@@ -331,6 +361,10 @@ export function registerUpgradeRoutes(
       for (const item of next.values()) {
         const old = current.get(keyOf(item))?.values;
         if (!old) continue;
+        if (item.kind === 'routine' && old.goalId && old.goalId !== item.values.goalId) {
+          const goal = next.get('goal:' + old.goalId);
+          if (goal?.values.routineId === item.id) delete goal.values.routineId;
+        }
         if (item.kind === 'check' && item.values.routineId) {
           const key = 'routine:' + item.values.routineId;
           const rt = next.get(key);
@@ -349,7 +383,7 @@ export function registerUpgradeRoutes(
       fail('Configuration changed during planning. Preview again.', 409);
     publish?.({
       kind: 'step',
-      title: 'Checking links between projects, routines and saved checks',
+      title: 'Checking links between projects, goals, routines and saved checks',
     });
     checkLinks(current, next);
     const changes = differences(current, next);

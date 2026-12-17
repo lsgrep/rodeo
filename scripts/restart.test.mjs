@@ -1,48 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { request } from 'node:http';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
-import { sessionPaths } from '../apps/server/src/runtime/paths.ts';
-
-test('Core refuses to attach to a running Pro host for the same workspace', async t => {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'rodeo-other-edition-')));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const previous = process.env.RODEO_DATA_DIR;
-  let paths;
-  try {
-    process.env.RODEO_DATA_DIR = home;
-    paths = sessionPaths();
-  } finally {
-    if (previous === undefined) delete process.env.RODEO_DATA_DIR;
-    else process.env.RODEO_DATA_DIR = previous;
-  }
-  const host = createServer(socket => {
-    socket.end(JSON.stringify({ repoRoot: process.cwd(), pid: process.pid }) + '\n');
-  });
-  host.listen(paths.control);
-  await once(host, 'listening');
-  t.after(async () => {
-    await new Promise(resolve => host.close(resolve));
-    rmSync(dirname(paths.control), { recursive: true, force: true });
-  });
-  const child = spawn(process.execPath, ['--import', 'tsx', 'apps/server/src/main.ts'], {
-    env: { HOME: home, RODEO_DATA_DIR: home, PORT: '0', PATH: '/usr/bin:/bin' },
-    timeout: 10000,
-  });
-  let error = '';
-  child.stderr.on('data', chunk => { error += chunk; });
-  const [code] = await once(child, 'close');
-  assert.equal(code, 1);
-  assert.match(error, /separate RODEO_DATA_DIR/);
-  assert.equal(existsSync(join(home, 'rodeo.db')), false);
-});
 
 async function until(check, message) {
   for (let i = 0; i < 120; i++) {
@@ -128,16 +95,17 @@ echo '{"type":"result","result":"complete"}'
     ({ child, hostPid, url } = await launch(env));
     env.PORT = new URL(url).port;
   }
+  const auth = () => ({ authorization: 'Bearer ' + readFileSync(join(home, '.rodeo/auth.token'), 'utf8').trim() });
   async function api(path, body) {
-    const res = await fetch(url + '/api/' + path, body && {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    const res = await fetch(url + '/api/' + path, !body ? { headers: auth() } : {
+      method: 'POST', headers: { ...auth(), 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
     const value = await res.json();
     assert.equal(res.status, 200, JSON.stringify(value).slice(0, 300));
     return value;
   }
   async function connect() {
-    ws = new WebSocket(url.replace('http:', 'ws:') + '/ws');
+    ws = new WebSocket(url.replace('http:', 'ws:') + '/ws', { headers: auth() });
     const messages = [];
     ws.on('message', data => messages.push(JSON.parse(data)));
     await once(ws, 'open');
@@ -155,6 +123,21 @@ echo '{"type":"result","result":"complete"}'
   } else await start();
   return { start, stop, api, connect, repo, home, hostExited };
 }
+
+test('the private mesh socket serves health but blocks local account routes', { timeout: 25000 }, async t => {
+  const { home } = await setup(t);
+  const id = createHash('sha256').update(join(home, '.rodeo')).digest('hex').slice(0, 32);
+  const socketPath = '/tmp/rodeo-' + process.getuid() + '-' + id + '/mesh';
+  const get = path => new Promise((resolve, reject) => {
+    request({ socketPath, path, headers: { host: '127.0.0.1:4310' } }, res => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on('error', reject).end();
+  });
+  assert.equal(await get('/api/health'), 200);
+  assert.equal(await get('/api/cloud/status'), 403);
+  assert.equal(await get('/api/system/vm-accounts'), 403);
+});
 
 test('two listeners starting together share one database owner', { timeout: 25000 }, async t => {
   const { api } = await setup(t, true);

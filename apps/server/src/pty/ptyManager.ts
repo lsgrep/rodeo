@@ -46,6 +46,9 @@ export class PtyManager {
           this.broadcast({ type: 'pty.output', ptyKey: clientKey, data });
         }
       }
+      if (!getHeadlessSlotStream(slotKey)?.running) {
+        this.mirrorSubscribers.delete(slotKey);
+      }
     }
   }
 
@@ -77,6 +80,12 @@ export class PtyManager {
         ? getHeadlessSlotStream(params.ptyKey, params.nativeSessionId)
         : undefined;
     if (headlessStream?.running && (params.mirrorOnly || !params.forceInteractive)) {
+      // Prune stale mirror subscriptions for finished streams (DEF-22).
+      if (this.mirrorSubscribers.size > 64) {
+        for (const key of this.mirrorSubscribers.keys()) {
+          if (!getHeadlessSlotStream(key)?.running) this.mirrorSubscribers.delete(key);
+        }
+      }
       const subs = this.mirrorSubscribers.get(headlessStream.slotKey) || new Set<string>();
       subs.add(params.ptyKey);
       this.mirrorSubscribers.set(headlessStream.slotKey, subs);
@@ -238,6 +247,10 @@ export class PtyManager {
   }
 
   public kill(ptyKey: string) {
+    for (const [slot, subs] of this.mirrorSubscribers.entries()) {
+      subs.delete(ptyKey);
+      if (subs.size === 0 || slot === ptyKey) this.mirrorSubscribers.delete(slot);
+    }
     const p = this.ptys.get(ptyKey);
     if (!p) return;
     this.ptys.delete(ptyKey);

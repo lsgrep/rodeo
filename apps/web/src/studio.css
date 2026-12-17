@@ -91,7 +91,7 @@
   flex: none;
 }
 .run-source time, .run-caption [data-status] { margin-left: auto; font-size: 11px; white-space: nowrap; }
-.run-source > span:nth-child(2), .run-caption > span:first-child, .run-branch,
+.run-source > span:nth-child(2), .run-caption > span:first-child, .run-branch, .run-goal,
 .studio-identity h2, .transcript-toolbar > span, .activity-tools, .step-toggle span, .activity-warning span {
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -157,7 +157,8 @@
 .studio-identity h2 { margin-top: 5px; }
 .studio-identity > div { color: var(--text-secondary); white-space: nowrap; overflow: hidden; }
 .run-branch { color: var(--text-muted); }
-.run-branch svg { display: inline; vertical-align: -2px; }
+.run-branch svg, .run-goal svg { display: inline; vertical-align: -2px; }
+.run-goal { color: var(--accent-bright); }
 .studio-actions { display: flex; align-items: center; gap: 6px; flex: none; }
 .studio-actions .btn[aria-expanded=true] { color: var(--accent-bright); background: var(--accent-soft); }
 .studio-body {
@@ -202,32 +203,40 @@
   font-size: 13px;
   min-width: 0;
 }
-.studio-composer-input {
-  flex: 1 1 100%;
-  min-width: 0;
+.studio-composer .mention-input,
+.studio-composer .mention-targets,
+.studio-composer > .section-hint { flex: 1 1 100%; min-width: 0; }
+.studio-composer .mention-targets { margin: 2px 6px 4px; }
+.studio-composer > .section-hint { padding: 0 10px; }
+.studio-composer .composer-input {
+  min-height: 0;
   max-height: 40vh;
   overflow-y: hidden;
   scrollbar-width: thin;
   scrollbar-color: var(--border-strong) transparent;
   resize: none;
-  field-sizing: fixed;
   background: transparent;
   border: none;
-  outline: none;
+  box-shadow: none;
   padding: 7px 10px;
-  font: inherit;
   font-size: 13px;
   line-height: 1.55;
-  color: inherit;
 }
+/* The composer sits at the bottom of the run, so references open upwards. */
+.studio-composer .mention-options { top: auto; bottom: calc(100% + 8px); }
+/* @ starts the action row under the text. */
+.studio-composer .composer-mention-trigger { order: 1; }
+.studio-composer .composer-mention-trigger button { font-size: 15px; color: var(--text-secondary); }
 .studio-composer-actions {
+  order: 1;
   display: flex;
-  flex: 1 1 100%;
+  flex: 1 1 auto;
   justify-content: flex-end;
   align-items: center;
   gap: 6px;
 }
 .studio-cancel:not([aria-busy="true"]) {
+  position: relative;
   width: var(--control-small);
   padding: 0;
 }

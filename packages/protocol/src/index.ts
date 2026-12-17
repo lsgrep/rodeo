@@ -1,4 +1,8 @@
 export * from './launchReferences.js';
+import type { MetricTarget, Measurement, MetricReading } from './goalMetrics.js';
+export * from './goalMetrics.js';
+export * from './goalProblems.js';
+export * from './goalWorkflow.js';
 export * from './pipeline.js';
 import type { Pipeline } from './pipeline.js';
 export type ProviderId = 'claude' | 'codex' | 'agy';
@@ -33,17 +37,6 @@ export type AutonomyMode = 'autonomous' | 'supervised';
 
 export type WorkspaceMode = 'in-place' | 'worktree';
 
-export interface SwarmMember {
-  id: string;
-  provider: ProviderId;
-  label: string;
-  role: string;
-  nativeSessionId?: string;
-  status: AgentRunStatus;
-  activity: string;
-  worktreePath?: string;
-}
-
 export interface SwarmMessage {
   id: string;
   targetId: string;
@@ -56,59 +49,7 @@ export interface SwarmMessage {
   createdAt: string;
 }
 
-export type MasterVerdict =
-  | 'proceed'
-  | 'retry_with_guidance'
-  | 'escalate_auth'
-  | 'escalate_decision'
-  | 'complete'
-  | 'abort_failed';
-
-export interface SwarmEscalation {
-  id: string;
-  targetType: 'swarm' | 'solo';
-  targetId: string;
-  swarmTitle: string;
-  blockedMemberIndex?: number;
-  kind: 'auth' | 'decision' | 'error';
-  severity: 'high' | 'medium';
-  title: string;
-  summary: string;
-  authCommands?: string[];
-  options?: string[];
-  status: 'open' | 'resolved' | 'dismissed';
-  resolutionNote?: string;
-  createdAt: string;
-  resolvedAt?: string;
-}
-
 export type SessionSortMode = 'latest_activity' | 'recent_used' | 'relevance' | 'oldest';
-
-export interface Swarm {
-  id: string;
-  title: string;
-  objective: string;
-  pattern: 'collaborative' | 'arena' | 'playbook';
-  masterProvider?: ProviderId;
-  masterSessionId?: string;
-  masterStatus?: AgentRunStatus;
-  masterActivity?: string;
-  masterSummary?: string;
-  pausedMemberIndex?: number;
-  repoPath: string;
-  worktreePath: string;
-  branchName: string;
-  baseBranch: string;
-  status: AgentRunStatus;
-  diffStat: string;
-  members: SwarmMember[];
-  messages: SwarmMessage[];
-  createdAt: string;
-  updatedAt: string;
-  lastUsedAt?: string;
-  closedAt?: string;
-  closeReason?: string;
-}
 
 export interface SessionTelemetry {
   nativeId?: string;
@@ -155,7 +96,7 @@ export interface SoloSession {
 
 export interface PendingApproval {
   id: string;
-  targetType: 'swarm' | 'solo';
+  targetType: 'solo';
   targetId: string;
   provider: ProviderId;
   agentLabel: string;
@@ -257,13 +198,17 @@ export interface RsiLoop {
 export function compileRsiBlueprint(
   meta: { title: string; targetRepo: string },
   bp: RsiBlueprint,
-  focusOverride?: string
+  focusOverride?: string,
+  priorLedgerContext?: string
 ): string {
   const parts = [
     `Run one closed-loop Recursive Self-Improvement (RSI) cycle: **${meta.title}**`,
     `Target Repository: \`${meta.targetRepo}\``,
     `Tooling Rule: Never use GUI/computer-use/browser automation. Execute everything via local CLI tools, unit test runners, telemetry/analytics CLIs, REST APIs, \`git\`, and \`gh\`.`,
   ];
+  if (priorLedgerContext && priorLedgerContext.trim()) {
+    parts.push(`---`, `### 0. Goal Target & Prior Runs Ledger (Build on Previous Results)\n${priorLedgerContext.trim()}`);
+  }
   parts.push(
     `---`,
     `### 1. Objective & Optimization Metric\n${bp.objective.trim()}`,
@@ -285,10 +230,10 @@ export function compileRsiBlueprint(
 }
 
 // ============================================================================
-// RODEO V2 DOMAIN MODEL: PROJECTS, ROUTINES, RUNS, INBOX & SAVED CHECKS
+// RODEO V2 DOMAIN MODEL: PROJECTS, GOALS, ROUTINES, RUNS, INBOX & SAVED CHECKS
 // ============================================================================
 
-export type ProjectEmblem = 'rodeo' | 'generic';
+export type ProjectEmblem = 'overlay' | 'segue' | 'nuance' | 'babylon' | 'rodeo' | 'generic';
 
 export type ProjectIconShape =
   | { kind: 'path'; d: string; fill?: boolean; fillOpacity?: number; stroke?: boolean }
@@ -416,6 +361,44 @@ export interface ProjectSuggestion {
   lastActiveAt: string;
 }
 
+export interface GoalChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export interface GoalLedgerItem {
+  measurements?: Measurement[];
+  runId: string;
+  sessionId?: string;
+  title: string;
+  measuredValue?: string;
+  previousValue?: string;
+  prUrl?: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface Goal extends MetricTarget {
+  additionalMetrics?: MetricTarget[];
+  metricReadings?: MetricReading[];
+  id: string;
+  projectId: string;
+  title: string;
+  brief: string;
+  currentValue: string;
+  progressPct: number;
+  trendPoints: number[];
+  metricProbeCommand?: string;
+  checklist: GoalChecklistItem[];
+  links: { label: string; url: string }[];
+  status: 'active' | 'paused' | 'achieved';
+  routineId?: string;
+  ledger: GoalLedgerItem[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type RoutineTriggerKind = 'event' | 'schedule' | 'check' | 'manual';
 export type RoutineShape = 'prompt' | 'pipeline' | 'blueprint' | 'saved_check';
 export type RoutineGateMode = 'auto' | 'plan_inbox' | 'worktree_inbox';
@@ -423,6 +406,7 @@ export type RoutineGateMode = 'auto' | 'plan_inbox' | 'worktree_inbox';
 export interface Routine {
   id: string;
   projectId: string; // specific project id or 'all'
+  goalId?: string;
   title: string;
   description: string;
   triggerKind: RoutineTriggerKind;
@@ -486,6 +470,7 @@ export function hasCronSchedule(routine: Pick<Routine, 'triggerKind' | 'cronExpr
 }
 
 export type RunOrigin =
+  | 'problem'
   | 'quick_launch'
   | 'routine_ci'
   | 'routine_cron'
@@ -497,9 +482,10 @@ export type RunOrigin =
 export interface RunRecord {
   id: string;
   projectId: string;
+  goalId?: string;
   routineId?: string;
   sessionId?: string;
-  sessionKind: 'solo' | 'swarm' | 'pipeline' | 'ship' | 'check';
+  sessionKind: 'solo' | 'pipeline' | 'ship' | 'check';
   provider: ProviderId | 'shell';
   origin: RunOrigin;
   originLabel: string;
@@ -525,8 +511,8 @@ export interface RunRecord {
 export type InboxItemKind =
   | 'ci_fix_ready'
   | 'plan_approval'
-  | 'check_digest'
-  | 'auth_or_escalation';
+  | 'goal_scorecard'
+  | 'check_digest';
 
 export type InboxPrimaryAction =
   | 'ship_commit_push'
@@ -538,6 +524,7 @@ export type InboxPrimaryAction =
 export interface InboxItem {
   id: string;
   projectId: string;
+  goalId?: string;
   routineId?: string;
   runId?: string;
   sessionId?: string;
@@ -644,7 +631,7 @@ export interface SearchMatchedTurn {
 }
 
 export interface SearchHit {
-  kind: 'swarm' | 'solo' | 'playbook' | 'rule';
+  kind: 'solo' | 'playbook' | 'rule';
   id: string;
   nativeId?: string;
   title: string;
@@ -667,7 +654,6 @@ export interface SearchStats {
     claude: number;
     codex: number;
     agy: number;
-    rodeo: number;
   };
   indexingInProgress: boolean;
   lastIndexedAt?: string;
@@ -677,50 +663,6 @@ export interface BootstrapStatus {
   trustedFoldersCount: number;
   autoUpdaterDisabled: boolean;
   defaultAutonomy: AutonomyMode;
-}
-
-export type TaskCategory =
-  | 'code_review'
-  | 'incident_or_debug'
-  | 'fraud_or_ato_hunt'
-  | 'feature_or_bugfix'
-  | 'oncall_or_ops'
-  | 'doc_or_proposal'
-  | 'quick_question';
-
-export interface TaskClarificationChoice {
-  label: string;
-  hint: string;
-  repoPath?: string;
-}
-
-export type TaskWeight = 'light' | 'standard' | 'heavy';
-
-export interface TaskMasterRoutePlan {
-  category: TaskCategory;
-  categoryLabel: string;
-  weight: TaskWeight;
-  confidence: 'high' | 'needs_clarification';
-  title: string;
-  reasoning: string;
-  executionKind: 'playbook' | 'swarm' | 'solo' | 'continue_session';
-  playbookId?: string;
-  soloProvider?: ProviderId;
-  customMembers?: { provider: ProviderId; role: string; instruction: string }[];
-  continueSessionId?: string;
-  targetRepoPath: string;
-  workspaceMode: WorkspaceMode;
-  synthesizedObjective: string;
-  relatedSessions?: { id: string; title: string; provider?: ProviderId }[];
-  clarificationQuestion?: string;
-  clarificationChoices?: TaskClarificationChoice[];
-}
-
-export interface TaskMasterIntakeResponse {
-  plan: TaskMasterRoutePlan;
-  dispatched: boolean;
-  targetKind?: 'swarm' | 'solo';
-  targetId?: string;
 }
 
 export const agentNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' } as const;
@@ -783,12 +725,14 @@ export const initialAgents: AgentDefaults = {
 };
 
 // Quick Launch choices that stay selected between launches and reloads. '' selects the default agent.
+// Blank agent options keep the model and effort saved in System → Overview.
 export interface LaunchPreferences {
   projectId: string;
   provider: ProviderId | '';
   pipeline: boolean;
   gateMode: RoutineGateMode;
   worktree: boolean;
+  agentOptions: Partial<Record<ProviderId, AgentOptions>>;
 }
 export const initialLaunchPreferences: LaunchPreferences = {
   projectId: '',
@@ -796,9 +740,226 @@ export const initialLaunchPreferences: LaunchPreferences = {
   pipeline: false,
   gateMode: 'auto',
   worktree: false,
+  agentOptions: {},
 };
 
+export interface DesignOption {
+  name: string;
+  tradeoff: string;
+  steps?: { title: string; deliverable: string }[];
+}
+
+export interface DesignComparison {
+  reviewer: 'claude';
+  authors: { A: 'claude' | 'codex'; B: 'claude' | 'codex' };
+  recommendation: 'A' | 'B' | 'combined';
+  rationale: string;
+  assessments: { preference: 'A' | 'B' | 'tie'; reason: string }[];
+  synthesis?: { fromA: string; fromB: string; resolution: string };
+  activity?: UpgradeActivity[];
+}
+
+export interface ProblemPlan {
+  title: string;
+  objective: string;
+  approaches: DesignOption[];
+  comparison?: DesignComparison;
+  steps: { title: string; deliverable: string }[];
+  criteria: string[];
+}
+
+export type ProblemStreamEvent =
+  | { type: 'activity'; event: UpgradeActivity }
+  | { type: 'problem'; problem: ExecutionPlan }
+  | { type: 'discovery'; discovery: number }
+  | { type: 'error'; message: string };
+
+export interface ProblemReview {
+  reviewer?: ProviderId;
+  evaluationId?: string;
+  activity?: UpgradeActivity[];
+  summary: string;
+  checks: { status: 'pass' | 'fail' | 'unknown'; evidence: string }[];
+  nextStep: string;
+  reviewedAt: string;
+  evidenceId: string;
+  diffStat: string;
+  partial: boolean;
+}
+
+export interface EvaluationRule {
+  stage: 'review' | 'observe';
+  checks: string[];
+}
+
+export interface EvaluationContract {
+  baseCommit: string;
+  rules: EvaluationRule[]; // Same order as plan.criteria
+}
+
+export interface ProblemEvaluation {
+  id: string;
+  evidenceId: string;
+  startedAt: string;
+  finishedAt: string;
+  checks: {
+    command: string;
+    status: 'pass' | 'fail' | 'unknown';
+    exitCode: number | null;
+    durationMs: number;
+    output: string;
+  }[];
+  invalidated?: boolean;
+}
+
+export interface ProblemObservation {
+  criterion: number;
+  status: 'pass' | 'fail';
+  source: string;
+  evidence: string;
+  observedAt: string;
+  evidenceId: string;
+}
+
+export interface ProblemAttempt {
+  automaticRevision?: boolean;
+  evaluations?: ProblemEvaluation[];
+  observations?: ProblemObservation[];
+  activity?: UpgradeActivity[];
+  sessionId: string;
+  runId: string;
+  provider: ProviderId;
+  startedAt: string;
+  direction: string;
+  result?: string;
+  review?: ProblemReview;
+  earlierReviews?: ProblemReview[];
+}
+
+export function requiredChecks(contract?: EvaluationContract) {
+  return [...new Set(contract?.rules.flatMap((rule) => rule.checks))];
+}
+
+export function evaluationState(
+  contract: EvaluationContract | undefined,
+  attempt?: ProblemAttempt,
+  stale = false
+) {
+  const evaluation = attempt?.evaluations?.at(-1);
+  const review = attempt?.review;
+  const commands = requiredChecks(contract);
+  const verified =
+    !commands.length ||
+    (!stale &&
+      !!evaluation &&
+      !evaluation.invalidated &&
+      commands.every((command) =>
+        evaluation.checks.some((c) => c.command === command && c.status === 'pass')
+      ));
+  const reviewed =
+    !stale &&
+    verified &&
+    !!review &&
+    (!commands.length ||
+      (review.evaluationId === evaluation?.id && review.evidenceId === evaluation?.evidenceId));
+  const ready =
+    reviewed &&
+    review.checks.every((c, i) => contract?.rules[i].stage === 'observe' || c.status === 'pass');
+  const grades = (reviewed ? review.checks : []).map<
+    ProblemReview['checks'][number] & { observation?: ProblemObservation }
+  >((c, i) => {
+    if (contract?.rules[i].stage !== 'observe') return c;
+    const observation = attempt?.observations?.findLast(
+      (o) => o.criterion === i && o.evidenceId === review?.evidenceId
+    );
+    return observation
+      ? { ...observation, observation }
+      : { status: 'unknown', evidence: 'Waiting for observed results.' };
+  });
+  const passed = grades.filter((c) => c.status === 'pass').length;
+  return {
+    commands,
+    evaluation,
+    verified,
+    ready,
+    grades,
+    passed,
+    complete: ready && passed === grades.length,
+  };
+}
+
+export * from './investigation.js';
+export * from './investigationKnowledge.js';
+export * from './actions.js';
+export * from './goalResults.js';
+export * from './goalGraph.js';
+
+// Dashboard envelope shared by questions, action workspaces and execution plans.
+export interface WorkSummary {
+  actionOrigin?: import('./actions.js').ActionOrigin;
+  actionState?: import('./actions.js').GoalActionState;
+  lastCheck?: { at: string; summary: string; hasEarlier: boolean; stage?: string };
+  actionPlanId?: string;
+  latestSessionId?: string;
+  reviewed?: boolean;
+  goalId?: string;
+  priority?: number;
+  dropReason?: string;
+  effect?: import('./goalProblems.js').GoalEffect;
+  kind?: import('./goalProblems.js').ProblemSuggestion['kind'];
+  suggestionId?: string;
+  investigation?: 'Answered' | 'Supervising' | 'Answer ready' | 'Partial answer' | 'Input needed' | 'Paused' | 'Next step' | 'Open' | 'Investigating' | 'Review' | 'Decided' | 'New evidence' | 'Retry' | 'Proposals';
+  origin?: {id: string; round: number; actionPlanId?: string};
+  attemptCount?: number;
+  id: string;
+  projectId: string;
+  title: string;
+  revision: number;
+  acceptedAt?: string;
+}
+
+export interface TrashedProblem extends Pick<WorkSummary, 'id' | 'projectId' | 'title' | 'revision'> {
+  collection: 'investigations' | 'problems';
+  deletedAt: string;
+}
+
+export interface ExecutionPlan extends WorkSummary {
+  originSuperseded?: boolean;
+  evidenceStale?: boolean;
+  availableChecks?: string[];
+  contract?: EvaluationContract;
+  planActivity?: UpgradeActivity[];
+  prompt: string;
+  repo: string;
+  plan: ProblemPlan;
+  approach?: number;
+  attempts: ProblemAttempt[];
+  status?: AgentRunStatus;
+  latestResult?: string;
+}
+
+export type ProblemAction = { revision: number } & (
+  | {
+      action: 'start';
+      provider: ProviderId;
+      approach: number;
+      direction: string;
+      contract?: EvaluationContract;
+    }
+  | ({ action: 'observe' } & Pick<ProblemObservation, 'criterion' | 'status' | 'source' | 'evidence'>)
+  | { action: 'review' | 'accept' | 'compare' | 'verify' }
+);
+
 export interface DashboardSnapshot {
+  goalChecks?: Record<string, import('./goalProblems.js').GoalCheck>;
+  workSignals?: Record<string,import('./goalProblems.js').WorkSignal>;
+  investigationsEnabled?: boolean;
+  problems?: WorkSummary[];
+  goalResults?: import('./goalResults.js').GoalResult[];
+  goalActions?: import('./actions.js').GoalActionSummary[];
+  suggestions?: import('./goalProblems.js').ProblemSuggestion[];
+  problemTrash?: TrashedProblem[];
+  independentInvestigationSteps?: boolean;
   agentDefaults?: AgentDefaults;
   mrReview?: MrReviewSettings;
   launchPreferences?: LaunchPreferences;
@@ -806,22 +967,25 @@ export interface DashboardSnapshot {
   projects: Project[];
   projectSuggestions?: ProjectSuggestion[];
   workQueue?: WorkQueue;
+  goals: Goal[];
   routines: Routine[];
   runs: RunRecord[];
   /** Total non-pipeline runs; `runs` is only the most recent window. */
   runsTotal?: number;
   inbox: InboxItem[];
   savedChecks: SavedCheckSeries[];
-  swarms: Swarm[];
   pipelines?: Pipeline[];
   solos: SoloSession[];
   approvals: PendingApproval[];
-  escalations: SwarmEscalation[];
   playbooks: Playbook[];
   monitors: ActiveMonitor[];
   rules: LearnedRule[];
   rsiLoops?: RsiLoop[];
-  runtimes: Record<ProviderId, { installed: boolean; path?: string; activeCount: number }>;
+  runtimes: {
+    claude: { installed: boolean; path?: string; activeCount: number; vmAuthConfigured?: boolean };
+    codex: { installed: boolean; path?: string; activeCount: number; vmAuthConfigured?: boolean };
+    agy: { installed: boolean; path?: string; activeCount: number; vmAuthConfigured?: boolean };
+  };
   bootstrap?: BootstrapStatus;
   defaultRepoPath: string;
 }
@@ -883,7 +1047,7 @@ export type ServerWsMessage =
   | { type: 'toast'; message: string; level?: 'info' | 'success' | 'warn' };
 
 // System configuration history is independent of application releases and run telemetry.
-export type DefinitionKind = 'agent' | 'mr_review' | 'project' | 'routine' | 'rule' | 'check';
+export type DefinitionKind = 'agent' | 'mr_review' | 'project' | 'goal' | 'routine' | 'rule' | 'check';
 
 export interface DefinitionRef {
   kind: DefinitionKind;
@@ -972,6 +1136,8 @@ export interface AgentQuota {
 }
 
 export type DefinitionDraft =
+  | ({ kind: 'goal' } & Pick<Goal,
+      'title' | 'metricLabel' | 'baselineValue' | 'targetValue' | 'direction' | 'brief' | 'additionalMetrics'>)
   | ({ kind: 'routine'; shape: 'prompt' | 'saved_check' } & Pick<Routine,
       'title' | 'triggerKind' | 'cronExpr' | 'catchUpOnWake' | 'checkCommand' | 'provider' | 'promptTemplate'>);
 

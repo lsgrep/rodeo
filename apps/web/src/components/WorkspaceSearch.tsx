@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Autocomplete } from '@base-ui/react/autocomplete';
 import { Dialog } from '@base-ui/react/dialog';
 import {
@@ -11,18 +11,35 @@ import {
 } from '@rodeo/protocol';
 import { api } from '../api';
 import { formatRelativeOnly } from '../utils/time';
-import { renderHighlightedSnippet } from './HistoricalSearchView';
+import { WorkMark } from './ActivityMotion';
 import { ProviderGlyph, RodeoIcon, type IconName } from './Icons';
+
+function renderHighlightedSnippet(snippet: string): ReactNode {
+  if (!snippet) return null;
+  const parts = snippet.split(/(\[\[MARK\]\][\s\S]*?\[\[\/MARK\]\])/g);
+  return parts.map((part, i) => {
+    if (part.startsWith('[[MARK]]') && part.endsWith('[[/MARK]]')) {
+      return (
+        <mark key={i} className="hl-mark">
+          {part.slice(8, -9)}
+        </mark>
+      );
+    }
+    return <Fragment key={i}>{part}</Fragment>;
+  });
+}
 
 export type WorkspaceDestination = {
   view:
     | 'inbox'
+    | 'results'
+    | 'problems'
     | 'projects'
+    | 'goals'
     | 'pipelines'
     | 'routines'
     | 'runs'
     | 'checks'
-    | 'search'
     | 'gitlab'
     | 'system'
     | 'logs'
@@ -109,6 +126,7 @@ export function buildWorkspaceDestinations(
       detail: 'Workspace · ' + shortcutKey('P', platform),
       searchText: 'Inbox Quick Launch Workspace composer waiting',
     },
+    { view: 'goals', icon: 'goal', title: 'Goals', detail: 'Workspace · Problems' },
     {
       view: 'pipelines',
       icon: 'branch',
@@ -122,13 +140,6 @@ export function buildWorkspaceDestinations(
       title: 'Runs',
       detail: 'Workspace · Sessions',
       searchText: 'Runs Studio Sessions transcripts live TUI',
-    },
-    {
-      view: 'search',
-      icon: 'search',
-      title: 'Instruction History',
-      detail: 'Telemetry · Full-text search',
-      searchText: 'Instruction History full-text search past sessions transcripts',
     },
     { view: 'system', icon: 'audit', title: 'Overview', detail: 'System' },
     { view: 'upgrades', icon: 'spark', title: 'Upgrades', detail: 'System' },
@@ -153,6 +164,20 @@ export function buildWorkspaceDestinations(
       project: p.id,
     });
   for (const [view, icon, kind, rows] of [
+    [
+      'results',
+      'goal',
+      'Result',
+      (snapshot.goalResults ?? []).map((r) => ({
+        id: r.actionId + '/' + r.id,
+        projectId: r.projectId,
+        title: r.verdict + ' · ' + (r.window?.end ?? r.at.slice(0, 10)) + ' · ' + r.actionTitle,
+      })),
+    ],
+    ['problems', 'branch', 'Action', snapshot.goalActions ?? []],
+    ['problems', 'branch', 'Implementation', snapshot.goalActions?.flatMap((a) => a.plans) ?? []],
+    ['problems', 'branch', 'Problem', snapshot.problems ?? []],
+    ['goals', 'goal', 'Goal', snapshot.goals],
     ['routines', 'routine', 'Routine', snapshot.routines],
     ['checks', 'check', 'Check', snapshot.savedChecks],
   ] as const) {
@@ -169,7 +194,7 @@ export function buildWorkspaceDestinations(
 
   const ftsById = new Map<string, { hit: SearchHit; rank: number }>();
   for (const [idx, hit] of ftsHits.entries()) {
-    if ((hit.kind === 'solo' || hit.kind === 'swarm') && !hit.isInternalSubrun) {
+    if (hit.kind === 'solo' && !hit.isInternalSubrun) {
       ftsById.set(hit.id, { hit, rank: idx });
     }
   }
@@ -202,9 +227,8 @@ export function buildWorkspaceDestinations(
       projects.get(r.projectId) ||
       (r.repoPath ? r.repoPath.split('/').filter(Boolean).at(-1) : undefined);
     const agentLabel = r.provider === 'shell' ? 'Ship' : agentNames[r.provider];
-    const kindLabel = r.sessionKind === 'swarm' ? 'Swarm' : 'Session';
     const rel = formatRelativeOnly(r.updatedAt);
-    const detail = [kindLabel, agentLabel, projName, rel].filter(Boolean).join(' · ');
+    const detail = ['Session', agentLabel, projName, rel].filter(Boolean).join(' · ');
     const headLower = (r.title + ' ' + detail).toLowerCase();
     const missingTokens = tokens.filter((t) => !headLower.includes(t));
 
@@ -302,20 +326,16 @@ export function buildWorkspaceDestinations(
   }
 
   for (const [idx, hit] of ftsHits.entries()) {
-    if ((hit.kind !== 'solo' && hit.kind !== 'swarm') || hit.isInternalSubrun) continue;
+    if (hit.kind !== 'solo' || hit.isInternalSubrun) continue;
     if (seenSessionKeys.has(hit.id)) continue;
     seenSessionKeys.add(hit.id);
     const projId = matchProjectIdForPath(hit.cwd, snapshot.projects);
     const projName =
       (projId && projects.get(projId)) ||
       (hit.cwd ? hit.cwd.split('/').filter(Boolean).at(-1) : undefined);
-    const agentLabel = hit.provider
-      ? agentNames[hit.provider]
-      : hit.kind === 'swarm'
-        ? 'Swarm'
-        : undefined;
+    const agentLabel = hit.provider ? agentNames[hit.provider] : undefined;
     const rel = hit.updatedAt ? formatRelativeOnly(hit.updatedAt) : '';
-    const detail = [hit.kind === 'swarm' ? 'Swarm' : 'Session', agentLabel, projName, rel]
+    const detail = ['Session', agentLabel, projName, rel]
       .filter(Boolean)
       .join(' · ');
     items.push({
@@ -349,6 +369,9 @@ export function buildWorkspaceDestinations(
     });
   }
 
+  if (snapshot.investigationsEnabled === false) {
+    return items.filter(({ view }) => view !== 'goals' && view !== 'problems' && view !== 'results');
+  }
   return items;
 }
 
@@ -534,7 +557,7 @@ export function WorkspaceSearch({
               <Autocomplete.Input
                 ref={input}
                 aria-label="Search workspace and sessions"
-                placeholder="Search sessions, projects, routines, checks…"
+                placeholder="Search sessions, projects, goals, routines, checks…"
               />
               <Dialog.Close aria-label="Close search">Esc</Dialog.Close>
             </div>
@@ -551,7 +574,9 @@ export function WorkspaceSearch({
                     jump(highlight ? { ...item, highlight } : item);
                   }}
                 >
-                  {item.view === 'runs' && item.id ? (
+                  {item.id && (item.view === 'goals' || item.view === 'problems') && snapshot.workSignals?.[item.id] ? (
+                    <WorkMark signal={snapshot.workSignals[item.id]} />
+                  ) : item.view === 'runs' && item.id ? (
                     <SessionProviderGlyph provider={item.provider} fallbackIcon={item.icon} />
                   ) : (
                     <RodeoIcon name={item.icon} size={16} />

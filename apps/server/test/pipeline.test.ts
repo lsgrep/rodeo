@@ -57,7 +57,8 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
               route: 'solo',
               title: 'Adjust UI Component',
               reasoning: 'Single focused UI task — fastest with one Solo agent.',
-              solo: { provider: 'claude', useWorktree: false },
+              // Older planners may suggest settings that conflict with Quick Launch.
+              solo: { provider: 'codex', useWorktree: false },
             }),
           };
         }
@@ -210,11 +211,13 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
   const fastSolo = await orchestrator.intakeRequest({
     objective: 'Need to show the original prompt and proposed pipeline abstractions etc',
     preferredProvider: 'agy',
+    useWorktreePreference: false,
     repoPath: repoDir,
   });
   assert.equal(fastSolo.route, 'solo');
   if (fastSolo.route === 'solo') {
     assert.equal(fastSolo.provider, 'agy');
+    assert.equal(fastSolo.useWorktree, false);
   }
 
   // 2. Ambiguous multi-area request where Architect decides Solo is better -> honors Solo!
@@ -225,7 +228,8 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
   });
   assert.equal(archSolo.route, 'solo');
   if (archSolo.route === 'solo') {
-    assert.equal(archSolo.provider, 'claude');
+    assert.equal(archSolo.provider, db.versions.agents().provider);
+    assert.equal(archSolo.useWorktree, true);
   }
 
   // 3. Complex cross-stack request -> Architect proposes Dynamic Pipeline at Approval Gate (`draft`) + Inbox item!

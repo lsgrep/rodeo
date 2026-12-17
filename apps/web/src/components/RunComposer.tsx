@@ -1,28 +1,23 @@
 import { Square } from 'lucide-react';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { api } from '../api';
 import { RunWord } from './Icons';
 import { usePastedAttachments } from './LaunchImages';
+import { UpgradeMentions } from './UpgradeMentions';
+import { useLaunchMentions } from './useLaunchMentions';
 import { ActionButton, Button } from './ui/button';
 
-export function RunComposer({ targetId, swarm, onCancel, notify }: {
+export function RunComposer({ targetId, projectId, onCancel, notify }: {
   targetId: string;
-  swarm: boolean;
+  projectId: string;
   onCancel?: () => Promise<void>;
   notify: (message: string) => void;
 }) {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
-  const box = useRef<HTMLTextAreaElement>(null);
-  useLayoutEffect(() => {
-    const el = box.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-    el.style.overflowY = el.scrollHeight > el.clientHeight ? 'auto' : 'hidden';
-  }, [text]);
+  const mentions = useLaunchMentions(text, projectId);
   const images = usePastedAttachments(sending, notify);
-  const canSend = !!targetId && !sending && (!!text.trim() || images.attached);
+  const canSend = !!targetId && !sending && !mentions.unresolved && (mentions.hasRequest || images.attached);
 
   async function send() {
     if (!canSend) return;
@@ -31,8 +26,10 @@ export function RunComposer({ targetId, swarm, onCancel, notify }: {
       const message = text.trim();
       const attachments = await images.encode();
       const texts = images.texts();
-      if (swarm) await api.sendSwarmMessage(targetId, '@swarm', message, attachments, texts);
-      else await api.sendSoloMessage(targetId, message, attachments, texts);
+      const refs = mentions.selected.length
+        ? mentions.selected.map(({ kind, id, token }) => ({ kind, id, token }))
+        : undefined;
+      await api.sendSoloMessage(targetId, message, attachments, texts, refs);
       setText('');
       images.clear();
     } catch (error) {
@@ -45,23 +42,20 @@ export function RunComposer({ targetId, swarm, onCancel, notify }: {
   return (
     <div className="studio-composer">
       {images.previews}
-      <textarea
-        ref={box}
-        rows={1}
-        className="studio-composer-input"
+      <UpgradeMentions
+        inputId="run-follow-up"
+        choices={mentions.choices}
+        selected={mentions.selected}
         value={text}
-        readOnly={sending}
-        onChange={event => setText(event.target.value)}
-        onPaste={images.onPaste}
-        onKeyDown={event => {
-          if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            void send();
-          }
-        }}
-        aria-label="Follow up"
-        placeholder={images.attached ? 'Add instructions for the attachments…' : 'Follow up, paste an image or paste text…'}
+        disabled={sending}
+        placeholder={images.attached ? 'Add instructions for the attachments…' : 'Follow up, @ to mention, paste an image or text…'}
+        onChange={setText}
+        onPreview={() => void send()}
+        composer={{ onPaste: images.onPaste, message: mentions.message, label: 'Follow up', chat: true }}
       />
+      {mentions.unresolved && !mentions.message && (
+        <p className="section-hint" role="alert">Remove the incomplete reference and select it again with @.</p>
+      )}
       <div className="studio-composer-actions">
         {onCancel && (
           <ActionButton

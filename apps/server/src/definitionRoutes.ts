@@ -62,7 +62,7 @@ export function registerDefinitionRoutes(
         repos,
         githubRemote: req.body.githubRemote ?? existing?.githubRemote,
         ciBranches: req.body.ciBranches || existing?.ciBranches || defaults.ciBranches,
-        ciStatus: req.body.ciStatus || existing?.ciStatus || 'Not checked',
+        ciStatus: req.body.ciStatus || existing?.ciStatus || 'Armed',
         dataSources: req.body.dataSources || existing?.dataSources || defaults.dataSources,
         shipCommands: req.body.shipCommands || existing?.shipCommands || defaults.shipCommands,
         createdAt: existing?.createdAt || now,
@@ -90,6 +90,7 @@ export function registerDefinitionRoutes(
     const shape = req.body.shape || existing?.shape || 'prompt';
     const triggerKind = req.body.triggerKind || existing?.triggerKind || 'manual';
     const blueprint = shape === 'blueprint' ? req.body.blueprint || existing?.blueprint : undefined;
+    const goalId = (req.body.goalId ?? existing?.goalId) || undefined;
     const cronExpr =
       triggerKind === 'schedule' ? (req.body.cronExpr ?? existing?.cronExpr) : undefined;
     if (triggerKind === 'schedule' && !existing && !validCron(cronExpr)) {
@@ -104,6 +105,12 @@ export function registerDefinitionRoutes(
       targetRepo !== existing.targetRepo ||
       req.body.projectId !== existing.projectId ||
       checkCommand !== existing.checkCommand;
+    if (goalId && (goalId !== existing?.goalId || req.body.projectId !== existing?.projectId)) {
+      const goal = db.getGoal(goalId);
+      if (!goal || (req.body.projectId !== 'all' && goal.projectId !== req.body.projectId)) {
+        return reply.code(400).send({ error: 'Choose a goal in the selected project.' });
+      }
+    }
     const promptTemplate =
       shape === 'blueprint' && blueprint
         ? compileRsiBlueprint({ title: req.body.title.trim(), targetRepo }, blueprint)
@@ -115,6 +122,7 @@ export function registerDefinitionRoutes(
     const rt: Routine = {
       id: existing?.id || `rt-${crypto.randomUUID().slice(0, 8)}`,
       projectId: req.body.projectId,
+      goalId,
       title: req.body.title.trim(),
       description: req.body.description?.trim() || existing?.description || req.body.title.trim(),
       triggerKind,
@@ -143,6 +151,12 @@ export function registerDefinitionRoutes(
     };
     db.versions.commit(`${existing ? 'Updated' : 'Created'} routine · ${rt.title}`, () => {
       db.upsertRoutine(rt);
+      if (existing?.goalId && existing.goalId !== rt.goalId) {
+        const previous = db.getGoal(existing.goalId);
+        if (previous?.routineId === rt.id) {
+          db.upsertGoal({ ...previous, routineId: undefined, updatedAt: now });
+        }
+      }
       if (rt.shape === 'saved_check') {
         const series = db
           .listSavedChecks()

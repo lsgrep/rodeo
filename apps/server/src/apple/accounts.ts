@@ -122,7 +122,7 @@ export function accountManager(
     const saved = profile(provider);
     let volume = saved?.volume;
     let signedIn = false;
-    let error = 'Apple Container could not start. Check the service and run npm run setup:apple.';
+    let error = 'Apple Container could not start. Check the service and run npx rdo.run setup:apple.';
     try {
       if (action === 'disconnect') {
         if (!volume) return;

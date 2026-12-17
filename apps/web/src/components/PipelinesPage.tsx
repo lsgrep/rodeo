@@ -12,7 +12,7 @@ import { api } from '../api';
 import { formatMessageTimestamp, formatRelativeOnly } from '../utils/time';
 import { RunWave } from './ActivityMotion';
 import { Picker, Segments, projectOptions } from './Controls';
-import { ProjectEmblemIcon, ProviderTag, RodeoIcon } from './Icons';
+import { ProjectEmblemIcon, ProviderGlyph, ProviderTag, RodeoIcon } from './Icons';
 import { PipelineWorkspace } from './PipelineWorkspace';
 import { ActionButton, Button } from './ui/button';
 import { Input } from './ui/input';
@@ -161,6 +161,12 @@ export function PipelinesPage({
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
+  const statusCounts = useMemo(() => {
+    const inProject = pipelines.filter((p) => activeProject === 'all' || p.projectId === activeProject);
+    const done = inProject.filter((p) => ['completed', 'closed'].includes(p.status)).length;
+    return { all: inProject.length, active: inProject.length - done, done };
+  }, [pipelines, activeProject]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return pipelines.filter((p) => {
@@ -256,12 +262,9 @@ export function PipelinesPage({
               value={statusFilter}
               onChange={setStatusFilter}
               options={[
-                { value: 'all', label: `All · ${pipelines.filter((p) => activeProject === 'all' || p.projectId === activeProject).length}` },
-                {
-                  value: 'active',
-                  label: `Active · ${pipelines.filter((p) => (activeProject === 'all' || p.projectId === activeProject) && !['completed', 'closed'].includes(p.status)).length}`,
-                },
-                { value: 'done', label: 'Done' },
+                { value: 'all', label: `All · ${statusCounts.all}` },
+                { value: 'active', label: `Active · ${statusCounts.active}` },
+                { value: 'done', label: `Done · ${statusCounts.done}` },
               ]}
             />
             <label>
@@ -325,7 +328,9 @@ export function PipelinesPage({
 
                 <span className="pipeline-rail-agents">
                   {providers.map((prov) => (
-                    <span key={prov} className={`choice-dot choice-${prov}`} title={agentNames[prov]} />
+                    <span key={prov} className="pipeline-rail-glyph" title={agentNames[prov]}>
+                      <ProviderGlyph provider={prov} size={11.5} tinted />
+                    </span>
                   ))}
                   <span className="pipeline-rail-flow">
                     {p.strategySummary || `${p.stages.length} stages`}
@@ -465,8 +470,8 @@ export function PipelinesPage({
                       <RodeoIcon name="branch" size={12} />{' '}
                       {selected.promotedBranchName || selected.baseBranch || 'main'}
                     </span>
-                    <span className="tag-soft mono" style={{ fontSize: 11 }}>
-                      {completedStages}/{selected.stages.length} stages complete
+                    <span className="pipeline-meta-group">
+                      {completedStages}/{selected.stages.length} stages
                     </span>
                     <span className="meta-inline" style={{ gap: 4 }}>
                       {selectedProviders.map((prov) => (

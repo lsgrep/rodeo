@@ -1,10 +1,10 @@
+import { addCheckAndRule } from './definitions.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import Fastify from 'fastify';
-import { addCheckAndRule } from './definitions.js';
 import type { UpgradePreview } from '@rodeo/protocol';
 
 test('system upgrades preview, apply, restore and persist without reverting telemetry', async (t) => {
@@ -42,6 +42,8 @@ test('system upgrades preview, apply, restore and persist without reverting tele
       return { matches: [{ key, reason: 'Test match' }] };
     }
   );
+  const { registerGoalRoutes } = await import('../src/goals/routes.js');
+  registerGoalRoutes(app, db, () => {});
   registerDefinitionRoutes(app, db, () => {});
   const post = async (url: string, payload: object, code = 200) => {
     const res = await app.inject({ method: 'POST', url, payload });
@@ -56,23 +58,24 @@ test('system upgrades preview, apply, restore and persist without reverting tele
   assert.equal(db.versions.current(), 1);
   const { routine: rt, rule } = addCheckAndRule(db);
   const base = db.versions.current();
-  const { routine } = await post('/api/routines', {
+  const { goal } = await post('/api/goals', {
     projectId: proj.id,
     title: 'Weekly sales',
+    targetValue: '100',
   });
   const scope = { kind: 'routine', id: rt.id };
-  const prompt = 'Move the morning check to 10, rename the weekly routine and rename the project';
+  const prompt = 'Move the morning check to 10, update sales target and rename the project';
   answer = {
     edits: [
       { ...scope, patch: { cronExpr: '0 10 * * *' } },
-      { kind: 'routine', id: routine.id, patch: { title: 'Weekly review' } },
+      { kind: 'goal', id: goal.id, patch: { targetValue: '200' } },
       { kind: 'project', id: proj.id, patch: { name: 'Renamed' } },
     ],
   };
   await preview({ prompt, scope }, 422);
-  const mentions = [scope, { kind: 'routine', id: routine.id }];
+  const mentions = [scope, { kind: 'goal', id: goal.id }];
   await preview({ prompt, mentions }, 422);
-  assert.deepEqual(sent.sort(), [rt.id, routine.id].sort());
+  assert.deepEqual(sent.sort(), [rt.id, goal.id].sort());
   await preview({ prompt, mentions: [...mentions, { kind: 'project', id: 'missing' }] }, 404);
   await preview({ prompt, mentions, scope }, 400);
   await preview({ restoreVersion: base, mentions }, 400);
@@ -85,10 +88,16 @@ test('system upgrades preview, apply, restore and persist without reverting tele
   assert.equal(db.getRoutine(rt.id)?.cronExpr, rt.cronExpr);
   assert.equal(db.getProject(proj.id)?.name, proj.name);
   const stale = await preview({ prompt });
-  db.upsertRoutine({ ...routine, runCount: 5 });
+  db.recordGoalMetric(goal.id, {
+    runId: '1',
+    title: 'Run',
+    measuredValue: '50',
+    createdAt: goal.createdAt,
+    summary: 'ready',
+  });
   await apply(draft);
-  assert.equal(db.getRoutine(routine.id)?.runCount, 5);
   assert.equal(db.versions.current(), base + 2);
+  assert.equal(db.getGoal(goal.id)?.progressPct, 25);
   assert.equal(db.getProject(proj.id)?.name, 'Renamed');
   assert.equal(db.getRoutine(rt.id)?.cronExpr, '0 10 * * *');
   await apply(stale, 409);
@@ -101,11 +110,12 @@ test('system upgrades preview, apply, restore and persist without reverting tele
   assert.equal(db.getProject(proj.id)?.name, 'Renamed');
   await apply(await preview({ restoreVersion: base + 1 }));
   assert.equal(db.getProject(proj.id)?.name, proj.name);
-  assert.equal(db.getRoutine(routine.id)?.title, routine.title);
+  assert.equal(db.getGoal(goal.id)?.ledger[0].measuredValue, '50');
+  assert.equal(db.getGoal(goal.id)?.progressPct, 50);
   await apply(await preview({ restoreVersion: base }));
-  assert.equal(db.getRoutine(routine.id), undefined);
+  assert.equal(db.getGoal(goal.id), undefined);
   await apply(await preview({ restoreVersion: base + 2 }));
-  assert.equal(db.getRoutine(routine.id)?.runCount, 5);
+  assert.equal(db.getGoal(goal.id)?.ledger[0].measuredValue, '50');
   assert.equal(db.versions.current(), base + 6);
   for (const patch of [
     { runCount: 0 },

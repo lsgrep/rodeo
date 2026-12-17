@@ -4,7 +4,7 @@ import Fastify from 'fastify';
 import { registerDefinitionRoutes } from '../src/definitionRoutes.js';
 import type { RodeoDb } from '../src/db/database.js';
 
-test('previewing a new routine only uses the submitted description', async (t) => {
+test('previewing a new goal or routine only uses the submitted description', async (t) => {
   const app = Fastify();
   t.after(() => app.close());
   let draft: unknown;
@@ -29,12 +29,26 @@ test('previewing a new routine only uses the submitted description', async (t) =
     assert.equal(result.statusCode, status, result.body);
     return result.json();
   }
-  await preview('goal', 'Create a sales target', 400);
-  await preview('routine', '  ', 400);
+  await preview('goal', '  ', 400);
   await preview('project', 'Create a project', 400);
   assert.equal(calls, 0);
+  const goal = {
+    title: 'Faster builds',
+    metricLabel: 'Build time (min)',
+    baselineValue: '15',
+    targetValue: '5',
+    direction: 'lower',
+    brief: 'Keep tests.',
+  };
+  draft = goal;
+  assert.deepEqual(await preview('goal', 'Reduce build time from 15 to 5 minutes. Keep tests.'), {
+    kind: 'goal',
+    ...goal,
+  });
+  draft = { ...goal, id: 'existing' };
+  await preview('goal', 'Reduce build time', 422);
   draft = { clarification: 'Which metric?' };
-  assert.equal((await preview('routine', 'Improve something', 422)).message, 'Which metric?');
+  assert.equal((await preview('goal', 'Improve something', 422)).message, 'Which metric?');
   const routine = {
     title: 'Build review',
     triggerKind: 'schedule',

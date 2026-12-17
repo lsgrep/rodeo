@@ -1,3 +1,4 @@
+import { meshSockets } from './access.js';
 import { once } from 'node:events';
 import { rmSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -24,13 +25,21 @@ export async function runHost(create: typeof createSessionHost) {
   const host = await create(repoRoot, webDist);
   await host.app.listen({ path: paths.api });
 
+  rmSync(paths.mesh, { force: true });
+  const mesh = createServer(socket => {
+    meshSockets.add(socket);
+    host.app.server.emit('connection', socket);
+  });
+  mesh.listen(paths.mesh);
+  await once(mesh, 'listening');
+
   let listeners = 0;
   let timer: NodeJS.Timeout;
   const control = createServer(socket => {
     clearTimeout(timer);
     listeners++;
     socket.on('error', () => socket.destroy());
-    socket.write(JSON.stringify({ edition: 'core', repoRoot, pid: process.pid }) + '\n');
+    socket.write(JSON.stringify({ authenticated: true, repoRoot, pid: process.pid }) + '\n');
     socket.on('close', () => {
       if (--listeners === 0) timer = setTimeout(retireWhenIdle, 250);
     });
@@ -41,6 +50,7 @@ export async function runHost(create: typeof createSessionHost) {
       timer = setTimeout(retireWhenIdle, 1000);
       return;
     }
+    mesh.close();
     control.close();
     await host.close();
     lock.close();

@@ -21,12 +21,14 @@ const prompt = provider === 'agy' ? JSON.parse(input).message.content.replace('[
 const scope = prompt.startsWith('Identify the smallest scope');
 const audit = prompt.startsWith('Review a proposed Rodeo upgrade');
 const routine = prompt.startsWith('Draft one new Rodeo routine');
-const blueprint = prompt.startsWith('You are the Rodeo Routine');
-const stage = blueprint ? 'blueprint' : scope ? 'scope' : audit ? 'audit' : routine ? 'routine' : 'plan';
+const goal = prompt.startsWith('Draft one new Rodeo goal');
+const blueprint = prompt.startsWith('You are the Rodeo Goal');
+const stage = blueprint ? 'blueprint' : scope ? 'scope' : audit ? 'audit' : routine ? 'routine' : goal ? 'goal' : 'plan';
 fs.appendFileSync(process.env.HOME + '/calls', JSON.stringify({provider,args,stage})+'\\n');
 if (prompt.includes('simulate-failure')) process.exit(1);
 const answer = blueprint ? {tag:'Sample',description:'Test',blueprint:{objective:'Test',groundTruthHarvest:'Check',traceForensics:'Trace',mutationRules:'Edit',fitnessGates:'Verify',promotionGate:'Review'}} : scope ? {matches:[]} : audit ? {issues:[]} :
  routine ? {title:'Verify',triggerKind:'manual',promptTemplate:'Verify the result'} :
+ goal ? {title:'Growth',brief:'Grow the product',metrics:[]} :
  {edits:[{kind:'agent',id:'defaults',patch:{provider:provider==='claude'?'codex':'claude'}}]};
 const text = JSON.stringify(answer);
 if(provider==='codex') fs.writeFileSync(args[args.indexOf('--output-last-message')+1], text);
@@ -59,8 +61,10 @@ else console.log(text);
     const settings = { ...initialAgents, provider, [provider]: { model: 'sample-model', effort: 'high' } };
     db.versions.commit('Set default', () => db.versions.writeAgents(settings));
     const baseVersion = db.versions.current();
+    assert.equal((await draft('goal', 'Reach 1500 users and 50 DAU')).statusCode, 200);
+    assert.equal((await draft('goal', 'Grow the product')).json().title, 'Growth');
     assert.equal((await draft('routine', 'Verify the result')).json().provider, provider);
-    const blueprint = { title: 'Test', targetRepo: home, objectiveHint: 'Test', settings };
+    const blueprint = { title: 'Test', targetRepo: home, goalHint: 'Test', settings };
     assert.equal((await draftStructuredRsiBlueprint(blueprint)).tag, 'Sample');
     const fallback = await draftStructuredRsiBlueprint({ ...blueprint, title: 'simulate-failure' });
     assert.match(fallback.warning!, /built-in template/);
@@ -95,7 +99,7 @@ else console.log(text);
       .map((s) => JSON.parse(s));
     assert.deepEqual(
       calls.map((c) => c.stage),
-      ['routine', 'blueprint', 'blueprint', 'scope', 'plan', 'audit', 'routine']
+      ['goal', 'routine', 'blueprint', 'blueprint', 'scope', 'plan', 'audit', 'routine']
     );
     for (const call of calls) {
       assert.equal(call.provider, provider);

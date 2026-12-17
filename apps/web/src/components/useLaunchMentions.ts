@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { LaunchReference } from '@rodeo/protocol';
 import { api } from '../api';
 
-// Show one of each type before filling the list with older runs.
+// Show one of each type before filling the list with older runs or investigation steps.
 export function rankReferences(rows: LaunchReference[], project: string) {
   const seen = new Set<string>();
   const first: LaunchReference[] = [],

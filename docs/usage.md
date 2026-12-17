@@ -21,6 +21,14 @@ Sign in through the agent CLI in a terminal under the same OS account that start
 
 In **System → Overview**, check which agents are installed and which quotas their CLIs report. An unavailable reading means the CLI supplied no usable value. Under **Agent defaults**, select the provider, model, and reasoning effort for new work. Choose **CLI default** to leave an option to the provider. Existing sessions and assigned routines keep their selections.
 
+## Remote access
+
+Local work, including Goals, works without a Rodeo account. For optional remote access, run `rodeo login` on each Mac and complete GitHub sign-in. Run `rodeo connect` to share the local dashboard with devices on your account. Check `rodeo status` to see connected devices.
+
+**Connected devices can use this Mac’s agents and terminals.** Open a Mac from [Devices](https://rdo.run/dashboard) to enable browser access. The hosted browser gateway can read traffic for that session. Turn off browser access in Devices when you no longer need it.
+
+Rodeo stores the session and device key in the [data directory](#local-configuration). It reconnects on startup until you run `rodeo disconnect` or `rodeo logout`. Signing out leaves the Mac registered until you revoke it in Devices.
+
 ## Restart or stop
 
 Ctrl+C stops the listener. A separate host keeps running agents, terminals, and schedules alive while work remains. Start Rodeo again with the same data directory and port to reconnect. Use **Stop** in the run and close open terminals to end work deliberately.
@@ -45,9 +53,9 @@ Under **Projects & Rules**, review shared rules before syncing them to agent ins
 
 | Variable | Behavior |
 | --- | --- |
-| `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core`. Use an absolute path. |
+| `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core` for npm installs and `~/.rodeo` for source checkouts. Use an absolute path. |
 | `PORT` | Sets the loopback listener port. Defaults to `4310`. |
-| `RODEO_AUTO_TRUST` | The packaged CLI leaves trust settings alone unless set to `1`. When running from source, set this to `0` for the same behavior. Enabling auto-trust can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
+| `RODEO_AUTO_TRUST` | Trust settings stay unchanged unless set to `1`. Enabling auto-trust can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
 | `RODEO_WORKSPACE_ROOTS` | Adds directories for repository discovery alongside `~/code`. Separate paths with commas or colons. |
 | `RODEO_SEEDS_PATH` | Selects an optional JSON file with user-defined `workspaceRoots`, `playbooks`, `rsiLoops`, and `learnedRules`. Defaults to `seeds.json` in the data directory. |
 

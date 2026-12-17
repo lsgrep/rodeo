@@ -51,7 +51,7 @@ test('past sessions suggest one project per uncovered repository, counting workt
   assert.deepEqual(suggestProjects(sessions, [...projects, { repos: [repo('airflow')] } as Project], new Set([repo('hidden')])), []);
 });
 
-test('adding a suggested project moves its past sessions and runs', async t => {
+test('adding a suggested project moves its past sessions and runs, but not runs that belong to a goal', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'rodeo-move-'));
   process.env.HOME = dir;
   process.env.RODEO_DATA_DIR = dir;
@@ -75,6 +75,7 @@ test('adding a suggested project moves its past sessions and runs', async t => {
   const projectOf = (sessionId: string) =>
     (db.db.prepare('SELECT project_id FROM runs WHERE session_id = ?').get(sessionId) as { project_id: string }).project_id;
   assert.equal(projectOf('disc-a'), fallback);
+  db.db.prepare("UPDATE runs SET goal_id = 'goal-x' WHERE session_id = 'disc-b'").run();
 
   const now = new Date().toISOString();
   db.upsertProject({
@@ -82,9 +83,9 @@ test('adding a suggested project moves its past sessions and runs', async t => {
     ciBranches: ['main'], ciStatus: 'Armed', dataSources: [], shipCommands: [], createdAt: now, updatedAt: now,
   });
   const roots = new Map<string, string | null>();
-  assert.equal(db.moveSessionsToProject('airflow', d => repoRootFor(d, roots) === airflow), 2);
+  assert.equal(db.moveSessionsToProject('airflow', d => repoRootFor(d, roots) === airflow), 1);
   assert.equal(projectOf('disc-a'), 'airflow');
-  assert.equal(projectOf('disc-b'), 'airflow');
+  assert.equal(projectOf('disc-b'), fallback);
   assert.equal(projectOf('disc-c'), fallback);
   assert.equal(db.getSolo('disc-a', false)?.id, 'disc-a');
 

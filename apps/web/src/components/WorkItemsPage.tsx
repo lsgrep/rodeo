@@ -131,7 +131,7 @@ function MergeRequestRow({ item, notify, ask, openRun }: {
         {initials(item.author)}
       </span>
       <div className="mr-main">
-        <a className="mr-title" href={item.url} target="_blank" rel="noreferrer" title={item.title}>
+        <a className="mr-title" href={/^https?:\/\//i.test(item.url) ? item.url : undefined} target="_blank" rel="noreferrer" title={item.title}>
           {item.draft && <span className="mr-pill">Draft</span>}
           <span>{item.title}</span>
         </a>
@@ -239,7 +239,7 @@ function IssueRow({ item, ask, notify }: { item: WorkItem; ask: (item: WorkItem)
     <div className="mr-row">
       <span className="mr-avatar" style={{ ['--avatar-hue' as string]: hue(item.project) }}>{item.project.slice(0, 2)}</span>
       <div className="mr-main">
-        <a className="mr-title" href={item.url} target="_blank" rel="noreferrer" title={item.title}>{item.title}</a>
+        <a className="mr-title" href={/^https?:\/\//i.test(item.url) ? item.url : undefined} target="_blank" rel="noreferrer" title={item.title}>{item.title}</a>
         <div className="mr-meta">
           <span className="mr-iid">{item.reference}</span>
           {item.author && <span>{item.author}</span>}

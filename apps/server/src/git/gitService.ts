@@ -6,7 +6,7 @@ import type { GitChangedFile, GitDiffSummary } from '@rodeo/protocol';
 import { WORKTREES_ROOT } from '../db/database.js';
 
 function gitOutput(cwd: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -143,45 +143,16 @@ export class GitService {
     fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
     try {
       runGit(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, pinnedCommit || 'HEAD']);
-      this.linkSharedWorktreeAssets(repoRoot, worktreePath, false);
       return { repoPath: repoRoot, worktreePath, branchName, baseBranch, baseCommit: pinnedCommit, isolated: true };
     } catch {
       return { repoPath: repoRoot, worktreePath: repoRoot, branchName: baseBranch, baseBranch, baseCommit: pinnedCommit, isolated: false };
     }
   }
 
-  private linkSharedWorktreeAssets(repoRoot: string, worktreePath: string, skipEnv: boolean) {
-    if (!skipEnv) {
-      for (const envFile of ['.env', '.env.local']) {
-        const src = path.join(repoRoot, envFile);
-        const dst = path.join(worktreePath, envFile);
-        if (fs.existsSync(src) && !fs.existsSync(dst)) {
-          try {
-            fs.symlinkSync(src, dst);
-          } catch {
-            // ignore symlink errors
-          }
-        }
-      }
-    }
-
-    const nmSrc = path.join(repoRoot, 'node_modules');
-    const nmDst = path.join(worktreePath, 'node_modules');
-    if (fs.existsSync(nmSrc) && !fs.existsSync(nmDst)) {
-      try {
-        runGit(repoRoot, ['check-ignore', '-q', 'node_modules']);
-        fs.symlinkSync(nmSrc, nmDst, 'dir');
-      } catch {
-        // only symlink node_modules when gitignored in repoRoot
-      }
-    }
-  }
-
   public provisionWorktree(
     repoInputPath: string,
     slug: string,
-    prefix = 'rodeo/swarm',
-    isolatedPrototype = false
+    prefix = 'rodeo/swarm'
   ): { repoPath: string; worktreePath: string; branchName: string; baseBranch: string; isolated: boolean } {
     const resolved = path.resolve(repoInputPath);
     if (!fs.existsSync(resolved)) {
@@ -228,9 +199,7 @@ export class GitService {
 
     fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
     try {
-      const config = isolatedPrototype ? ['-c', 'core.hooksPath=/dev/null'] : [];
-      runGit(repoRoot, [...config, 'worktree', 'add', '-b', branchName, worktreePath, 'HEAD']);
-      this.linkSharedWorktreeAssets(repoRoot, worktreePath, isolatedPrototype);
+      runGit(repoRoot, ['worktree', 'add', '-b', branchName, worktreePath, 'HEAD']);
       return { repoPath: repoRoot, worktreePath, branchName, baseBranch, isolated: true };
     } catch {
       return {
@@ -349,6 +318,7 @@ export class GitService {
       return { ok: false, message: 'Session runs directly in base checkout (not a separate worktree).' };
     }
     try {
+      if ([baseBranch, branchName].some(ref => !ref || ref.startsWith('-'))) throw Error('Invalid Git branch');
       const dirty = runGit(worktreePath, ['status', '--porcelain']);
       if (dirty) {
         runGit(worktreePath, ['add', '-A']);
@@ -365,7 +335,7 @@ export class GitService {
       if (currentRootBranch !== baseBranch && baseBranch !== 'HEAD') {
         runGit(repoPath, ['checkout', baseBranch]);
       }
-      runGit(repoPath, ['merge', '--no-ff', branchName, '-m', `Merge ${branchName}: ${commitTitle}`]);
+      runGit(repoPath, ['merge', '--no-ff', '-m', `Merge ${branchName}: ${commitTitle}`, '--', branchName]);
       return { ok: true, message: `Merged ${branchName} into ${baseBranch}!` };
     } catch (err: any) {
       return { ok: false, message: err?.message || 'Git merge failed' };
@@ -373,7 +343,7 @@ export class GitService {
   }
 
   /**
-   * Safely removes an isolated Rodeo worktree inside ~/.rodeo-core/worktrees if it has no uncommitted changes
+   * Safely removes an isolated Rodeo worktree inside ~/.rodeo/worktrees if it has no uncommitted changes
    * (or when force=true during explicit permanent delete). Never touches the user's primary repo checkout.
    */
   public cleanupIsolatedWorktree(params: {

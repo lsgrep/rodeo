@@ -26,8 +26,7 @@ export function Orbit() {
 export function LoadingScene({ children }: { children: string }) {
   return (
     <span className="loading-scene">
-      <svg width="144" height="46" viewBox="0 0 144 46" fill="none" aria-hidden="true">
-        <circle cx="72" cy="13" r="6" fill="currentColor" />
+      <svg width="144" height="34" viewBox="0 12 144 34" fill="none" aria-hidden="true">
         <g stroke="currentColor" strokeWidth="1.6">
           <path opacity=".36" d="M0 24q18-14 36 0t36 0t36 0t36 0t36 0t36 0t36 0t36 0" />
           <path opacity=".65" d="M0 28c22 0 25 10 48 3s18-14 36-9 35 6 60 6c22 0 25 10 48 3s18-14 36-9 35 6 60 6" />
@@ -60,3 +59,25 @@ export function RunActivity({ label }: { label: string }) {
 }
 
 // The inner shape identifies the state even with animations disabled.
+export function WorkMark({ signal, size = 16 }: { signal: import('@rodeo/protocol').WorkSignal; size?: number }) {
+  return (
+    <svg className={'work-mark work-' + signal.state} width={size} height={size} viewBox="0 0 20 20"
+      fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"
+      role="img" aria-label={signal.label}>
+      <title>{signal.label}</title>
+      <circle cx="10" cy="10" r="8.4" opacity=".3" />
+      {signal.state === 'live' ? <>
+        <circle className="work-track" cx="10" cy="10" r="8.4" strokeDasharray="15 38" />
+        <g strokeWidth="2">
+          <path className="work-bar" d="M6.5 8v4" />
+          <path className="work-bar" d="M10 5.5v9" />
+          <path className="work-bar" d="M13.5 7v6" />
+        </g>
+      </> : signal.state === 'review' ? <>
+        <circle className="work-ripple" cx="10" cy="10" r="8.4" />
+        <path className="work-core" d="M10 4.8 15.2 10 10 15.2 4.8 10Z" fill="currentColor" stroke="none" />
+      </> : signal.state === 'error' ? <path d="M10 5.5v5m0 3.5v.2"/> :
+        <path className="work-core" d="M8 7v6m4-6v6" strokeWidth="2"/>}
+    </svg>
+  );
+}

@@ -4,6 +4,7 @@ import { agentNames, type ProjectEmblem, type ProjectIcon, type ProjectIconShape
 export type IconName =
   | 'rodeoMark'
   | 'inbox'
+  | 'goal'
   | 'routine'
   | 'run'
   | 'check'
@@ -64,6 +65,15 @@ export function RodeoIcon({
           <path d="M3.5 11.5h3.3l1.3 2h3.8l1.3-2h3.3v3.8a1.7 1.7 0 0 1-1.7 1.7H5.2a1.7 1.7 0 0 1-1.7-1.7v-3.8Z" fill="currentColor" fillOpacity="0.15" />
           <path d="M3.5 11.5 5.4 4.8A1.6 1.6 0 0 1 7 3.6h6a1.6 1.6 0 0 1 1.6 1.2l1.9 6.7" />
           <circle cx="10" cy="7.5" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case 'goal':
+      return (
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className={className} style={s}>
+          <circle cx="10" cy="10" r="6.8" fill="currentColor" fillOpacity="0.1" />
+          <circle cx="10" cy="10" r="3.4" fill="currentColor" fillOpacity="0.18" />
+          <path d="M10 10 15.6 4.4" />
+          <path d="M12.7 4.2h3.1v3.1" />
         </svg>
       );
     case 'routine':
@@ -337,6 +347,38 @@ export function ProjectEmblemIcon({
       </svg>
     );
   }
+  if (emblem === 'overlay') {
+    return (
+      <svg viewBox="0 0 16 16" fill="none" stroke="var(--series-visitors)" strokeWidth="1.45" style={s}>
+        <rect x="2.4" y="4.6" width="7.8" height="7.8" rx="2.2" fill="var(--series-visitors)" fillOpacity="0.18" />
+        <rect x="5.8" y="2.4" width="7.8" height="7.8" rx="2.2" fill="var(--series-visitors)" fillOpacity="0.28" />
+      </svg>
+    );
+  }
+  if (emblem === 'segue') {
+    return (
+      <svg viewBox="0 0 16 16" fill="none" stroke="var(--success)" strokeWidth="1.55" strokeLinecap="round" style={s}>
+        <path d="M3 11.5c3.2 0 3.2-7 6.8-7h3.2" />
+        <polyline points="10.6 2.5 13.2 4.5 10.6 6.5" />
+        <circle cx="3.2" cy="11.5" r="1.4" fill="var(--success)" stroke="none" />
+      </svg>
+    );
+  }
+  if (emblem === 'nuance') {
+    return (
+      <svg viewBox="0 0 16 16" fill="none" stroke="var(--agy)" strokeWidth="1.45" style={s}>
+        <circle cx="8" cy="8" r="5.4" fill="var(--agy)" fillOpacity="0.16" />
+        <path d="M5.2 10.8V5.2l5.6 5.6V5.2" />
+      </svg>
+    );
+  }
+  if (emblem === 'babylon') {
+    return (
+      <svg viewBox="0 0 16 16" fill="none" stroke="var(--warn)" strokeWidth="1.45" strokeLinejoin="round" style={s}>
+        <path d="M3 13h10M4.5 13V9h7v4M6.2 9V5.5h3.6V9" fill="var(--warn)" fillOpacity="0.16" />
+      </svg>
+    );
+  }
   if (emblem === 'rodeo') {
     return <RodeoIcon name="rodeoMark" size={size} style={{ color: 'var(--project-rodeo)' }} />;
   }
@@ -408,5 +450,53 @@ export function ProviderTag({
       <ProviderGlyph provider={id} />
       <span>{label || agentNames[id]}</span>
     </span>
+  );
+}
+
+export function GoalSparkline({
+  points,
+  strokeColor = 'var(--accent-bright)',
+}: {
+  points: number[];
+  strokeColor?: string;
+}) {
+  const gradId = useId();
+  const safe = points && points.length >= 2 ? points : [12, 16];
+  const w = 104;
+  const h = 28;
+  const pad = 3;
+  const min = Math.min(...safe);
+  const max = Math.max(...safe);
+  const span = max - min || 1;
+
+  const coords = safe.map((v, i) => {
+    const x = pad + (i / (safe.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((v - min) / span) * (h - pad * 2);
+    return [Number(x.toFixed(1)), Number(y.toFixed(1))] as const;
+  });
+
+  const linePath = 'M ' + coords.map((c) => `${c[0]},${c[1]}`).join(' L ');
+  const areaPath = `${linePath} L ${coords[coords.length - 1][0]},${h} L ${coords[0][0]},${h} Z`;
+  const last = coords[coords.length - 1];
+
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} style={{ overflow: 'visible', flexShrink: 0 }}>
+      <defs>
+        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor={strokeColor} stopOpacity="0.32" />
+          <stop offset="100%" stopColor={strokeColor} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      <path d={areaPath} fill={`url(#${gradId})`} />
+      <path
+        d={linePath}
+        fill="none"
+        stroke={strokeColor}
+        strokeWidth="1.75"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <circle cx={last[0]} cy={last[1]} r="2.6" fill={strokeColor} />
+    </svg>
   );
 }

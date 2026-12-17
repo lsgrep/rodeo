@@ -1,0 +1,16 @@
+{
+  "name": "@rodeo/cli",
+  "version": "2.2.0",
+  "license": "AGPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "chalk": "^6.0.1",
+    "ora": "^10.0.0",
+    "string-width": "^8.3.0"
+  }
+}

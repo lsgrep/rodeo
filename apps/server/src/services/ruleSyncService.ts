@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import path from 'node:path';
+import { rulePath, workspaceRoot } from './workspaceAccess.js';
 import type { LearnedRule, ServerWsMessage } from '@rodeo/protocol';
 import type { RodeoDb } from '../db/database.js';
 
@@ -13,7 +13,8 @@ export class RuleSyncService {
     const rule = this.db.getRule(ruleId);
     if (!rule) throw new Error('Rule not found');
 
-    const repoRoot = fs.existsSync(rule.targetRepo) ? rule.targetRepo : this.db.defaultRepoPath;
+    const repoRoot = workspaceRoot(this.db, rule.targetRepo);
+    if (!repoRoot) throw Error('Choose a registered repository');
     const markerStart = `<!-- rodeo:rule:${rule.id}:start -->`;
     const markerEnd = `<!-- rodeo:rule:${rule.id}:end -->`;
     const block = [
@@ -26,8 +27,7 @@ export class RuleSyncService {
     const writtenFiles: string[] = [];
 
     for (const relTarget of rule.targets) {
-      const fullPath = path.join(repoRoot, relTarget);
-      fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+      const fullPath = rulePath(repoRoot, relTarget);
 
       let existing = '';
       if (fs.existsSync(fullPath)) {
@@ -43,7 +43,12 @@ export class RuleSyncService {
         existing = existing.trimEnd() + '\n\n' + block + '\n';
       }
 
-      fs.writeFileSync(fullPath, existing, 'utf8');
+      const fd = fs.openSync(fullPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o600);
+      try {
+        if (fs.fstatSync(fd).nlink !== 1) throw Error('Unsafe rule file');
+        fs.ftruncateSync(fd);
+        fs.writeFileSync(fd, existing);
+      } finally { fs.closeSync(fd); }
       writtenFiles.push(fullPath);
     }
 

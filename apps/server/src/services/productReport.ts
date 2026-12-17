@@ -1,3 +1,4 @@
+import { postgresApp, postgresSurfaces, postgresBreakdowns } from './postgresEvidence.js';
 import { googleMeasurements, type Measurements } from './reportMeasurements.js';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -5,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { ReportMetric, ReportSource, ReportPeriod, ReportSnapshot } from '@rodeo/protocol';
 import { z } from 'zod';
-import { dataDirectory } from '../runtime/paths.js';
+import { homedir } from 'node:os';
 
 import {
   discoverReports,
@@ -19,10 +20,15 @@ import {
 
 const exec = promisify(execFile);
 const settings = z.object({
+  browserHost: z.union([z.string().trim().toLowerCase(), z.literal(false)]).optional(),
   chatEvent: z
     .string()
     .regex(/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/)
     .optional(),
+  postgres: z.boolean().optional(),
+  postgresApp: postgresApp.optional(),
+  postgresSurfaces: postgresSurfaces.optional(),
+  postgresBreakdowns: postgresBreakdowns.optional(),
   pgService: z
     .string()
     .regex(/^[\w.-]+$/)
@@ -34,7 +40,7 @@ const settings = z.object({
     .optional(),
 });
 type Settings = { primaryRepo?: string; repos?: string[] } & z.infer<typeof settings> &
-  Partial<ReturnType<typeof discoverReports>>;
+  Partial<Omit<ReturnType<typeof discoverReports>, 'browserHost'>>;
 const names = {
   supabase: 'Supabase',
   ga4: 'GA4',
@@ -45,13 +51,14 @@ const names = {
 function overrides(projectId: string): z.infer<typeof settings> {
   try {
     const config = JSON.parse(
-      readFileSync(join(dataDirectory(), 'reporting.json'), 'utf8')
+      readFileSync(join(process.env.RODEO_DATA_DIR || join(homedir(), '.rodeo'), 'reporting.json'), 'utf8')
     );
     if (!config || typeof config !== 'object' || Array.isArray(config))
-      return {};
+      return { postgres: false, browserHost: false };
     return Object.hasOwn(config, projectId) ? settings.parse(config[projectId]) : {};
-  } catch {
-    return {};
+  } catch (error) {
+    // A broken override must not silently switch the investigation to the repository database.
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? {} : { postgres: false, browserHost: false };
   }
 }
 

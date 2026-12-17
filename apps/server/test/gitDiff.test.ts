@@ -76,3 +76,19 @@ test('staged content before the first commit and capped previews do not look cle
   assert.equal(summary.files.length, 1);
   assert.equal(summary.rawDiff.length, 80000);
 });
+
+test('SmartShip lists individual files and refuses directories, secrets and unselected staged changes', async t => {
+  const { SmartShipService } = await import('../src/services/smartShipService.js');
+  const { cwd, git, write } = repo(t);
+  const db = { defaultRepoPath: cwd, getProject: () => undefined, listProjects: () => [] };
+  const service = new SmartShipService(db as unknown as import('../src/db/database.js').RodeoDb, new GitService(), () => {});
+  fs.mkdirSync(path.join(cwd, 'docs'));
+  write('docs/.env', 'fixture');
+  write('docs/notes.md', 'safe');
+  const preview = service.previewCommitAndPush('test');
+  assert.ok(preview.files.find(f => f.path === 'docs/.env')?.blockedReason);
+  const execute = (file: string) => service.executeCommitAndPush({ projectId: 'test', files: [file], commitMessage: 'test', push: false });
+  for (const name of ['.', 'docs/', 'docs/.env']) await assert.rejects(execute(name), /Review the selected files/);
+  git('add', 'docs/.env');
+  await assert.rejects(execute('docs/notes.md'), /Unstage/);
+});

@@ -1,6 +1,7 @@
 {
   "name": "rodeo-monorepo",
-  "version": "2.1.1",
+  "version": "2.2.0",
+  "license": "AGPL-3.0-only",
   "private": true,
   "workspaces": [
     "packages/*",
@@ -12,14 +13,16 @@
     "dev:web": "npm run dev -w @rodeo/web",
     "build": "npm run build -w @rodeo/protocol && npm run build -w @rodeo/web && npm run build -w @rodeo/server",
     "start": "npm run start -w @rodeo/server",
-    "typecheck": "npm run typecheck -w @rodeo/protocol && npm run typecheck -w @rodeo/server && npm run typecheck -w @rodeo/web",
-    "build:cli": "npm run build && node scripts/build-cli.mjs",
+    "rodeo": "tsx apps/cli/src/dev.ts",
+    "typecheck": "npm run typecheck -w @rodeo/protocol && npm run typecheck -w @rodeo/server && npm run typecheck -w @rodeo/web && npm run typecheck -w @rodeo/cli",
     "build:site": "tsc --noEmit -p apps/web/site && tsx apps/web/site/build.tsx",
+    "build:cli": "npm run build && node scripts/build-cli.mjs",
+    "build:mesh": "cd mesh && go build -trimpath -o ../dist/mesh/rodeo-mesh ./cmd/rodeo-mesh",
     "test:restart": "node --import tsx --test scripts/restart.test.mjs apps/web/test/terminalReconnect.test.ts",
     "test:modules": "node --test scripts/modules.test.mjs && node --import tsx --test apps/server/test/launchReferences.test.ts apps/web/test/workspaceSearch.test.ts",
-    "test:cli": "npm run build:cli && node --test scripts/cli.test.mjs",
-    "test:site": "npm run build:site && node --import tsx --test scripts/site.test.mjs",
-    "setup:apple": "sh apps/server/apple/setup.sh"
+    "test:cli": "node --import tsx --test apps/cli/test/cli.test.ts apps/server/test/cliUpgrade.test.ts apps/server/test/workspaceInitialization.test.ts apps/server/test/agentLogin.test.ts && npm run build:cli && node --test scripts/cli.test.mjs",
+    "setup:apple": "sh apps/server/apple/setup.sh",
+    "test:site": "npm run build:site && node --import tsx --test scripts/site.test.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.13.4",

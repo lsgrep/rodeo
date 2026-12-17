@@ -2,6 +2,7 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import type { WorkRecord } from '@rodeo/protocol';
 
 // Never return provider text. It can contain prompts, credentials and tool traces.
 export function agyFailure(text: string) {
@@ -79,4 +80,34 @@ async function readFailure(stamp: Date, start: number, end: number, cwd: string 
   } catch {
     // Missing or rotated logs leave the original diagnostic intact.
   }
+}
+
+// Decorate the API response only. Do not change the saved run or active object.
+export async function withAgyDiagnostics(item: WorkRecord) {
+  const rounds = await Promise.all(
+    item.rounds.map(async (round) => {
+      const warning = round.activity.find(
+        (e) =>
+          e.provider === 'agy' &&
+          e.kind === 'warning' &&
+          e.detail === 'Antigravity could not finish. Check CLI sign-in, model and quota.'
+      );
+      if (!warning) return round;
+      const launch = round.activity.findLast(
+        (e) =>
+          e.provider === 'agy' &&
+          e.elapsedMs <= warning.elapsedMs &&
+          e.title.endsWith(' · isolated planning session')
+      );
+      if (!launch) return round;
+      const at = Date.parse(round.at);
+      const reason = await agyLogFailure(at + launch.elapsedMs, at + warning.elapsedMs);
+      if (!reason) return round;
+      return {
+        ...round,
+        activity: round.activity.map((e) => (e === warning ? { ...e, detail: reason } : e)),
+      };
+    })
+  );
+  return { ...item, rounds };
 }

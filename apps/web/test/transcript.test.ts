@@ -90,3 +90,53 @@ test('full activity includes file changes, shell errors and truncated error resp
   assert.match(all, /2 errors/);
   assert.match(all, /Rate limit exceeded/);
 });
+
+test('Antigravity tool-only turns show questions, plans and recent work in compact mode', () => {
+  const messages = [
+    'ask_question {"questions":[{"question":"What should restart?","options":["Preview","Server"]}]}',
+    'run_command {"CommandLine":"pwd","toolSummary":"Inspect workspace"}',
+    'Created At: now\nCompleted At: later\nCommand exited with code 0.\n\nCommand output:\n/workspace',
+    'update_steps {"steps":[{"title":"Build","status":"in_progress"}]}',
+    'update_steps {"steps":[{"title":"Test","status":"in_progress"}]}',
+    'edit_file {"Path":"/project/src/app.ts","Target":"old code","Replacement":"new code"}',
+    'write_file {"Path":"/project/src/page.ts","Content":"page source"}',
+    'Created At: now\nCompleted At: later\nCreated file.',
+  ].map((text, i): SwarmMessage => ({ ...turn(i, text), provider: 'agy' }));
+  const compact = render('compact', '', messages);
+  for (const title of [
+    'What should restart?',
+    '• Preview',
+    'Inspect workspace',
+    'Test',
+    'src/app.ts',
+    'src/page.ts',
+    'Created file.',
+  ])
+    assert.ok(compact.includes(title), title);
+  assert.doesNotMatch(compact, /Build|page source|old code|Created At/);
+  const all = render('all', '', messages);
+  assert.match(all, /\$ pwd/);
+  assert.match(all, /class="removed">old code/);
+  assert.match(all, /class="added">new code/);
+  assert.match(all, /class="added">page source/);
+  assert.match(render('compact', 'workspace', messages), /Command output:/);
+  assert.doesNotMatch(render('messages', '', messages), /Preview|Inspect workspace/);
+});
+
+test('Antigravity command results surface output and failed exits', () => {
+  const result = (code: number) =>
+    render('compact', '', [
+      {
+        ...turn(
+          1,
+          'Created At: now\nCompleted At: later\nCommand exited with code ' +
+            code +
+            '.\n\nCommand output:\nfirst line\nsecond line'
+        ),
+        provider: 'agy',
+      },
+    ]);
+  assert.match(result(0), /first line/);
+  assert.doesNotMatch(result(0), /second line/);
+  assert.match(result(1), /1 error</);
+});

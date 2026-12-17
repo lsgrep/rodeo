@@ -28,6 +28,7 @@ const examples: Record<DefinitionKind, string> = {
   agent: 'Use Codex by default with high reasoning effort.',
   mr_review: 'Include naming and abstraction-scope fit checks, and flag portions with potential side effects.',
   project: 'Rename this project to Atlas and keep the existing repositories.',
+  goal: 'Raise the target to 2,500 and add a weekly activity metric.',
   routine: 'Move this routine to 9 AM on weekdays and catch up after sleep.',
   rule: 'Require regression tests for fixes and keep the rule under three sentences.',
   check: 'Include the last five commits in the check output.',
@@ -337,7 +338,7 @@ export function SystemUpgrades({
             <RodeoIcon name="spark" size={19} /> System Upgrades
           </h2>
           <p className="page-sub">
-            Add a project or saved check, or update your projects, routines, checks, MR reviews and shared rules.
+            Add a project or saved check, or update your projects, goals, routines, checks, MR reviews and shared rules.
           </p>
         </div>
         {current && (
@@ -429,7 +430,7 @@ export function SystemUpgrades({
             <p className="page-sub">
               {projectIds.length
                 ? projectIds.length +
-                  ' selected · Includes their routines, checks and rules. @ mentions add individual items.'
+                  ' selected · Includes their goals, routines, checks and rules. @ mentions add individual items.'
                 : 'Optional. Pick projects to override automatic matching. Mentioned items are always included.'}
             </p>
           </div>

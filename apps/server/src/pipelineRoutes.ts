@@ -1,3 +1,4 @@
+import { workspaceRoot } from './services/workspaceAccess.js';
 import { runInBackground } from './runtime/work.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -17,6 +18,7 @@ export type SoloFallbackLauncher = (params: {
   imagePaths?: string[];
   repoPath: string;
   projectId: string;
+  goalId?: string;
   useWorktree: boolean;
 }) => Promise<{ solo: SoloSession; run?: RunRecord }>;
 
@@ -41,6 +43,8 @@ export function registerPipelineRoutes(
   app.post('/api/pipelines', async (req, reply) => {
     const schema = z.object({
       projectId: z.string().optional(),
+      goalId: z.string().optional(),
+      problemId: z.string().optional(),
       title: z.string().max(200).optional(),
       objective: z.string().trim().min(1).max(20000),
       repoPath: z.string().optional(),
@@ -60,7 +64,8 @@ export function registerPipelineRoutes(
       (parsed.data.projectId && parsed.data.projectId !== 'all'
         ? db.getProject(parsed.data.projectId)
         : undefined) || db.listProjects(false)[0];
-    const repoPath = parsed.data.repoPath || proj?.primaryRepo || db.defaultRepoPath;
+    const repoPath = workspaceRoot(db, parsed.data.repoPath || proj?.primaryRepo || db.defaultRepoPath);
+    if (!repoPath) return reply.code(403).send({ error: 'Choose a registered repository.' });
 
     if (
       parsed.data.useDynamicArchitect !== false &&
@@ -71,6 +76,8 @@ export function registerPipelineRoutes(
     ) {
       const intake = await pipelines.intakeRequest({
         projectId: proj?.id,
+        goalId: parsed.data.goalId,
+        problemId: parsed.data.problemId,
         title: parsed.data.title,
         objective: parsed.data.objective,
         repoPath,
@@ -87,6 +94,8 @@ export function registerPipelineRoutes(
 
     const { pipeline, run } = pipelines.createDraft({
       projectId: proj?.id,
+      goalId: parsed.data.goalId,
+      problemId: parsed.data.problemId,
       title: parsed.data.title,
       objective: parsed.data.objective,
       repoPath,
@@ -104,8 +113,37 @@ export function registerPipelineRoutes(
   app.put<{ Params: { id: string }; Body: PipelinePlanPatch }>(
     '/api/pipelines/:id/plan',
     async (req, reply) => {
+      const stageSchema = z.object({
+        id: z.string().min(1).max(120),
+        title: z.string().min(1).max(200),
+        kind: z.enum(['work', 'verify', 'judge', 'integrate', 'synthesize']),
+        workspacePolicy: z.enum(['readonly', 'isolated_worktrees', 'shared_worktree', 'integration_worktree']),
+        visibility: z.enum(['blinded', 'upstream', 'blinded_anonymized']),
+        gate: z.enum(['auto', 'pause_before', 'pause_after']),
+        continueRule: z.enum(['all_succeeded', 'min_two_settled']),
+        tasks: z.array(z.object({
+          id: z.string().min(1).max(120),
+          label: z.string().min(1).max(200),
+          provider: taskProviderSchema.optional(),
+          instruction: z.string().max(50000),
+        }).passthrough()).min(1).max(12),
+      }).passthrough();
+      const patchSchema = z.object({
+        title: z.string().max(200).optional(),
+        objective: z.string().max(20000).optional(),
+        pattern: z.enum(['dynamic', 'compare', 'split_integrate', 'sequential', 'custom']).optional(),
+        strategySummary: z.string().max(500).optional(),
+        criteria: z.array(z.string().max(600)).max(20).optional(),
+        checkCommands: z.array(z.string().max(200)).max(15).optional(),
+        stages: z.array(stageSchema).min(1).max(12).optional(),
+        note: z.string().max(500).optional(),
+      });
+      const parsed = patchSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        return reply.code(400).send({ error: 'Invalid pipeline plan patch.' });
+      }
       try {
-        const pipeline = pipelines.updatePlan(req.params.id, req.body ?? {});
+        const pipeline = pipelines.updatePlan(req.params.id, parsed.data as PipelinePlanPatch);
         return { ok: true, pipeline };
       } catch (err: any) {
         return reply.code(400).send({ error: err?.message || 'Could not update pipeline plan.' });
@@ -195,6 +233,7 @@ export function registerPipelineRoutes(
       imagePaths: existing.imagePaths,
       repoPath: existing.repoPath,
       projectId: existing.projectId,
+      goalId: existing.goalId,
       useWorktree: req.body?.useWorktree ?? true,
     });
     return { ok: true, solo, run, targetId: solo.id, targetKind: 'solo' as const };
@@ -263,13 +302,17 @@ export function registerPipelineRoutes(
       }));
       return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
     }
-    const updated = await pipelines.appendSynthesisStage(existing.id, {
-      provider: prov,
-      sourceTaskIds: req.body?.sourceTaskIds,
-      instruction: req.body?.instruction,
-      autoExecute: false,
-    });
-    return { ok: true, pipeline: updated };
+    try {
+      const updated = await pipelines.appendSynthesisStage(existing.id, {
+        provider: prov,
+        sourceTaskIds: req.body?.sourceTaskIds,
+        instruction: req.body?.instruction,
+        autoExecute: false,
+      });
+      return { ok: true, pipeline: updated };
+    } catch (err: any) {
+      return reply.code(400).send({ error: err?.message || 'Could not append synthesis stage.' });
+    }
   });
 
   app.get<{
@@ -294,13 +337,29 @@ export function registerPipelineRoutes(
     ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
 
     for (const root of candidateRoots) {
-      const resolvedRoot = path.resolve(root);
+      const resolvedRoot = workspaceRoot(db, root, true);
+      if (!resolvedRoot) continue;
       const resolvedFile = path.resolve(resolvedRoot, relPath);
       if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(resolvedRoot + path.sep)) {
         return reply.code(400).send({ error: 'Invalid relative file path.' });
       }
       if (!fs.existsSync(resolvedFile)) continue;
-      const stat = fs.statSync(resolvedFile);
+      // Resolve symlinks to prevent escaping the worktree root (DEF-20).
+      let realRoot: string;
+      let realFile: string;
+      try {
+        realRoot = fs.realpathSync(resolvedRoot);
+        realFile = fs.realpathSync(resolvedFile);
+      } catch {
+        continue;
+      }
+      if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep)) {
+        return reply.code(403).send({ error: 'Symlink escapes workspace root.' });
+      }
+      if (path.relative(realRoot, realFile).split(path.sep).some(part => /^\.(env($|\.)|git$|ssh$|rodeo$|aws$)/i.test(part))) {
+        return reply.code(403).send({ error: 'Private file.' });
+      }
+      const stat = fs.statSync(realFile);
       if (stat.isDirectory()) {
         const entries = fs
           .readdirSync(resolvedFile)
@@ -316,8 +375,11 @@ export function registerPipelineRoutes(
         };
       }
       const maxBytes = 256 * 1024;
-      const fd = fs.openSync(resolvedFile, 'r');
+      if (!stat.isFile() || stat.nlink !== 1) continue;
+      const fd = fs.openSync(realFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
+        const opened = fs.fstatSync(fd);
+        if (opened.dev !== stat.dev || opened.ino !== stat.ino) continue;
         const len = Math.min(stat.size, maxBytes);
         const buf = Buffer.alloc(len);
         fs.readSync(fd, buf, 0, len, 0);

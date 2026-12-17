@@ -172,6 +172,8 @@ test('Jira needs a site, email and token; the token stays in a private file and 
   assert.equal(await readFile(tokenFile, 'utf8'), 'secret');
   assert.equal((await stat(tokenFile)).mode & 0o077, 0);
 
+  assert.throws(() => integrations.update('jira', { site: 'other.example' }), /saved token/);
+  assert.throws(() => integrations.update('jira', { site: 'other.example', clearToken: 'false' }), /saved token/);
   assert.equal(await integrations.test('jira'), 'Ana B');
   const queue = await integrations.refresh();
   const search = requests.find(r => r.url.endsWith('/search/jql'))!;

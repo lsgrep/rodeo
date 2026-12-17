@@ -9,7 +9,11 @@ export default defineConfig({
   build: {
     rollupOptions: {
       input: {
+        remote: fileURLToPath(new URL('./remote.html', import.meta.url)),
         index: fileURLToPath(new URL('./index.html', import.meta.url)),
+        studio: fileURLToPath(new URL('./studio.html', import.meta.url)),
+        workbench: fileURLToPath(new URL('./workbench.html', import.meta.url)),
+        preview: fileURLToPath(new URL('./preview.html', import.meta.url)),
       },
     },
   },
@@ -18,7 +22,7 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: 'http://127.0.0.1:4310',
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/ws': {
         target: 'ws://127.0.0.1:4310',

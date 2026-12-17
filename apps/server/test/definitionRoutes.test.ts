@@ -1,12 +1,12 @@
+import { addCheckAndRule } from './definitions.js';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import { addCheckAndRule } from './definitions.js';
-import type { Routine } from '@rodeo/protocol';
-import type { SwarmOrchestrator } from '../src/orchestrator/swarmOrchestrator.js';
+import type { Goal, Routine } from '@rodeo/protocol';
+import type { SessionOrchestrator } from '../src/orchestrator/sessionOrchestrator.js';
 import { RoutineEngine } from '../src/services/routineEngine.js';
 
 test('edit definitions in place without rewriting history', async (t) => {
@@ -24,6 +24,8 @@ test('edit definitions in place without rewriting history', async (t) => {
     db.db.close();
     rmSync(dir, { recursive: true, force: true });
   });
+  const { registerGoalRoutes } = await import('../src/goals/routes.js');
+  registerGoalRoutes(app, db, () => {});
   registerDefinitionRoutes(app, db, () => {});
   async function save(url: string, payload: object, method: 'POST' | 'PUT' = 'POST') {
     const res = await app.inject({ method, url, payload });
@@ -43,14 +45,36 @@ test('edit definitions in place without rewriting history', async (t) => {
   });
   assert.equal(duplicate.statusCode, 409);
 
+  const { goal }: { goal: Goal } = await save('/api/goals', {
+    title: 'Progress',
+    projectId,
+    baselineValue: '0',
+    targetValue: '100',
+  });
+  db.recordGoalMetric(goal.id, {
+    runId: 'run-1',
+    title: 'Result',
+    measuredValue: '25',
+    summary: 'ok',
+    createdAt: goal.createdAt,
+  });
   const { routine }: { routine: Routine } = await save('/api/routines', {
     title: 'Try',
     projectId,
+    goalId: goal.id,
     enabled: false,
     triggerKind: 'schedule',
     cronExpr: '0 9 * * *',
     provider: 'codex',
   });
+  await save('/api/goals', {
+    id: goal.id,
+    title: 'Revised',
+    projectId,
+    targetValue: '50',
+    routineId: routine.id,
+  });
+  assert.equal(db.getGoal(goal.id)?.progressPct, 50);
   db.upsertRoutine({ ...routine, runCount: 7, lastScheduledSlot: '2026-01-01T09:00' });
   const edit = { id: routine.id, title: 'New title', projectId, promptTemplate: 'New prompt' };
   await save('/api/routines', edit);
@@ -60,11 +84,15 @@ test('edit definitions in place without rewriting history', async (t) => {
   assert.equal(updated.provider, 'codex');
   assert.equal(updated.enabled, false);
   assert.equal(updated.promptTemplate, 'New prompt');
-  await save('/api/routines', { ...edit, triggerKind: 'manual' });
+  assert.equal(updated.goalId, goal.id);
+  await save('/api/routines', { ...edit, goalId: '', triggerKind: 'manual' });
+  assert.equal(db.getRoutine(routine.id)?.goalId, undefined);
   assert.equal(db.getRoutine(routine.id)?.cronExpr, undefined);
+  assert.equal(db.getGoal(goal.id)?.routineId, undefined);
+  assert.equal(db.getGoal(goal.id)?.ledger[0].measuredValue, '25');
 
   const { check, rule } = addCheckAndRule(db);
-  db.upsertRule({ ...rule, status: 'synced', syncedAt: routine.createdAt });
+  db.upsertRule({ ...rule, status: 'synced', syncedAt: goal.createdAt });
   await save('/api/rules/' + rule.id, { title: 'Edited', ruleContent: '- Updated' }, 'PUT');
   assert.equal(db.getRule(rule.id)?.status, 'proposed');
   assert.deepEqual(db.getRule(rule.id)?.targets, rule.targets);
@@ -76,7 +104,7 @@ test('edit definitions in place without rewriting history', async (t) => {
   assert.equal(db.listRuns().length, 0);
 
   // Finish a deterministic check while a new definition is being saved.
-  const engine = new RoutineEngine(db, {} as SwarmOrchestrator, () => {});
+  const engine = new RoutineEngine(db, {} as SessionOrchestrator, () => {});
   assert.throws(() => engine.toggleRoutine(routine.id), /cron schedule/);
   assert.equal(db.getRoutine(routine.id)?.enabled, false);
   const scheduleId = check.routineId!;
@@ -88,6 +116,7 @@ test('edit definitions in place without rewriting history', async (t) => {
   assert.equal(resumed.cronExpr, disabled.cronExpr);
   assert.equal(resumed.runCount, disabled.runCount);
   const linked = db.getRoutine(scheduleId)!;
+  db.upsertRoutine({ ...linked, checkCommand: 'echo original' });
   const pending = engine.invokeRoutine(linked.id);
   await save('/api/routines', {
     id: linked.id,
@@ -119,6 +148,21 @@ test('edit definitions in place without rewriting history', async (t) => {
     updatedChecks.find((s) => s.id === series.id)?.entries.length,
     series.entries.length
   );
+
+  await save('/api/routines', { ...edit, goalId: goal.id });
+  const beforeDelete = db.versions.current();
+  const removeGoal = (version: number) =>
+    app.inject({ method: 'DELETE', url: '/api/goals/' + goal.id + '?version=' + version });
+  assert.equal((await removeGoal(beforeDelete - 1)).statusCode, 409);
+  assert.equal(db.getRoutine(routine.id)?.goalId, goal.id);
+  assert.equal((await removeGoal(beforeDelete)).statusCode, 200);
+  assert.equal(db.versions.current(), beforeDelete + 1);
+  assert.equal(db.getGoal(goal.id), undefined);
+  assert.ok(db.getRoutine(routine.id));
+  assert.equal(db.getRoutine(routine.id)?.goalId, undefined);
+  const previous = db.versions.at(beforeDelete).get('goal:' + goal.id)!;
+  assert.equal(db.versions.merge('goal', previous).ledger[0].measuredValue, '25');
+  assert.equal((await removeGoal(beforeDelete + 1)).statusCode, 404);
 
   const removeCheck = (id: string) => app.inject({ method: 'DELETE', url: '/api/checks/' + id });
   const secondCheck = db.listSavedChecks().find((s) => s.routineId === second.routine.id)!;

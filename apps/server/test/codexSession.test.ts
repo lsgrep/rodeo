@@ -72,9 +72,9 @@ test('selected Codex thread tracks WAL changes even with a frozen thread clock a
   assert.equal(db.getRun('s')?.updatedAt, new Date(time + 500000).toISOString());
 
   await t.test('a follow-up stays active through terminal handoff and reports a failed launch', async () => {
-    const { SwarmOrchestrator } = await import('../src/orchestrator/swarmOrchestrator.js');
+    const { SessionOrchestrator } = await import('../src/orchestrator/sessionOrchestrator.js');
     const { GitService } = await import('../src/git/gitService.js');
-    const runner = new SwarmOrchestrator(db, new GitService(), () => {}, async () => {
+    const runner = new SessionOrchestrator(db, new GitService(), () => {}, async () => {
       throw new Error('Terminal handoff failed');
     });
     const turn = runner.sendSoloTurn('s', 'Follow up');

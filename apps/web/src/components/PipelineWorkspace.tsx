@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Check, Workflow } from 'lucide-react';
 import {
   agentNames,
   buildPipelinePreset,
@@ -9,51 +10,21 @@ import {
   type PipelineStage,
   type PipelineStageKind,
   type PipelineTask,
-  type PipelineTaskProvider,
   type ProviderId,
   type SoloSession,
-  type StageGateMode,
   type StageWorkspacePolicy,
 } from '@rodeo/protocol';
 import { api } from '../api';
 import { Picker, Segments, agentOptions } from './Controls';
 import { ProviderGlyph, ProviderTag, RodeoIcon } from './Icons';
 import { MarkdownView } from './MarkdownView';
+import { TopologyCanvas } from './TopologyCanvas';
+import type { TopologyEditor } from './TopologyInspector';
 import { Transcript } from './Transcript';
 import { WorkspaceDiff } from './WorkspaceDiff';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { Textarea } from './ui/textarea';
 import './pipeline.css';
-
-const TASK_PROVIDER_OPTIONS = [
-  ...agentOptions,
-  {
-    value: 'deferred' as PipelineTaskProvider,
-    label: 'Decide Judge Later',
-    detail: 'Pause after solutions finish so you can choose who judges.',
-  },
-];
-
-const WORKSPACE_POLICY_OPTIONS: { value: StageWorkspacePolicy; label: string }[] = [
-  { value: 'readonly', label: 'Read-Only Analysis' },
-  { value: 'isolated_worktrees', label: 'Isolated Worktrees' },
-  { value: 'integration_worktree', label: 'Integration Worktree' },
-  { value: 'shared_worktree', label: 'Shared Worktree' },
-];
-
-const STAGE_GATE_OPTIONS: { value: StageGateMode; label: string }[] = [
-  { value: 'auto', label: 'Auto-continue' },
-  { value: 'pause_before', label: 'Pause before stage' },
-  { value: 'pause_after', label: 'Pause after stage' },
-];
-
-const STAGE_KIND_OPTIONS: { value: PipelineStageKind; label: string }[] = [
-  { value: 'work', label: 'Solve / Analyze' },
-  { value: 'judge', label: 'Judge / Audit' },
-  { value: 'integrate', label: 'Integrate' },
-  { value: 'synthesize', label: 'Synthesize' },
-];
 
 type ReaderTab = 'report' | 'files' | 'diff' | 'transcript';
 
@@ -502,6 +473,7 @@ export function PipelineWorkspace({
   };
 
   const addParallelTask = (sIdx: number) => {
+    const id = `${localStages[sIdx].id}-t${Date.now().toString(36).slice(-4)}`;
     updateStage(sIdx, (stage) => {
       const usedProviders = stage.tasks.map((t) => t.provider);
       const nextProv: ProviderId =
@@ -509,7 +481,7 @@ export function PipelineWorkspace({
         'claude';
       const nextNum = stage.tasks.length + 1;
       const newTask: PipelineTask = {
-        id: `${stage.id}-t${Date.now().toString(36).slice(-4)}`,
+        id,
         label:
           stage.kind === 'judge'
             ? `${agentNames[nextProv]} Judge`
@@ -520,6 +492,7 @@ export function PipelineWorkspace({
       };
       return { ...stage, tasks: [...stage.tasks, newTask] };
     });
+    return id;
   };
 
   const addStage = (kind: PipelineStageKind) => {
@@ -560,6 +533,35 @@ export function PipelineWorkspace({
     };
     setLocalStages((prev) => [...prev, newStage]);
     setDirtyPlan(true);
+    return sid;
+  };
+
+  const topologyEditor: TopologyEditor = {
+    stages: localStages,
+    objective: localObjective,
+    criteria: localCriteria,
+    checks: localChecks,
+    availableChecks: pipeline.availableChecks ?? [],
+    briefLocked: pipeline.status !== 'draft',
+    setObjective: (value) => {
+      setLocalObjective(value);
+      setDirtyPlan(true);
+    },
+    setCriteria: (next) => {
+      setLocalCriteria(next);
+      setDirtyPlan(true);
+    },
+    setChecks: (next) => {
+      setLocalChecks(next);
+      setDirtyPlan(true);
+    },
+    updateStage,
+    addTask: addParallelTask,
+    addStage,
+    removeStage: (sIdx) => {
+      setLocalStages((prev) => prev.filter((_, i) => i !== sIdx));
+      setDirtyPlan(true);
+    },
   };
 
   const activeGateStage = pipeline.stages.find((s) => s.id === pipeline.activeStageId);
@@ -835,22 +837,8 @@ export function PipelineWorkspace({
           })}
         </div>
 
-        <div className="pipeline-strategy-bar">
-          <div className="pipeline-strategy-copy">
-            <span>{orchestrationMeta.explanation}</span>
-            {pipeline.criteria.length > 0 && !editingTopology && (
-              <span className="pipeline-inline-criteria">
-                {' '}
-                Criteria:{' '}
-                {pipeline.criteria.map((c, idx) => (
-                  <span key={idx} title={c}>
-                    {idx > 0 ? ' · ' : ''}
-                    <strong>{idx + 1}.</strong> {shortCriterionTitle(c, idx)}
-                  </span>
-                ))}
-              </span>
-            )}
-          </div>
+        <div className="pipeline-strategy-head">
+          <span className="pipeline-eyebrow">Strategy</span>
 
           <div className="pipeline-banner-actions">
             {pipeline.status === 'draft' && (
@@ -905,7 +893,15 @@ export function PipelineWorkspace({
                 size="sm"
                 onClick={() => setEditingTopology((v) => !v)}
               >
-                {editingTopology ? 'Done Editing' : 'Edit Topology'}
+                {editingTopology ? (
+                  <>
+                    <Check size={13.5} /> Done Editing
+                  </>
+                ) : (
+                  <>
+                    <Workflow size={13.5} /> Edit Strategy
+                  </>
+                )}
               </Button>
             )}
 
@@ -953,6 +949,16 @@ export function PipelineWorkspace({
             ) : null}
           </div>
         </div>
+
+        <p className="pipeline-strategy-copy">{orchestrationMeta.explanation}</p>
+
+        {pipeline.criteria.length > 0 && !editingTopology && (
+          <ol className="pipeline-criteria-list" aria-label="Success criteria">
+            {pipeline.criteria.map((c, idx) => (
+              <li key={idx}>{c}</li>
+            ))}
+          </ol>
+        )}
 
         {hasExtendedPrompt && !editingTopology && (
           <details className="pipeline-prompt-disclosure">
@@ -1143,337 +1149,7 @@ export function PipelineWorkspace({
             </Button>
           </div>
 
-          <div className="pipeline-stage-card">
-            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-              Problem Statement &amp; Evaluation Criteria
-            </div>
-            <Textarea
-              rows={2}
-              value={localObjective}
-              disabled={pipeline.status !== 'draft'}
-              onChange={(e) => {
-                setLocalObjective(e.target.value);
-                setDirtyPlan(true);
-              }}
-            />
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
-                Evaluation Criteria
-              </div>
-              {localCriteria.map((crit, cIdx) => (
-                <div key={cIdx} style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                  <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    {cIdx + 1}.
-                  </span>
-                  <Input
-                    style={{ flex: 1 }}
-                    value={crit}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setLocalCriteria((prev) => prev.map((x, i) => (i === cIdx ? val : x)));
-                      setDirtyPlan(true);
-                    }}
-                  />
-                  {localCriteria.length > 1 && (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        setLocalCriteria((prev) => prev.filter((_, i) => i !== cIdx));
-                        setDirtyPlan(true);
-                      }}
-                    >
-                      <RodeoIcon name="close" size={13} />
-                    </Button>
-                  )}
-                </div>
-              ))}
-              <div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => {
-                    setLocalCriteria((prev) => [...prev, 'New acceptance criterion']);
-                    setDirtyPlan(true);
-                  }}
-                >
-                  <RodeoIcon name="plus" size={12.5} /> Add Criterion
-                </Button>
-              </div>
-            </div>
-
-            {!!pipeline.availableChecks?.length && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', fontWeight: 600 }}>
-                  Automated Verification Checks
-                </div>
-                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                  {pipeline.availableChecks.map((cmd) => {
-                    const active = localChecks.includes(cmd);
-                    return (
-                      <button
-                        key={cmd}
-                        type="button"
-                        className="pipeline-pill mono"
-                        data-active={active}
-                        onClick={() => {
-                          setLocalChecks((prev) =>
-                            prev.includes(cmd) ? prev.filter((c) => c !== cmd) : [...prev, cmd]
-                          );
-                          setDirtyPlan(true);
-                        }}
-                      >
-                        {active ? '✓ ' : '+ '}
-                        {cmd}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {localStages.map((stage, sIdx) => {
-            const locked = stage.status === 'completed' || stage.status === 'running';
-            return (
-              <div key={stage.id} className="pipeline-stage-card">
-                <div className="pipeline-stage-head">
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      flex: 1,
-                      minWidth: 200,
-                    }}
-                  >
-                    <Input
-                      value={stage.title}
-                      disabled={locked}
-                      onChange={(e) =>
-                        updateStage(sIdx, (s) => ({ ...s, title: e.target.value }))
-                      }
-                      style={{ fontWeight: 600, maxWidth: 340 }}
-                    />
-                    {locked && <span className="tag-soft">Locked ({stage.status})</span>}
-                  </div>
-                  {!locked && (
-                    <div className="pipeline-stage-controls">
-                      <Picker
-                        className="compact-select"
-                        label="Kind"
-                        value={stage.kind}
-                        onChange={(kind) =>
-                          updateStage(sIdx, (s) => ({
-                            ...s,
-                            kind: kind as PipelineStageKind,
-                            visibility:
-                              kind === 'judge'
-                                ? 'blinded_anonymized'
-                                : kind === 'work'
-                                  ? 'blinded'
-                                  : 'upstream',
-                            workspacePolicy:
-                              kind === 'judge'
-                                ? 'readonly'
-                                : kind === 'synthesize' || kind === 'integrate'
-                                  ? 'integration_worktree'
-                                  : s.workspacePolicy,
-                          }))
-                        }
-                        options={STAGE_KIND_OPTIONS}
-                      />
-                      <Picker
-                        className="compact-select"
-                        label="Workspace"
-                        value={stage.workspacePolicy}
-                        onChange={(ws) =>
-                          updateStage(sIdx, (s) => ({
-                            ...s,
-                            workspacePolicy: ws as StageWorkspacePolicy,
-                          }))
-                        }
-                        options={WORKSPACE_POLICY_OPTIONS}
-                      />
-                      <Picker
-                        className="compact-select"
-                        label="Gate"
-                        value={stage.gate}
-                        onChange={(g) =>
-                          updateStage(sIdx, (s) => ({ ...s, gate: g as StageGateMode }))
-                        }
-                        options={STAGE_GATE_OPTIONS}
-                      />
-                      {sIdx < localStages.length - 1 && (
-                        <button
-                          type="button"
-                          className="pipeline-pill"
-                          data-active={Boolean(stage.dynamicExpand)}
-                          onClick={() =>
-                            updateStage(sIdx, (s) => ({
-                              ...s,
-                              dynamicExpand: !s.dynamicExpand,
-                              dynamicPolicy: !s.dynamicExpand ? 'pause_for_approval' : undefined,
-                            }))
-                          }
-                        >
-                          {stage.dynamicExpand ? '⚡ Dynamic Adapt On' : '+ Dynamic Adapt'}
-                        </button>
-                      )}
-                      <Button variant="outline" size="sm" onClick={() => addParallelTask(sIdx)}>
-                        <RodeoIcon name="plus" size={12.5} /> Add Agent
-                      </Button>
-                      {localStages.length > 1 && (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            setLocalStages((prev) => prev.filter((_, i) => i !== sIdx));
-                            setDirtyPlan(true);
-                          }}
-                        >
-                          <RodeoIcon name="trash" size={13} />
-                        </Button>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                <div className="pipeline-task-grid">
-                  {stage.tasks.map((task, tIdx) => (
-                    <div key={task.id} className="pipeline-task-card">
-                      <div className="pipeline-task-head">
-                        <Picker
-                          className="compact-select"
-                          label="Agent"
-                          disabled={locked}
-                          value={(task.provider || 'claude') as PipelineTaskProvider}
-                          onChange={(prov) =>
-                            updateStage(sIdx, (s) => ({
-                              ...s,
-                              gate:
-                                prov === 'deferred' && s.gate === 'auto'
-                                  ? 'pause_before'
-                                  : s.gate,
-                              tasks: s.tasks.map((t, i) =>
-                                i === tIdx
-                                  ? {
-                                      ...t,
-                                      provider: prov,
-                                      label:
-                                        prov === 'deferred'
-                                          ? 'Judge (Choose Later)'
-                                          : stage.kind === 'judge'
-                                            ? `${agentNames[prov]} Judge`
-                                            : `${agentNames[prov]} Contender`,
-                                    }
-                                  : t
-                              ),
-                            }))
-                          }
-                          options={stage.kind === 'judge' ? TASK_PROVIDER_OPTIONS : agentOptions}
-                        />
-                        <Input
-                          value={task.label}
-                          disabled={locked}
-                          onChange={(e) =>
-                            updateStage(sIdx, (s) => ({
-                              ...s,
-                              tasks: s.tasks.map((t, i) =>
-                                i === tIdx ? { ...t, label: e.target.value } : t
-                              ),
-                            }))
-                          }
-                          style={{ flex: 1, minWidth: 120 }}
-                        />
-                        {!locked && stage.tasks.length > 1 && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              updateStage(sIdx, (s) => ({
-                                ...s,
-                                tasks: s.tasks.filter((_, i) => i !== tIdx),
-                              }))
-                            }
-                          >
-                            <RodeoIcon name="close" size={12.5} />
-                          </Button>
-                        )}
-                      </div>
-                      <Textarea
-                        rows={2}
-                        disabled={locked}
-                        value={task.instruction}
-                        onChange={(e) =>
-                          updateStage(sIdx, (s) => ({
-                            ...s,
-                            tasks: s.tasks.map((t, i) =>
-                              i === tIdx ? { ...t, instruction: e.target.value } : t
-                            ),
-                          }))
-                        }
-                        placeholder="Assigned perspective, role directive, or scope…"
-                      />
-                      {stage.kind === 'work' && (
-                        <Input
-                          disabled={locked}
-                          value={(task.allowedPaths || []).join(', ')}
-                          onChange={(e) => {
-                            const paths = e.target.value
-                              .split(',')
-                              .map((p) => p.trim())
-                              .filter(Boolean);
-                            updateStage(sIdx, (s) => ({
-                              ...s,
-                              tasks: s.tasks.map((t, i) =>
-                                i === tIdx
-                                  ? { ...t, allowedPaths: paths.length ? paths : undefined }
-                                  : t
-                              ),
-                            }));
-                          }}
-                          placeholder="Optional file scope globs (e.g. apps/server/**, docs/**)"
-                        />
-                      )}
-                    </div>
-                  ))}
-                </div>
-              </div>
-            );
-          })}
-
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 10,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <Button variant="outline" size="sm" onClick={() => addStage('work')}>
-                <RodeoIcon name="plus" size={13} /> Add Work Stage
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => addStage('judge')}>
-                <RodeoIcon name="plus" size={13} /> Add Judge / Audit Stage
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => addStage('synthesize')}>
-                <RodeoIcon name="plus" size={13} /> Add Synthesis Stage
-              </Button>
-            </div>
-
-            {pipeline.status === 'draft' && (
-              <Button
-                variant="default"
-                busyLabel={executing && 'Approving & Launching…'}
-                onClick={() => void handleStartOrResume()}
-              >
-                <RodeoIcon name="checkCircle" size={14} /> Approve Gate &amp; Launch Pipeline
-              </Button>
-            )}
-          </div>
+          <TopologyCanvas editor={topologyEditor} />
         </>
       )}
 
@@ -1482,13 +1158,13 @@ export function PipelineWorkspace({
         pipeline.stages.map((stage, stageIdx) => {
           if (stage.status === 'pending' && editingTopology) return null;
 
-          const hasLaterCompletedIntegration = pipeline.stages
-            .slice(stageIdx + 1)
-            .some(
-              (later) =>
-                (later.kind === 'integrate' || later.kind === 'synthesize') &&
-                later.status === 'completed'
-            );
+          const laterIntegrationIdx = pipeline.stages.findIndex(
+            (later, idx) =>
+              idx > stageIdx &&
+              (later.kind === 'integrate' || later.kind === 'synthesize') &&
+              later.status === 'completed'
+          );
+          const hasLaterCompletedIntegration = laterIntegrationIdx >= 0;
 
           /* ---- DECISION / JUDGE / RELEASE AUDIT STAGE ---- */
           if (stage.kind === 'judge') {
@@ -1919,7 +1595,7 @@ export function PipelineWorkspace({
                     {stage.visibility === 'blinded'
                       ? 'Independent workstreams'
                       : 'Reconciles upstream outputs'}
-                    {hasLaterCompletedIntegration ? ' · Merged in Stage 2' : ''}
+                    {hasLaterCompletedIntegration ? ` · Merged in Stage ${laterIntegrationIdx + 1}` : ''}
                   </span>
                 </div>
               </div>
@@ -1958,16 +1634,13 @@ export function PipelineWorkspace({
                       data-promoted={isPromoted}
                       data-running={task.status === 'running'}
                     >
-                      {/* CLEAN 1-LINE CARD HEADER (NO REDUNDANT PILL SOUP) */}
+                      {/* PROVIDER + BADGES ROW, THEN A WRAPPING ROLE TITLE */}
                       <div className="pipeline-task-head">
-                        <div className="meta-inline" style={{ gap: 7, minWidth: 0 }}>
-                          {task.provider && task.provider !== 'deferred' && (
-                            <ProviderTag provider={task.provider} />
-                          )}
-                          <strong className="pipeline-task-role">
-                            {cleanRoleLabel(task.label)}
-                          </strong>
-                        </div>
+                        {task.provider && task.provider !== 'deferred' ? (
+                          <ProviderTag provider={task.provider} />
+                        ) : (
+                          <span />
+                        )}
 
                         <div className="meta-inline" style={{ gap: 6 }}>
                           {isPromoted && (
@@ -2007,9 +1680,9 @@ export function PipelineWorkspace({
                         </div>
                       </div>
 
-                      {customDirective && (
-                        <div className="pipeline-custom-directive">{customDirective}</div>
-                      )}
+                      <strong className="pipeline-task-role" title={cleanRoleLabel(task.label)}>
+                        {cleanRoleLabel(task.label)}
+                      </strong>
 
                       {task.status === 'running' && (
                         <div className="pipeline-live-box">
@@ -2064,6 +1737,13 @@ export function PipelineWorkspace({
                         </div>
                       )}
 
+                      {customDirective && (
+                        <details className="pipeline-more-details" open={!task.approachCard}>
+                          <summary>Agent instructions</summary>
+                          <div className="pipeline-more-content">{customDirective}</div>
+                        </details>
+                      )}
+
                       {/* CLICKABLE DELIVERABLE FILE PILLS */}
                       {files.length > 0 && (
                         <div className="pipeline-file-chips">
@@ -2100,7 +1780,7 @@ export function PipelineWorkspace({
                         <div className="meta-inline" style={{ gap: 6, flexWrap: 'wrap' }}>
                           {(task.resultExcerpt || task.approachCard) && (
                             <Button
-                              variant="outline"
+                              variant="ghost"
                               size="sm"
                               onClick={() => openTaskInReader(task, 'report')}
                             >

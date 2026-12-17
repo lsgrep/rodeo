@@ -1,0 +1,181 @@
+import { stripVTControlCharacters } from 'node:util';
+import chalk, { Chalk, type ColorSupportLevel } from 'chalk';
+import ora from 'ora';
+import stringWidth from 'string-width';
+import { version } from '../package.json';
+import type { CloudStatus, MeshStatus } from './local.js';
+
+type Output = { out: (line: string) => void; err: (line: string) => void };
+type Account = Extract<CloudStatus, { signedIn: true }>;
+
+const commands = [
+  ['Local', [
+    ['start', 'Start Rodeo for this directory'],
+    ['status', 'Show workspace, account, devices'],
+    ['setup:apple', 'Build the VM image for Goals'],
+    ['--version', 'Print the installed version'],
+  ]],
+  ['Account', [
+    ['login', 'Link this Mac via GitHub'],
+    ['logout', 'Sign out on this Mac'],
+  ]],
+  ['Remote access', [
+    ['connect', 'Share Rodeo with your devices'],
+    ['disconnect', 'Leave the device mesh'],
+  ]],
+] as const;
+
+// Keep scripts, background logs and non-interactive terminals free of cursor controls.
+export function terminalLevel(): ColorSupportLevel {
+  const { CI, NO_COLOR, TERM } = process.env;
+  return process.stdout.isTTY && CI === undefined && !NO_COLOR && TERM !== 'dumb' ? chalk.level : 0;
+}
+
+function clean(text: string) {
+  return stripVTControlCharacters(text).replace(/\p{Cc}/gu, ' ');
+}
+
+export function createUI({ out, err }: Output, level: ColorSupportLevel = 0, columns = 80) {
+  const c = new Chalk({ level });
+  const pretty = level > 0;
+  const accent = level > 1 ? c.hex('#b3a8ff') : c.magenta;
+  const warm = level > 1 ? c.hex('#ffb783') : c.yellow;
+  const ridge = '▂▅▇▃▆▂';
+  const paint = (frame: string) => accent(frame.slice(0, 3)) + warm(frame.slice(3));
+  const brand = paint(ridge) + '  ' + c.bold('Rodeo') + c.dim('  v' + version);
+  const header = (state: string) => '\n  ' + brand + (columns < 40 ? '\n  ' : '    ') + state;
+  const link = c.cyan.underline;
+  const hint = (command: string) => c.dim('  →  ') + accent('rodeo ' + command);
+  const row = (label: string, value: string) => {
+    const labelWidth = 13;
+    const stacked = columns < 44 || stringWidth(value) + labelWidth + 2 > columns;
+    out('  ' + c.dim(stacked ? label : label.padEnd(labelWidth)) + (stacked ? '\n    ' : '') + value);
+  };
+
+  function help(error?: string) {
+    const lines = [];
+    if (error) lines.push(pretty ? '  ' + c.red.bold('× ') + error : error);
+    if (pretty && !error) {
+      const palette = level > 1
+        ? ['#b3a8ff', '#d5a4ec', '#eea3cb', '#ffa9a8', '#ffb783'].map(hex => c.hex(hex))
+        : [accent, accent, c.red, warm, warm];
+      const logo = (line: string) => '  ' + line.split(' ').map((letter, i) => palette[i](letter)).join(' ');
+      lines.push('', logo('█▀█ █▀█ █▀▄ █▀▀ █▀█'), logo('█▀▄ █▄█ █▄▀ ██▄ █▄█') + c.dim('  v' + version), '');
+    }
+    lines.push((pretty ? '  ' : '') + c.dim('Usage: ') + c.bold('rodeo') + accent(' <command>'));
+    for (const [group, entries] of commands) {
+      lines.push('', '  ' + c.bold(group));
+      for (const [name, description] of entries) {
+        const command = 'rodeo ' + name;
+        const stacked = pretty && columns < 58;
+        lines.push('    ' + accent(stacked ? command : command.padEnd(19)) + (stacked ? '\n      ' : '') + description);
+      }
+    }
+    lines.push('', '  ' + c.dim('Default port 4310 · Override with PORT'));
+    (error ? err : out)(lines.join('\n'));
+  }
+
+  function running(url: string, repoRoot: string, started = false) {
+    if (!pretty) {
+      if (!started) out(`Rodeo is running at ${url} for ${clean(repoRoot)}.`);
+      return;
+    }
+    out(header(c.green('● Running')) + '\n');
+    row('Dashboard', link(url));
+    row('Workspace', clean(repoRoot));
+    if (started) out('\n  ' + c.dim('Ctrl+C stops the listener. Active sessions continue.'));
+  }
+
+  function account(cloud: Account, action: 'status' | 'login' | 'already') {
+    const { name, handle } = cloud.account;
+    const user = clean(name) + (handle ? ' (' + accent('@' + clean(handle)) + ')' : '');
+    const device = cloud.device && clean(cloud.device.name);
+    const message = action === 'already' ? 'Already signed in' : 'Signed in';
+    if (!pretty) {
+      const registration = device ? 'This Mac is registered as ' + device + '.' : 'This Mac is not registered yet.';
+      out(`${message} as ${user}. ${registration}`);
+      return;
+    }
+    if (action !== 'status') success(message);
+    row('Account', user);
+    row('This Mac', device || c.yellow('Not registered'));
+  }
+
+  function mesh(status?: MeshStatus) {
+    if (!status?.enabled) {
+      if (pretty) row('Mesh', 'Disconnected' + hint('connect'));
+      else out('Not connected to your other devices. Run `rodeo connect`.');
+      return;
+    }
+    if (!status.connected) {
+      const detail = status.error ? ' Last error: ' + clean(status.error) : '';
+      if (pretty) row('Mesh', c.yellow('◌ Connecting') + detail);
+      else out('Connecting to Rodeo cloud…' + detail);
+      return;
+    }
+    const peers = status.peers.filter(p => p.ready);
+    const others = peers.length === 1 ? '1 other device' : `${peers.length} other devices`;
+    const addr = clean(status.addr ?? 'unavailable');
+    if (!pretty) {
+      out(`Connected to Rodeo cloud as ${addr} with ${others}.`);
+      for (const p of peers) out(`  ${clean(p.name).padEnd(28)} ${clean(p.addr)}`);
+      return;
+    }
+    row('Mesh', c.green('● Connected') + c.dim(' · ' + others));
+    row('Address', addr);
+    row('Remote', link('https://rdo.run/dashboard'));
+    if (peers.length) out('\n  ' + c.bold('Connected devices'));
+    for (const p of peers) {
+      out('    ' + c.green('● ') + clean(p.name));
+      out('      ' + c.dim(clean(p.addr)));
+    }
+  }
+
+  function success(text: string) {
+    out(pretty ? '  ' + c.green('✓ ') + text : text);
+  }
+
+  function error(text: string) {
+    err(pretty ? '  ' + c.red.bold('× ') + clean(text).replace(/`([^`]+)`/g, (_, command) => accent(command)) : clean(text));
+  }
+
+  async function wait<T>(text: string, work: () => Promise<T>): Promise<T> {
+    if (!pretty || !process.stderr.isTTY) return work();
+    const spinner = ora({
+      text, indent: 2, color: false, discardStdin: false,
+      spinner: {
+        interval: 100,
+        frames: Array.from(ridge, (_, i) => paint(ridge.slice(i) + ridge.slice(0, i))),
+      },
+    });
+    // Fast local requests should never flash a loader or delay completion.
+    const timer = setTimeout(() => spinner.start(), 120);
+    try {
+      return await work();
+    } finally {
+      clearTimeout(timer);
+      spinner.stop();
+    }
+  }
+
+  return {
+    pretty, help, running, account, mesh, success, error, wait,
+    version: () => out(version),
+    stopped() {
+      if (pretty) out(header(c.yellow('○ Stopped')) + '\n' + hint('start'));
+      else out('Rodeo isn’t running. Start it with `rodeo start`.');
+    },
+    signedOut() {
+      if (pretty) row('Account', 'Not signed in' + hint('login'));
+      else out('Not signed in. Run `rodeo login` to connect this Mac.');
+    },
+    background() {
+      out((pretty ? '  ' : '') + c.dim('Starting Rodeo in the background…'));
+    },
+    browser(url: string) {
+      out(pretty ? '  ' + accent('↗ ') + 'Sign in with GitHub in your browser. Use this link if needed.' :
+        'Opening your browser to sign in with GitHub. If it doesn’t open, visit:');
+      out(link(clean(url)));
+    },
+  };
+}

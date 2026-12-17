@@ -1,0 +1,588 @@
+.problems {
+  max-width: 1220px;
+  container-type: inline-size;
+  overflow-wrap: anywhere;
+}
+.problems h2 {
+  font-size: 19px;
+  margin: 12px 0 4px;
+  line-height: 1.4;
+}
+.problems h3,
+.problem-composer label {
+  font-size: 14px;
+  font-weight: 600;
+}
+.problems :where(p, small, .problem-tools, .problem-history span) {
+  color: var(--text-secondary);
+}
+.problems p {
+  line-height: 1.65;
+}
+.problems [role='alert'] {
+  color: var(--warn);
+  margin-block: 12px;
+}
+.problems .page-title svg,
+.problem-composer svg,
+.problem-line > strong {
+  color: var(--accent-bright);
+}
+.problems .btn svg {
+  color: inherit;
+}
+.problem-line,
+.problem-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.problem-line {
+  justify-content: space-between;
+}
+.problem-tabs {
+  margin: 22px 0 16px;
+}
+.problem-stack {
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  min-width: 0;
+}
+.problem-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.75fr) minmax(325px, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.problem-panel {
+  min-width: 0;
+  padding: 20px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+.problem-panel > h3 + p,
+.problem-check p,
+.problem-steps p {
+  margin-top: 5px;
+}
+.problem-panel > .md-prose {
+  margin-top: 18px;
+}
+.problem-panel .md-prose pre {
+  max-width: 100%;
+  overflow: auto;
+}
+.problem-panel small,
+.problem-composer > p,
+.problem-stack > textarea ~ p {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.problem-panel textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-input);
+  font: inherit;
+  line-height: 1.65;
+}
+.problem-panel textarea:focus-visible {
+  outline: 1px solid var(--accent);
+  box-shadow: var(--control-focus);
+}
+.problem-composer {
+  background: linear-gradient(115deg, var(--accent-faint), transparent 70%), var(--bg-panel);
+  padding: 20px 24px 22px;
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
+.problem-composer textarea {
+  margin: 12px 0 15px;
+  font-size: 14px;
+}
+.problem-composer > p {
+  margin-top: 12px;
+}
+.problem-list {
+  margin-top: 24px;
+}
+.problem-list h3 {
+  margin-bottom: 12px;
+}
+.problem-list-row,
+.problem-trash-item {
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.problem-trash-item {
+  padding-block: 16px;
+}
+.problem-trash-item > div {
+  flex: 1;
+  min-width: 0;
+}
+.problem-list-row .problem-open {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(76px, 16%) 1fr auto auto;
+  gap: 14px;
+  text-align: left;
+  align-items: center;
+  cursor: pointer;
+  width: 100%;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  padding: 16px 6px;
+}
+.problem-list-row .problem-open:hover {
+  background: var(--accent-faint);
+}
+.problem-list strong,
+.problem-designs strong {
+  color: var(--text-primary);
+}
+.problem-request {
+  margin-bottom: 22px;
+  white-space: pre-wrap;
+}
+.problem-designs {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 10px;
+}
+.problem-designs button {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  padding: 14px;
+  line-height: 1.55;
+  font-size: 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-base);
+  color: var(--text-secondary);
+}
+.problem-designs button:enabled {
+  cursor: pointer;
+}
+.problem-designs button:enabled:hover {
+  border-color: var(--accent-bright);
+}
+.problem-designs button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.problem-designs span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.problem-designs [aria-pressed='true'] > span {
+  color: var(--accent-bright);
+}
+.problem-designs [aria-pressed='true'] span::before {
+  content: '✓ ';
+}
+.problem-steps,
+.problem-checks {
+  list-style: none;
+  margin-top: 15px;
+  padding: 0;
+}
+.problem-steps li {
+  counter-increment: step;
+  position: relative;
+  padding: 0 0 20px 38px;
+}
+.problem-steps li:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 25px;
+  bottom: 0;
+  left: 12px;
+  border-left: 1px solid var(--border-strong);
+}
+.problem-steps li:last-child {
+  padding-bottom: 0;
+}
+.problem-steps li::before {
+  content: counter(step);
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 25px;
+  height: 25px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  font-size: 11px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+.problem-check {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+.problem-check > span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.problem-check[data-grade='pass'] > span {
+  color: var(--success);
+}
+.problem-check[data-grade='fail'] > span {
+  color: var(--danger);
+}
+.problem-check[data-grade='unknown'] > span {
+  color: var(--warn);
+}
+.problem-checks li + li,
+.problem-history {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.problem-history p {
+  margin-block: 10px;
+}
+@container (max-width: 770px) {
+  .problem-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .problem-panel {
+    padding: 15px;
+  }
+  .problem-list-row .problem-open {
+    grid-template-columns: 1fr auto;
+  }
+  .problem-list-row .problem-open strong {
+    grid-row: 1;
+    grid-column: 1 / -1;
+  }
+  .problem-list-row .problem-open svg {
+    display: none;
+  }
+}
+.problems .supervisor-phase {
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  color: var(--text-secondary);
+}
+.problems .activity-header strong,
+.problems .activity-status {
+  flex-shrink: 0;
+}
+.problem-live {
+  margin-top: 16px;
+}
+.problem-live .transcript {
+  padding: 12px 0;
+  max-height: 45vh;
+  overflow: auto;
+}
+.problems .activity-event.agent p {
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+@container (max-width: 590px) {
+  .problems .supervisor-phase {
+    display: none;
+  }
+}
+.problem-planners {
+  border: 0;
+  min-width: 0;
+}
+.design-invite,
+.design-decision {
+  margin: 0 0 22px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: var(--accent-faint);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  font-size: 12px;
+}
+.design-invite {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.design-invite > div {
+  flex: 1 1 250px;
+}
+.design-decision p,
+.design-invite p {
+  margin-top: 6px;
+}
+.design-assessment {
+  font-size: 12px;
+}
+.design-assessment b,
+.problems .chosen-design {
+  color: var(--accent-bright);
+  font-weight: 500;
+}
+.design-merge,
+.original-designs {
+  margin-top: 15px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.design-merge summary,
+.original-designs summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+.design-merge summary:hover,
+.original-designs summary:hover {
+  color: var(--accent-bright);
+}
+.design-merge dt {
+  margin-top: 12px;
+  font-weight: 600;
+}
+.design-merge dd {
+  margin-top: 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.problem-check > div {
+  min-width: 0;
+  flex: 1;
+}
+.evaluation-summary {
+  margin: 14px 0 18px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-faint);
+  font-size: 12px;
+}
+.evaluation-summary strong,
+.evaluation-method {
+  color: var(--accent-bright);
+}
+.evaluation-summary p,
+.evaluation-method,
+.evaluation-options,
+.observation {
+  margin-top: 8px;
+  font-size: 12px;
+}
+.evaluation-options {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.evaluation-options > button {
+  max-width: 100%;
+  font: inherit;
+  padding: 4px 8px;
+  min-height: 28px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.evaluation-options > button:hover {
+  color: var(--accent-bright);
+  border-color: var(--accent);
+}
+.evaluation-record details,
+.observation > div {
+  margin-top: 10px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.evaluation-record summary,
+.observation summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.evaluation-record strong {
+  color: var(--warn);
+}
+.evaluation-record [data-grade='pass'] strong {
+  color: var(--success);
+}
+.evaluation-record [data-grade='fail'] strong {
+  color: var(--danger);
+}
+.evaluation-record pre {
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+}
+
+.reading-text {
+  white-space: pre-wrap;
+}
+.reading-text + .reading-text {
+  margin-top: 1em;
+}
+.problem-stack > .reading-text + .reading-text {
+  margin-top: 0;
+}
+.problem-detail[data-reading='true'] {
+  max-width: 880px;
+  margin-inline: auto;
+}
+.problem-detail[data-reading='true'] :is(.problem-grid, .problem-designs) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.problem-detail[data-reading='true']
+  :is(.reading-text, .md-prose, .problem-request, .problem-designs button) {
+  color: var(--text-primary);
+  font-size: 15px;
+  line-height: 1.78;
+}
+.problem-detail[data-reading='true'] h3 {
+  font-size: 17px;
+}
+
+/* Work plan summary */
+.work-crumb .work-back {
+  margin-left: auto;
+}
+.work-purpose {
+  font-size: 13px;
+}
+.problem-detail .problem-tabs {
+  justify-content: flex-start;
+  margin: 18px 0;
+}
+.problem-detail .problem-tabs > .ui-picker {
+  margin-left: auto;
+}
+.work-verdict > .problem-line:first-child {
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 14px;
+}
+.work-status {
+  display: inline-flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+.work-status::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: currentColor;
+  box-shadow: 0 0 0 4px color-mix(in srgb, currentColor 12%, transparent);
+}
+.work-status[data-tone='attention'] {
+  color: var(--warn);
+}
+.work-status[data-tone='done'] {
+  color: var(--success);
+}
+.work-status[data-tone='running'] {
+  color: var(--accent-bright);
+}
+.work-scores {
+  font-size: 12px;
+  gap: 12px;
+}
+.work-verdict,
+.work-decision {
+  line-height: 1.65;
+  font-size: 13px;
+}
+.work-summary details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--accent-bright);
+  padding: 5px 0;
+}
+.work-summary details > summary:hover {
+  color: var(--text-primary);
+}
+.work-summary details[open] > summary {
+  margin-bottom: 8px;
+}
+.work-verdict .reading-text + details,
+.work-evidence {
+  margin-top: 6px;
+}
+.work-recommendation {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+.work-recommendation h3 {
+  margin-bottom: 10px;
+}
+.work-recommendation ol {
+  margin: 0;
+  padding-inline-start: 23px;
+  list-style: decimal;
+}
+.work-recommendation li {
+  padding-left: 5px;
+}
+.work-recommendation li + li {
+  margin-top: 10px;
+}
+.work-recommendation li::marker {
+  color: var(--accent-bright);
+}
+.work-decision {
+  background: linear-gradient(125deg, var(--accent-faint), transparent 75%), var(--bg-panel);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+.work-decision h3 {
+  color: var(--accent-bright);
+  font-size: 15px;
+}
+.work-decision .work-launch {
+  gap: 10px;
+}
+.work-decision .work-launch .btn {
+  flex-grow: 1;
+}
+.work-repeat p {
+  border-top: 1px solid var(--border);
+  margin: 0 0 10px;
+  padding-top: 12px;
+  font-size: 12px;
+}
+.work-report > details {
+  margin: 10px 0;
+}
+.work-report > details[open] {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+@container (max-width: 620px) {
+  .problem-detail .problem-tabs > .ui-picker,
+  .work-crumb .work-back {
+    margin-left: 0;
+  }
+}

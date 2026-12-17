@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { HomePage } from '../src/components/HomePage.tsx';
 import {
   arenaHref,
+  machineId,
   isArenaPathname,
   isWorkspaceHash,
   resolveSurfaceRoute,
@@ -13,11 +14,14 @@ import {
 
 test('home and /arena routing preserves home section anchors and redirects legacy /dashboard and workspace hashes', () => {
   assert.deepEqual(resolveSurfaceRoute('/', '', ''), { surface: 'home' });
-  assert.deepEqual(resolveSurfaceRoute('/', '', '#core'), { surface: 'home' });
-  assert.deepEqual(resolveSurfaceRoute('/', '', '#faq'), { surface: 'home' });
+  assert.equal(resolveSurfaceRoute('/', '', '#philosophy').surface, 'home');
+  assert.equal(resolveSurfaceRoute('/', '', '#comparison').surface, 'home');
+  assert.equal(resolveSurfaceRoute('/', '', '#approaches').surface, 'home');
+  assert.equal(resolveSurfaceRoute('/', '', '#orchestration').surface, 'home');
+  assert.equal(resolveSurfaceRoute('/', '', '#horizon').surface, 'home');
 
   assert.deepEqual(resolveSurfaceRoute('/arena', '', ''), { surface: 'arena' });
-  assert.deepEqual(resolveSurfaceRoute('/arena/', '', '#runs/r-1'), { surface: 'arena' });
+  assert.deepEqual(resolveSurfaceRoute('/arena/', '', '#goals/g-1'), { surface: 'arena' });
   assert.equal(isArenaPathname('/arena'), true);
   assert.equal(isArenaPathname('/arena/'), true);
   assert.equal(isArenaPathname('/'), false);
@@ -34,11 +38,16 @@ test('home and /arena routing preserves home section anchors and redirects legac
 
   for (const legacyHash of [
     '#inbox',
+    '#goals',
+    '#goals/goal-1/engine/run-2',
+    '#problems/prob-1',
+    '#actions/act-1',
+    '#results/act-1/res-2',
     '#pipelines',
+    '#pipelines/pipe-1',
     '#routines',
     '#runs/solo-42',
     '#checks',
-    '#search',
     '#projects',
     '#system',
     '#upgrades',
@@ -54,8 +63,7 @@ test('home and /arena routing preserves home section anchors and redirects legac
   }
 
   assert.equal(arenaHref(), '/arena');
-  assert.equal(arenaHref('#pipelines'), '/arena#pipelines');
-  for (const hash of ['#goals', '#problems', '#actions', '#results']) assert.equal(isWorkspaceHash(hash), false);
+  assert.equal(arenaHref('#goals'), '/arena#goals');
   assert.equal(arenaHref('runs/r1'), '/arena#runs/r1');
 });
 
@@ -69,27 +77,31 @@ test('SPA click interception respects modifier keys and non-primary mouse button
   assert.equal(shouldInterceptNavigation({ button: 0, defaultPrevented: true }), false);
 });
 
-test('both homepages share the same introduction and offer the right action', () => {
-  const local = renderToStaticMarkup(React.createElement(HomePage));
-  const site = renderToStaticMarkup(React.createElement(HomePage, { mode: 'public' }));
-  const intro = /<h1>.*?<\/h1><p class="home-lead">.*?<\/p>/;
-  assert.match(local, intro);
-  assert.equal(local.match(intro)?.[0], site.match(intro)?.[0]);
-  for (const html of [local, site]) {
-    assert.match(html, /href="https:\/\/github.com\/lsgrep\/rodeo"/);
-    assert.doesNotMatch(html, /#goals|#problems|Investigations|Apple (?:Container )?VM/);
-    assert.doesNotMatch(html, /home-stage|@rodeo\/cli@latest|42\/42/);
-    assert.doesNotMatch(html, /Pricing|Add-on|Pro Builder|License Key|\$\d/);
-    assert.doesNotMatch(html, /Loading workspace|home-core-card|home-faq/);
+test('HomePage renders the shared install command and demos without monetization surfaces', () => {
+  const html = renderToStaticMarkup(React.createElement(HomePage));
+  assert.match(html, /npx rdo\.run start/);
+  assert.doesNotMatch(html, /Enter Arena|href="\/arena|googletagmanager/);
+  assert.match(html, /Workspace demos/);
+  assert.equal(html.match(/<details>/g)?.length, 6);
+  assert.match(html, /Pipeline editor/);
+  assert.match(html, /Multiply yourself\./);
+  assert.match(html, /Ship faster\./);
+  assert.match(html, /Orchestration to see its Problems, Actions and Results/);
+  assert.match(html, /rodeo connect/);
+  assert.doesNotMatch(html, /Task Master|swarms|E2EE|Continue with GitHub/i);
+  assert.match(html, /Blind cross-vendor judging &amp; hybrid synthesis/);
+  assert.match(html, /Setup requirements/);
+  assert.doesNotMatch(html, /Pricing|Add-on|Pro Builder|License Key|\$\d/);
+});
+
+test('remote workspaces select the Mac by hostname and share local arena paths', () => {
+  for (const id of ['mac-1', 'mac-2']) {
+    const url = new URL(arenaHref('runs/r1'), 'https://' + id + '.remote.rdo.run');
+    assert.equal(machineId(url.hostname), id);
+    assert.equal(url.href, 'https://' + id + '.remote.rdo.run/arena#runs/r1');
+    assert.deepEqual(resolveSurfaceRoute(url.pathname, url.search, url.hash), { surface: 'arena' });
   }
-  assert.match(local, /href="\/arena"/);
-  assert.match(local, /Enter Arena/);
-  for (const hash of ['inbox', 'runs', 'pipelines', 'routines']) {
-    assert.ok(local.includes('href="/arena#' + hash + '"'));
+  for (const host of ['localhost', '127.0.0.1', 'remote.rdo.run', 'mac.remote.rdo.run.example', 'a.b.remote.rdo.run']) {
+    assert.equal(machineId(host), undefined);
   }
-  assert.match(local, /Theme, currently Soft Daylight/);
-  assert.match(local, /Interface font, currently Geist Mono/);
-  assert.doesNotMatch(local, /npx rdo\.run/);
-  assert.match(site, /npx rdo\.run start/);
-  assert.doesNotMatch(site, /href="\/arena/);
 });

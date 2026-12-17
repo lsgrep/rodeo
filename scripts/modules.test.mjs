@@ -1,16 +1,14 @@
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { build } from 'esbuild';
-import { DatabaseSync } from 'node:sqlite';
 
-// Inspect inputs before tree shaking, including lazy chunks. A runtime flag cannot
-// hide a private import from this check.
+// Check both the session host and the dashboard, including lazy imports.
 async function inputs(entry, platform) {
   const result = await build({
     entryPoints: [entry],
@@ -30,36 +28,29 @@ async function inputs(entry, platform) {
   return Object.keys(result.metafile.inputs);
 }
 
-test('the Core CLI and browser have no private module dependencies', async () => {
-  const server = await inputs('apps/server/src/core.ts', 'node');
-  const browser = await inputs('apps/web/src/main.tsx', 'browser');
-  assert.ok(server.includes('apps/server/src/index.ts'));
-  assert.ok(browser.includes('apps/web/src/App.tsx'));
-  for (const path of [...server, ...browser]) {
-    assert.doesNotMatch(path, /\/(?:goals?\/|pro\.ts$|[Gg]oal[A-Zs.]|[Pp]roblem[A-Zs.]|[Ii]nvestigation[A-Zs.])/);
+test('the distributed entry points include the Goals engine and workspace', async () => {
+  for (const [platform, host, entry, modules] of [
+    ['node', 'apps/server/src/index.ts', 'apps/server/src/sessionHost.ts', [
+      'goals/index.ts', 'goals/routes.ts', 'goals/references.ts', 'problemRoutes.ts',
+      'investigationRoutes.ts', 'goalChecks.ts', 'goalProblems.ts', 'services/goalDirector.ts',
+    ]],
+    ['browser', 'apps/web/src/App.tsx', 'apps/web/src/main.tsx', [
+      'goals/index.tsx', 'components/GoalsWorkspace.tsx', 'components/Problems.tsx',
+      'components/GoalResults.tsx', 'components/GoalMetricsPanel.tsx', 'components/InvestigationView.tsx',
+    ]],
+  ]) {
+    const hostInputs = await inputs(host, platform);
+    const entryInputs = await inputs(entry, platform);
+    assert.ok(entryInputs.includes(host), entry + ' must reuse ' + host);
+    for (const path of modules) {
+      const file = host.slice(0, host.lastIndexOf('/') + 1) + path;
+      assert.ok(entryInputs.includes(file), 'Missing module ' + file);
+      assert.ok(!hostInputs.includes(file), 'Unexpected host dependency ' + file);
+    }
   }
 });
 
-test('Core refuses an existing Pro database before changing its contents', t => {
-  const home = mkdtempSync(join(tmpdir(), 'rodeo-db-'));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
-  const filename = join(home, 'rodeo.db');
-  const db = new DatabaseSync(filename);
-  db.exec("CREATE TABLE goals (id TEXT); INSERT INTO goals VALUES ('old')");
-  db.close();
-  const check = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
-    import { RodeoDb } from './apps/server/src/db/database.ts';
-    new RodeoDb(process.env.HOME);
-  `], { env: { HOME: home, RODEO_DATA_DIR: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
-  assert.notEqual(check.status, 0);
-  assert.match(check.stderr, /separate RODEO_DATA_DIR/);
-  const after = new DatabaseSync(filename, { readOnly: true });
-  assert.equal(after.prepare('SELECT id FROM goals').get().id, 'old');
-  assert.equal(after.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table'").get().n, 1);
-  after.close();
-});
-
-test('Core exposes normal workspaces without Goals endpoints, records or tables', async (t) => {
+test('the server can boot without registering the Goals extension', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'rodeo-host-'));
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', `
     import { createSessionHost } from './apps/server/src/index.ts';
@@ -82,22 +73,17 @@ test('Core exposes normal workspaces without Goals endpoints, records or tables'
   for await (const line of createInterface({ input: child.stdout })) {
     const url = line.match(/Listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     if (!url) continue;
-    const snapshot = await (await fetch(url + '/api/snapshot')).json();
-    assert.equal(snapshot.investigationsEnabled, undefined);
-    assert.equal(snapshot.goals, undefined);
-    assert.equal(snapshot.goalChecks, undefined);
-    assert.ok(Array.isArray(snapshot.routines));
-    const db = new DatabaseSync(join(home, '.rodeo-core', 'rodeo.db'), { readOnly: true });
-    const schema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table'").all();
-    db.close();
-    assert.doesNotMatch(JSON.stringify(schema), /\b(goals?|goal_id|investigations?|problems?|problem_id)\b/i);
+    const headers = { authorization: 'Bearer ' + readFileSync(join(home, '.rodeo/auth.token'), 'utf8').trim() };
+    const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
+    assert.equal(snapshot.investigationsEnabled, false);
+    assert.deepEqual(snapshot.goals, []);
     assert.equal(snapshot.problems, undefined);
     assert.ok(Array.isArray(snapshot.projects));
-    const refs = await (await fetch(url + '/api/runs/references')).json();
+    const refs = await (await fetch(url + '/api/runs/references', { headers })).json();
     assert.ok(refs.some(r => r.kind === 'project'));
     assert.ok(!refs.some(r => r.kind === 'goal' || r.kind === 'problem'));
-    for (const path of ['/api/goals', '/api/problems', '/api/investigations', '/api/runs/example/goal', '/api/runs/example/metric']) {
-      const response = await fetch(url + path, { method: 'POST' });
+    for (const path of ['/api/goals', '/api/problems', '/api/runs/example/goal']) {
+      const response = await fetch(url + path, { headers, method: 'POST' });
       assert.equal(response.status, 404, path);
       assert.match((await response.json()).message, /not found/i);
     }

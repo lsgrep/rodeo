@@ -263,7 +263,7 @@ export class HistoricalSearchIndexer {
   }
 
   private replaceSessionTurns(params: {
-    entityKind: 'solo' | 'swarm' | 'playbook' | 'rule';
+    entityKind: 'solo' | 'playbook' | 'rule';
     sessionId: string;
     nativeId: string;
     provider: string;
@@ -812,29 +812,8 @@ export class HistoricalSearchIndexer {
     }
   }
 
-  // ---- 4. RODEO SWARMS, PLAYBOOKS & LEARNED RULES ----
+  // ---- 4. RODEO PLAYBOOKS & LEARNED RULES ----
   public indexRodeoEntities() {
-    for (const sw of this.rodeoDb.listSwarms()) {
-      this.replaceSessionTurns({
-        entityKind: 'swarm',
-        sessionId: sw.id,
-        nativeId: sw.id,
-        provider: 'swarm',
-        cwd: sw.worktreePath,
-        gitBranch: sw.branchName,
-        title: sw.title,
-        turns: [
-          { role: 'user', turnIndex: 0, createdAt: sw.createdAt, content: sw.objective },
-          ...sw.messages.map((m, i) => ({
-            role: (m.provider === 'user' ? 'user' : 'assistant') as 'user' | 'assistant',
-            turnIndex: i + 1,
-            createdAt: m.createdAt,
-            content: `${m.author}: ${m.text} ${m.toolSummary || ''}`,
-          })),
-        ],
-      });
-    }
-
     for (const pb of this.rodeoDb.listPlaybooks()) {
       this.replaceSessionTurns({
         entityKind: 'playbook',
@@ -1042,7 +1021,7 @@ export class HistoricalSearchIndexer {
     let totalSessions = 0;
     for (const r of byProvRows) {
       counts[r.provider] = Number(r.c);
-      if (['claude', 'codex', 'agy', 'swarm'].includes(r.provider)) {
+      if (['claude', 'codex', 'agy'].includes(r.provider)) {
         totalSessions += Number(r.c);
       }
     }
@@ -1054,7 +1033,6 @@ export class HistoricalSearchIndexer {
         claude: counts.claude || 0,
         codex: counts.codex || 0,
         agy: counts.agy || 0,
-        rodeo: counts.swarm || 0,
       },
       indexingInProgress: this.indexingInProgress,
       lastIndexedAt: this.lastIndexedAt,
@@ -1105,8 +1083,7 @@ export class HistoricalSearchIndexer {
     if (!params.query.trim()) {
       const solos = this.rodeoDb.listSolos(240).filter((s) => {
         if (hideInternal && s.isInternalSubrun) return false;
-        if (provFilter && provFilter !== 'swarm' && s.provider !== provFilter) return false;
-        if (provFilter === 'swarm') return false;
+        if (provFilter && s.provider !== provFilter) return false;
         if (repoFilter && !s.cwd.toLowerCase().includes(repoFilter)) return false;
         return true;
       });
@@ -1149,6 +1126,7 @@ export class HistoricalSearchIndexer {
           bm25(historical_turns_fts, 0, 0, 0, 0, 0, 0, 0, 1.5, 1.5, 4.0, 2.0) AS rank
         FROM historical_turns_fts
         WHERE historical_turns_fts MATCH ?
+          AND entity_kind != 'swarm'
       `;
       const bindArgs: (string | number)[] = [ftsExpr];
 
@@ -1187,24 +1165,23 @@ export class HistoricalSearchIndexer {
       if (!hit) {
         const soloMeta =
           r.entity_kind === 'solo' ? this.rodeoDb.getSolo(String(r.session_id), false) : undefined;
-        const swarmMeta = r.entity_kind === 'swarm' ? this.rodeoDb.getSwarm(String(r.session_id)) : undefined;
         if (hideInternal && soloMeta?.isInternalSubrun) continue;
 
         hit = {
           kind: r.entity_kind as SearchHit['kind'],
           id: String(r.session_id),
           nativeId: r.native_id ? String(r.native_id) : undefined,
-          title: soloMeta?.title || swarmMeta?.title || String(r.title),
-          subtitle: soloMeta?.summary || swarmMeta?.objective || String(r.cwd || ''),
+          title: soloMeta?.title || String(r.title),
+          subtitle: soloMeta?.summary || String(r.cwd || ''),
           provider: ['claude', 'codex', 'agy'].includes(String(r.provider))
             ? (String(r.provider) as ProviderId)
             : undefined,
           cwd: String(r.cwd || ''),
-          gitBranch: r.git_branch ? String(r.git_branch) : soloMeta?.branchName || swarmMeta?.branchName,
-          createdAt: soloMeta?.createdAt || swarmMeta?.createdAt,
+          gitBranch: r.git_branch ? String(r.git_branch) : soloMeta?.branchName,
+          createdAt: soloMeta?.createdAt,
           updatedAt:
-            soloMeta?.updatedAt || swarmMeta?.updatedAt || (r.created_at ? String(r.created_at) : undefined),
-          lastUsedAt: soloMeta?.lastUsedAt || swarmMeta?.lastUsedAt,
+            soloMeta?.updatedAt || (r.created_at ? String(r.created_at) : undefined),
+          lastUsedAt: soloMeta?.lastUsedAt,
           isInternalSubrun: soloMeta?.isInternalSubrun,
           matchCount: 0,
           matchedTurns: [],

@@ -120,7 +120,7 @@ export async function pairedRun(provider: Account, volume: string, task: Agent) 
         const child = cli.child;
         if (child.exitCode === 78) {
           saveProfile(provider, { volume, ready: false });
-          throw Error('The saved VM sign-in has expired.');
+          throw Error('VM sign-in expired. Reconnect in System → Agents.');
         }
         if (child.exitCode !== 0 || child.killed || task.signal?.aborted) return { changed: false };
         if (worker.child.exitCode !== null || worker.child.signalCode)
@@ -153,7 +153,7 @@ export async function startAppleRun(task: Task) {
   const release = await acquire(provider, task.signal);
   try {
     const selected = profile(provider);
-    if (!selected?.ready || !selected.volume) throw Error('The saved VM account is unavailable.');
+    if (!selected?.ready || !selected.volume) throw Error('Connect the VM account in System → Agents.');
     if (task.noWorkspace && !task.patch) {
       const cli = await launch({
         kind: 'account',
@@ -167,7 +167,7 @@ export async function startAppleRun(task: Task) {
       const finished = cli.finished.then((res) => {
         if (cli.child.exitCode === 78) {
           saveProfile(provider, { volume: selected.volume, ready: false });
-          throw Error('The saved VM sign-in has expired.');
+          throw Error('VM sign-in expired. Reconnect in System → Agents.');
         }
         return res;
       });

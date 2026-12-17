@@ -8,14 +8,14 @@ const project = {
   reference: '@[Project · Rodeo]',
   id: 'rodeo',
   context: 'Rodeo',
-  details: { primaryRepo: '/code/rodeo', routines: ['Review builds'] },
+  details: { primaryRepo: '/code/rodeo', goals: ['Solve hard problems'] },
 };
-const routine = { reference: '@[Routine · Review builds]', id: 'g', context: 'Rodeo', details: { brief: 'x'.repeat(9000) } };
+const goal = { reference: '@[Goal · Solve hard problems]', id: 'g', context: 'Rodeo', details: { brief: 'x'.repeat(9000) } };
 // Older launches cut long records mid-JSON.
-const records = [JSON.stringify(project), JSON.stringify(routine).slice(0, 5999) + '…'];
+const records = [JSON.stringify(project), JSON.stringify(goal).slice(0, 5999) + '…'];
 
 test('a launched prompt splits back into the request and its attachments', () => {
-  const request = 'Use ' + project.reference + ' and ' + routine.reference + '\nkeep `code`';
+  const request = 'Use ' + project.reference + ' and ' + goal.reference + '\nkeep `code`';
   const task = request + '\n\n' + launchPromptBlocks.references + records.join('\n');
   const pasted = withPastedText(task, ['a\n```b```', 'second']);
   const prompt = withImagePaths(pasted, ['/home/.rodeo/attachments/launch-AbC123/image-1.png', '/tmp/x.webp']);
@@ -25,7 +25,7 @@ test('a launched prompt splits back into the request and its attachments', () =>
     parts.references.map((r) => [r.token, r.kind, r.title, r.context]),
     [
       ['@[Project · Rodeo]', 'project', 'Rodeo', 'Rodeo'],
-      ['@[Routine · Review builds]', 'routine', 'Review builds', 'Rodeo'],
+      ['@[Goal · Solve hard problems]', 'goal', 'Solve hard problems', 'Rodeo'],
     ]
   );
   assert.deepEqual(parts.references[0].details, project.details);
@@ -66,7 +66,7 @@ test('mentions in prose become marked elements while code keeps the literal toke
         children: [
           text('Use @[Project · Rodeo] with @[Nope · X]'),
           { type: 'inlineCode', value: '@[Run · x]' },
-          { type: 'strong', children: [text('@[Routine · A]')] },
+          { type: 'strong', children: [text('@[Goal · A]')] },
         ],
       },
     ],

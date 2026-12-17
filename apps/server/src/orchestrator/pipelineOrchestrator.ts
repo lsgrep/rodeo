@@ -26,6 +26,7 @@ import {
 } from '@rodeo/protocol';
 import {
   cancelProcessesForTarget,
+  registerTargetProcess,
   resolveCliBinary,
   runHeadlessAgentTurn,
 } from '../adapters/cliRunner.js';
@@ -46,7 +47,6 @@ const PROVIDER_LABELS: Record<ProviderId, string> = {
 const IGNORED_DIRS = new Set([
   '.git',
   '.rodeo',
-  '.rodeo-core',
   '.gemini',
   '.claude',
   'node_modules',
@@ -80,6 +80,7 @@ export interface PipelineAgentTurnResult {
   text: string;
   finalAnswer?: string;
   exitCode: number;
+  interrupted?: boolean;
   nativeSessionId?: string;
   toolSummary?: string;
 }
@@ -91,7 +92,8 @@ export type PipelineTurnRunner = (
 export type PipelineCheckRunner = (
   cwd: string,
   command: string,
-  baseCommit?: string
+  baseCommit?: string,
+  targetId?: string
 ) => Promise<PipelineCheckResult>;
 
 export interface RepoTopologySnapshot {
@@ -178,7 +180,12 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
 
 function redactProviderIdentity(text: string): string {
   return text
-    .replace(/\b(Claude Code|Claude|Anthropic|OpenAI Codex|Codex|Antigravity|Gemini)\b/gi, 'the agent')
+    .replace(
+      /\b(Claude Code|Claude|Anthropic|Sonnet|Opus|Haiku|OpenAI Codex|OpenAI|Codex|GPT-?[0-9a-z.-]*|Antigravity|AGY|Gemini|Google)\b/gi,
+      'the agent'
+    )
+    .replace(/([a-zA-Z0-9_-]+-s\d+t\d+)-(claude|codex|agy)\b/gi, '$1-agent')
+    .replace(/\/rodeo\/pipeline\/[^/\s"'`]+-(claude|codex|agy)\b/gi, '/rodeo/pipeline/candidate')
     .slice(-18000);
 }
 
@@ -256,7 +263,14 @@ function summarizeRepairTurn(repairText: string, failedCommands: string[]): stri
   return `Auto-repaired verification check${failedCommands.length > 1 ? 's' : ''} (${failedCommands.join(', ')})`;
 }
 
-function parseApproachCard(rawText: string, changedFiles: string[]): ApproachCard {
+function clipAtWord(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max - 1);
+  const lastSpace = cut.lastIndexOf(' ');
+  return `${(lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut).replace(/[\s,;:.-]+$/, '')}…`;
+}
+
+export function parseApproachCard(rawText: string, changedFiles: string[]): ApproachCard {
   const { deliverableText } = splitRepairPreamble(rawText);
   const parsed = extractTaggedJson(rawText, 'RODEO_APPROACH_JSON');
   if (parsed && typeof parsed.summary === 'string' && parsed.summary.trim()) {
@@ -272,12 +286,15 @@ function parseApproachCard(rawText: string, changedFiles: string[]): ApproachCar
 
     if (!looksLikeCheckRepairOnlyText(cleanSummary) || deliverableText.length < 120) {
       return {
-        summary: (cleanSummary.charAt(0).toUpperCase() + cleanSummary.slice(1)).slice(0, 420),
-        mechanism: (cleanMechanism || rawMechanism || 'See deliverable report and diff for details.')
-          .slice(0, 600),
-        tradeoffs: String(parsed.tradeoffs || 'Balanced scope, tradeoffs, and verification.')
-          .trim()
-          .slice(0, 500),
+        summary: clipAtWord(cleanSummary.charAt(0).toUpperCase() + cleanSummary.slice(1), 420),
+        mechanism: clipAtWord(
+          cleanMechanism || rawMechanism || 'See deliverable report and diff for details.',
+          600
+        ),
+        tradeoffs: clipAtWord(
+          String(parsed.tradeoffs || 'Balanced scope, tradeoffs, and verification.').trim(),
+          500
+        ),
         filesChanged: changedFiles.slice(0, 24),
       };
     }
@@ -304,22 +321,24 @@ function parseApproachCard(rawText: string, changedFiles: string[]): ApproachCar
   }
 
   return {
-    summary: (paragraphs[leadIdx] || paragraphs[0] || cleaned.slice(0, 280) || 'Completed task run.').slice(
-      0,
+    summary: clipAtWord(
+      paragraphs[leadIdx] || paragraphs[0] || cleaned.slice(0, 280) || 'Completed task run.',
       420
     ),
-    mechanism: (
+    mechanism: clipAtWord(
       paragraphs[leadIdx + 1] ||
       (leadIdx === 1 ? paragraphs[0] : undefined) ||
       (changedFiles.length > 0
         ? `Delivered ${changedFiles.length} file${changedFiles.length === 1 ? '' : 's'}: ${changedFiles.slice(0, 5).join(', ')}`
-        : 'Analyzed repository context and produced deliverable report.')
-    ).slice(0, 600),
-    tradeoffs: (
+        : 'Analyzed repository context and produced deliverable report.'),
+      600
+    ),
+    tradeoffs: clipAtWord(
       paragraphs[leadIdx + 2] ||
       paragraphs.find((p, i) => i > leadIdx + 1 && /\b(limit|risk|tradeoff|caveat|assumption)\b/i.test(p)) ||
-      'Inspect full deliverable report and diff for detailed tradeoffs and assumptions.'
-    ).slice(0, 500),
+      'Inspect full deliverable report and diff for detailed tradeoffs and assumptions.',
+      500
+    ),
     filesChanged: changedFiles.slice(0, 24),
   };
 }
@@ -455,7 +474,8 @@ function sanitizeStages(
 async function defaultCheckRunner(
   cwd: string,
   command: string,
-  baseCommit?: string
+  baseCommit?: string,
+  targetId?: string
 ): Promise<PipelineCheckResult> {
   const start = Date.now();
   const trimmed = command.trim();
@@ -502,9 +522,11 @@ async function defaultCheckRunner(
   return new Promise<PipelineCheckResult>((resolve) => {
     const child = spawn(bin, args, {
       cwd,
+      detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
     });
+    const unregister = targetId ? registerTargetProcess(targetId, child) : undefined;
     let log = '';
     let timedOut = false;
     const append = (chunk: Buffer) => {
@@ -512,12 +534,22 @@ async function defaultCheckRunner(
     };
     child.stdout.on('data', append);
     child.stderr.on('data', append);
+    const killGroup = (sig: NodeJS.Signals) => {
+      try {
+        if (child.pid) process.kill(-child.pid, sig);
+        else child.kill(sig);
+      } catch {
+        try { child.kill(sig); } catch { /* already exited */ }
+      }
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killGroup('SIGTERM');
+      setTimeout(() => killGroup('SIGKILL'), 3000).unref();
     }, 120_000);
     child.on('error', (err) => {
       clearTimeout(timer);
+      unregister?.();
       resolve({
         command: trimmed,
         status: 'unknown',
@@ -528,6 +560,7 @@ async function defaultCheckRunner(
     });
     child.on('close', (code) => {
       clearTimeout(timer);
+      unregister?.();
       resolve({
         command: trimmed,
         status: timedOut ? 'fail' : code === 0 ? 'pass' : 'fail',
@@ -697,6 +730,8 @@ export class PipelineOrchestrator {
    */
   public async intakeRequest(params: {
     projectId?: string;
+    goalId?: string;
+    problemId?: string;
     title?: string;
     objective: string;
     repoPath: string;
@@ -756,26 +791,22 @@ export class PipelineOrchestrator {
     // In auto mode, trust the AI Architect's semantic judgment — and if no planner CLI responded,
     // default safely to Solo rather than guessing with brittle keyword heuristics.
     if (params.forceRoute !== 'pipeline' && (!aiSuggestion || aiSuggestion.route === 'solo')) {
-      const soloProv =
-        explicitProviderSelected
-          ? params.preferredProvider!
-          : aiSuggestion?.solo?.provider && installed.includes(aiSuggestion.solo.provider)
-            ? aiSuggestion.solo.provider
-            : defaultProvider;
       return {
         route: 'solo',
-        provider: soloProv,
-        useWorktree: params.useWorktreePreference ?? aiSuggestion?.solo?.useWorktree ?? true,
+        provider: defaultProvider,
+        useWorktree: params.useWorktreePreference ?? true,
         title: params.title?.trim() || aiSuggestion?.title || params.objective.trim().slice(0, 72),
         reasoning:
           aiSuggestion?.reasoning ||
-          `Single-agent execution with ${agentNames[soloProv]}.`,
+          `Single-agent execution with ${agentNames[defaultProvider]}.`,
       };
     }
 
     // Build dynamic Pipeline draft (ALWAYS gated behind status: 'draft' + Inbox Approval Gate!)
     const { pipeline, run } = this.createDraft({
       projectId: params.projectId,
+      goalId: params.goalId,
+      problemId: params.problemId,
       title: params.title || aiSuggestion?.title,
       objective: params.objective,
       repoPath: resolvedRepo,
@@ -851,12 +882,12 @@ export class PipelineOrchestrator {
       `- stage.branchFromUpstream: set true when parallel tasks in Stage K+1 should branch from Stage K's committed scaffold/types.`,
       `- task.allowedPaths: optional glob array (e.g. ["apps/server/**"]) when splitting disjoint subsystems.`,
       `AUTHOR REQUEST:\n"""\n${objective.trim()}\n"""`,
+      `For "solo", return only route, title, and reasoning. The launch settings already determine the agent and workspace.`,
       `Output strictly ONE raw JSON object (no markdown commentary) with this schema:`,
       `{`,
       `  "route": "solo" | "pipeline",`,
       `  "title": "Concise 4-9 word mission title",`,
       `  "reasoning": "1-2 crisp sentences explaining WHY Rodeo recommends Solo or this specific Pipeline topology for this request",`,
-      `  "solo": { "provider": "claude"|"codex"|"agy", "useWorktree": boolean },`,
       `  "pipeline": {`,
       `    "pattern": "dynamic" | "compare" | "split_integrate" | "sequential",`,
       `    "strategySummary": "Short flow badge, e.g. 'Claude + Codex Isolated Fix → Blinded AGY Judge' or 'Freeze Protocol → Parallel Server & Web → Integrate'",`,
@@ -902,22 +933,7 @@ export class PipelineOrchestrator {
         ? parsed.reasoning.trim().slice(0, 500)
         : 'Planned by Rodeo Execution Architect.';
 
-    if (route === 'solo') {
-      const rawSolo = (parsed.solo || {}) as Record<string, unknown>;
-      const prov =
-        rawSolo.provider === 'claude' || rawSolo.provider === 'codex' || rawSolo.provider === 'agy'
-          ? rawSolo.provider
-          : defaultProvider;
-      return {
-        route: 'solo',
-        title,
-        reasoning,
-        solo: {
-          provider: prov,
-          useWorktree: typeof rawSolo.useWorktree === 'boolean' ? rawSolo.useWorktree : true,
-        },
-      };
-    }
+    if (route === 'solo') return { route, title, reasoning };
 
     const rawPipe = (parsed.pipeline || {}) as Record<string, unknown>;
     if (!Array.isArray(rawPipe.stages) || rawPipe.stages.length === 0) {
@@ -1015,6 +1031,7 @@ export class PipelineOrchestrator {
     const record: RunRecord = {
       id: existing?.id || `run-${pipeline.id}`,
       projectId: pipeline.projectId,
+      goalId: pipeline.goalId,
       routineId: existing?.routineId,
       sessionId: pipeline.id,
       sessionKind: 'pipeline',
@@ -1045,6 +1062,7 @@ export class PipelineOrchestrator {
     }
     const item = this.db.createInboxItem({
       projectId: pipeline.projectId,
+      goalId: pipeline.goalId,
       runId,
       sessionId: pipeline.id,
       kind: 'plan_approval',
@@ -1082,6 +1100,8 @@ export class PipelineOrchestrator {
    */
   public createDraft(params: {
     projectId?: string;
+    goalId?: string;
+    problemId?: string;
     title?: string;
     objective: string;
     repoPath: string;
@@ -1155,6 +1175,8 @@ export class PipelineOrchestrator {
     const pipeline: Pipeline = {
       id,
       projectId,
+      goalId: params.goalId,
+      problemId: params.problemId,
       title,
       objective: params.objective.trim(),
       criteria,
@@ -1471,6 +1493,33 @@ export class PipelineOrchestrator {
         `${pipelineId}-dyn`,
         this.installedProviders()
       );
+      // Preserve owner safety settings (P-1): never let the LLM self-grant auto_run or silently weaken gates/readonly.
+      let scopeExpanded = false;
+      for (let i = 0; i < refined.length; i++) {
+        const orig = pendingStages[i];
+        if (orig) {
+          if (orig.gate === 'pause_before' || orig.gate === 'pause_after') {
+            refined[i].gate = orig.gate;
+          }
+          if (orig.workspacePolicy === 'readonly' && refined[i].workspacePolicy !== 'readonly') {
+            refined[i].workspacePolicy = 'readonly';
+            scopeExpanded = true;
+          }
+          if (refined[i].dynamicPolicy === 'auto_run' && orig.dynamicPolicy !== 'auto_run') {
+            refined[i].dynamicPolicy = 'pause_for_approval';
+          }
+        } else {
+          if (refined[i].dynamicPolicy === 'auto_run') {
+            refined[i].dynamicPolicy = 'pause_for_approval';
+          }
+          if (
+            pendingStages.every((s) => s.workspacePolicy === 'readonly') &&
+            refined[i].workspacePolicy !== 'readonly'
+          ) {
+            scopeExpanded = true;
+          }
+        }
+      }
       if (refined[0]) {
         refined[0].dynamicAdaptationNote = note;
       }
@@ -1509,7 +1558,7 @@ export class PipelineOrchestrator {
 
       return {
         adapted: true,
-        pauseForApproval: completedStage.dynamicPolicy === 'pause_for_approval',
+        pauseForApproval: scopeExpanded || completedStage.dynamicPolicy === 'pause_for_approval',
       };
     } catch {
       return { adapted: false, pauseForApproval: false };
@@ -1600,15 +1649,6 @@ export class PipelineOrchestrator {
           this.broadcast({ type: 'state.updated' });
           return pipeline;
         }
-        if (hasDeferredProvider) {
-          stage.status = 'paused';
-          pipeline.status = 'paused_at_gate';
-          pipeline.activeStageId = stage.id;
-          this.db.upsertPipeline(pipeline);
-          this.syncRunRecord(pipeline, `Select a Judge agent to run "${stage.title}"`);
-          this.broadcast({ type: 'state.updated' });
-          return pipeline;
-        }
 
         // If `branchFromUpstream` is set, snapshot-commit the single upstream worktree so parallel tasks branch from it!
         let upstreamCommitSha: string | undefined;
@@ -1677,11 +1717,23 @@ export class PipelineOrchestrator {
           .map((t, idx) => (t.status === 'completed' ? -1 : idx))
           .filter((idx) => idx >= 0);
 
-        await Promise.allSettled(
-          pendingIndices.map((taskIdx) =>
-            this.runStageTask(pipelineId, sIdx, taskIdx, sharedWt, upstreamCommitSha)
-          )
-        );
+        // Shared/integration worktrees must never have concurrent writers (DEF-21).
+        const serializeWorktreeWriters =
+          (stage.workspacePolicy === 'shared_worktree' ||
+            stage.workspacePolicy === 'integration_worktree') &&
+          pendingIndices.length > 1;
+        if (serializeWorktreeWriters) {
+          for (const taskIdx of pendingIndices) {
+            if (this.cancelledPipelines.has(pipelineId) || !this.db.getPipeline(pipelineId)) break;
+            await this.runStageTask(pipelineId, sIdx, taskIdx, sharedWt, upstreamCommitSha);
+          }
+        } else {
+          await Promise.allSettled(
+            pendingIndices.map((taskIdx) =>
+              this.runStageTask(pipelineId, sIdx, taskIdx, sharedWt, upstreamCommitSha)
+            )
+          );
+        }
 
         // stop() already saved the pause. A delete also removed the pipeline and run.
         // After either await, respect that decision without writing back a stale snapshot.
@@ -1886,6 +1938,8 @@ export class PipelineOrchestrator {
       cwd = worktreePath;
     }
 
+    if (this.cancelledPipelines.has(pipelineId) || !this.db.getPipeline(pipelineId)) return;
+
     const sessionId = task.sessionId || `solo-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     this.db.upsertSolo({
@@ -1930,14 +1984,16 @@ export class PipelineOrchestrator {
     let blindMap: Record<string, string> | undefined;
     let prompt: string;
 
-    if (stage.kind === 'judge' && stage.visibility === 'blinded_anonymized') {
+    // Build anonymized upstream dossiers for ANY stage with visibility === 'blinded_anonymized' (DEF-01 & DEF-11).
+    let anonymizedDossiers: string[] | undefined;
+    if (stage.visibility === 'blinded_anonymized' && upstreams.length > 0) {
       const shuffled = [...upstreams];
       for (let i = shuffled.length - 1; i > 0; i--) {
         const j = crypto.randomInt(i + 1);
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
       blindMap = {};
-      const candidateDossiers = shuffled.map((cand, idx) => {
+      anonymizedDossiers = shuffled.map((cand, idx) => {
         const anonLabel = `Candidate ${String.fromCharCode(65 + idx)}`;
         blindMap![anonLabel] = cand.id;
         const diff = cand.worktreePath
@@ -1952,26 +2008,32 @@ export class PipelineOrchestrator {
             ? cand.checks
                 .map(
                   (c) =>
-                    `- \`${c.command}\`: **${c.status.toUpperCase()}** (exit ${c.exitCode ?? 'n/a'}, ${c.durationMs}ms)\n  ${c.output.slice(0, 500)}`
+                    `- \`${c.command}\`: **${c.status.toUpperCase()}** (exit ${c.exitCode ?? 'n/a'}, ${c.durationMs}ms)\n  ${redactProviderIdentity(c.output.slice(0, 500))}`
                 )
                 .join('\n')
             : '(No automated checks run — evaluate plan & code reasoning directly)';
+        const redactedDiff = diff?.rawDiff
+          ? redactProviderIdentity(diff.rawDiff.slice(0, 12000))
+          : '';
         return [
           `### ${anonLabel}`,
           `**Approach Summary**: ${redactProviderIdentity(cand.approachCard?.summary || 'n/a')}`,
           `**Mechanism**: ${redactProviderIdentity(cand.approachCard?.mechanism || 'n/a')}`,
           `**Tradeoffs**: ${redactProviderIdentity(cand.approachCard?.tradeoffs || 'n/a')}`,
-          `**Diff Stat**: ${cand.diffStat || diff?.diffStat || 'Read-only / No file edits'}`,
+          `**Diff Stat**: ${redactProviderIdentity(cand.diffStat || diff?.diffStat || 'Read-only / No file edits')}`,
           `**Automated Verification Checks**:\n${checkSummary}`,
-          diff?.rawDiff ? `**Git Diff Excerpt**:\n\`\`\`diff\n${diff.rawDiff.slice(0, 12000)}\n\`\`\`` : '',
+          redactedDiff ? `**Git Diff Excerpt**:\n\`\`\`diff\n${redactedDiff}\n\`\`\`` : '',
           `**Agent Report Excerpt**:\n${redactProviderIdentity(cand.resultExcerpt || '')}`,
         ]
           .filter(Boolean)
           .join('\n\n');
       });
+    }
 
+    if (stage.kind === 'judge' && stage.visibility === 'blinded_anonymized') {
+      const candidateDossiers = anonymizedDossiers || [];
       prompt = [
-        `You are an impartial, blinded Principal Engineering Judge evaluating ${shuffled.length} independent solutions to the same problem.`,
+        `You are an impartial, blinded Principal Engineering Judge evaluating ${candidateDossiers.length} independent solutions to the same problem.`,
         `Do NOT modify any files in the repository.`,
         `OVERALL OBJECTIVE:\n${freshPipeline.objective}`,
         `ACCEPTANCE CRITERIA (grade every candidate on each criterion in exact order):\n${freshPipeline.criteria.map((c, i) => `${i + 1}. ${c}`).join('\n')}`,
@@ -2000,33 +2062,35 @@ export class PipelineOrchestrator {
       ].join('\n\n');
     } else {
       const upstreamSection =
-        stage.visibility === 'upstream' && upstreams.length > 0
-          ? `UPSTREAM STAGE DELIVERABLES:\n\n` +
-            upstreams
-              .map((u) => {
-                const diff = u.worktreePath
-                  ? this.git.getDiffSummary(
-                      u.worktreePath,
-                      u.baseCommitOverride || freshPipeline.baseCommit || freshPipeline.baseBranch,
-                      true
-                    )
-                  : undefined;
-                return [
-                  `### ${u.label} (${u.provider ? agentNames[u.provider as ProviderId] : 'Task'})`,
-                  u.branchName
-                    ? `Branch: \`${u.branchName}\`${u.worktreePath ? ` · Worktree: \`${u.worktreePath}\`` : ''}`
-                    : '',
-                  u.approachCard
-                    ? `Summary: ${u.approachCard.summary}\nMechanism: ${u.approachCard.mechanism}`
-                    : '',
-                  diff?.rawDiff ? `Patch Excerpt:\n\`\`\`diff\n${diff.rawDiff.slice(0, 10000)}\n\`\`\`` : '',
-                  u.resultExcerpt ? `Report:\n${u.resultExcerpt.slice(0, 4000)}` : '',
-                ]
-                  .filter(Boolean)
-                  .join('\n');
-              })
-              .join('\n\n---\n\n')
-          : '';
+        anonymizedDossiers && anonymizedDossiers.length > 0
+          ? `ANONYMIZED UPSTREAM CANDIDATES:\n\n${anonymizedDossiers.join('\n\n---\n\n')}`
+          : stage.visibility === 'upstream' && upstreams.length > 0
+            ? `UPSTREAM STAGE DELIVERABLES:\n\n` +
+              upstreams
+                .map((u) => {
+                  const diff = u.worktreePath
+                    ? this.git.getDiffSummary(
+                        u.worktreePath,
+                        u.baseCommitOverride || freshPipeline.baseCommit || freshPipeline.baseBranch,
+                        true
+                      )
+                    : undefined;
+                  return [
+                    `### ${u.label} (${u.provider ? agentNames[u.provider as ProviderId] : 'Task'})`,
+                    u.branchName
+                      ? `Branch: \`${u.branchName}\`${u.worktreePath ? ` · Worktree: \`${u.worktreePath}\`` : ''}`
+                      : '',
+                    u.approachCard
+                      ? `Summary: ${u.approachCard.summary}\nMechanism: ${u.approachCard.mechanism}`
+                      : '',
+                    diff?.rawDiff ? `Patch Excerpt:\n\`\`\`diff\n${diff.rawDiff.slice(0, 10000)}\n\`\`\`` : '',
+                    u.resultExcerpt ? `Report:\n${u.resultExcerpt.slice(0, 4000)}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('\n');
+                })
+                .join('\n\n---\n\n')
+            : '';
 
       const scopeSection =
         task.allowedPaths && task.allowedPaths.length > 0
@@ -2120,9 +2184,10 @@ export class PipelineOrchestrator {
       let finalText = res.finalAnswer || res.text || acc;
       this.db.updateMessageText(placeholder.id, res.text || finalText, res.toolSummary);
 
-      const isFatal = res.exitCode !== 0 && !finalText.trim();
+      // Fail whenever the agent exited non-zero or was interrupted (DEF-02).
+      const isFatal = res.exitCode !== 0 || Boolean(res.interrupted);
       if (isFatal) {
-        throw new Error(`Agent exited with code ${res.exitCode} without output.`);
+        throw new Error(`Agent exited with code ${res.exitCode}${res.interrupted ? ' (interrupted)' : ''}.`);
       }
 
       let diffStat = stage.workspacePolicy === 'readonly' ? 'Plan only' : 'Clean';
@@ -2159,7 +2224,7 @@ export class PipelineOrchestrator {
           checks = [];
           for (const cmd of freshPipeline.checkCommands) {
             if (this.cancelledPipelines.has(pipelineId)) break;
-            checks.push(await this.checkRunner(cwd, cmd, baseRef || freshPipeline.baseCommit));
+            checks.push(await this.checkRunner(cwd, cmd, baseRef || freshPipeline.baseCommit, pipelineId));
           }
         }
       };
@@ -2537,6 +2602,7 @@ export class PipelineOrchestrator {
   public reconcilePipelinesOnStartup(): void {
     for (const pipe of this.db.listPipelines()) {
       let mutated = false;
+      let restartSummary: string | undefined;
 
       if (pipe.status === 'running') {
         for (const stage of pipe.stages) {
@@ -2550,11 +2616,12 @@ export class PipelineOrchestrator {
         }
         pipe.status = 'paused_at_gate';
         mutated = true;
+        restartSummary = 'Paused on daemon restart — resume when ready';
         this.db.db
           .prepare(
-            "UPDATE runs SET status = 'awaiting_approval', outcome_summary = 'Paused on daemon restart — resume when ready' WHERE session_id = ?"
+            "UPDATE runs SET status = 'awaiting_approval', outcome_summary = ? WHERE session_id = ?"
           )
-          .run(pipe.id);
+          .run(restartSummary, pipe.id);
       }
 
       for (let sIdx = 0; sIdx < pipe.stages.length; sIdx++) {
@@ -2654,7 +2721,7 @@ export class PipelineOrchestrator {
 
       if (mutated) {
         this.db.upsertPipeline(pipe);
-        this.syncRunRecord(pipe);
+        this.syncRunRecord(pipe, restartSummary);
       }
     }
   }
@@ -2746,16 +2813,18 @@ export class PipelineOrchestrator {
         ? latestJudgment.recommendation.plan
         : 'Combine the strongest mechanisms, tests, and edge-case handling from the selected upstream solutions into one clean, verified implementation.');
 
+    const isReadonlyPipeline =
+      pipeline.stages.length > 0 && pipeline.stages.every((s) => s.workspacePolicy === 'readonly');
     const stageId = `${pipelineId}-synth-${pipeline.stages.length + 1}`;
     const newStage: PipelineStage = {
       id: stageId,
       title: `${pipeline.stages.length + 1}. Synthesize Hybrid Solution`,
       kind: 'synthesize',
-      workspacePolicy: 'integration_worktree',
+      workspacePolicy: isReadonlyPipeline ? 'readonly' : 'integration_worktree',
       visibility: 'upstream',
       gate: 'auto',
       continueRule: 'all_succeeded',
-      autoRepairOnCheckFail: true,
+      autoRepairOnCheckFail: !isReadonlyPipeline,
       status: 'pending',
       tasks: [
         {
@@ -2860,7 +2929,10 @@ export class PipelineOrchestrator {
 
   public stop(pipelineId: string): { killed: number; pipeline?: Pipeline } {
     if (this.activePipelines.has(pipelineId)) this.cancelledPipelines.add(pipelineId);
-    let killed = cancelProcessesForTarget(pipelineId);
+    let killed =
+      cancelProcessesForTarget(pipelineId) +
+      cancelProcessesForTarget(`${pipelineId}:dynamic-adapt`) +
+      cancelProcessesForTarget(`${pipelineId}:planner`);
     const pipeline = this.db.getPipeline(pipelineId);
     if (pipeline) {
       for (const stage of pipeline.stages) {

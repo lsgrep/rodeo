@@ -40,13 +40,14 @@ const providerHosts = {
     'generativelanguage.googleapis.com',
   ],
 };
-export function publicProxy(provider?: Account) {
+export function publicProxy(provider?: Account | 'offline') {
   const server = createServer((_req, res) => res.writeHead(403).end());
   server.on('connect', async (req, socket, head) => {
     socket.on('error', () => socket.destroy());
     try {
       const host = /^((?:[a-z0-9-]+\.)+[a-z]{2,63}):443$/i.exec(req.url ?? '')?.[1];
       if (!host || /\.(local|lan|internal|localhost|home)$/i.test(host)) throw Error();
+      if (provider === 'offline') throw Error();
       if (provider && !providerHosts[provider].includes(host.toLowerCase())) throw Error();
       const ips = await lookup(host, { all: true, family: 4 });
       const local = new Set(
@@ -146,7 +147,7 @@ export function appleProviderConfigured(provider: ProviderId) {
     case 'claude':
       return !!process.env.ANTHROPIC_API_KEY;
     case 'agy':
-      return !!process.env.RODEO_VM_GEMINI_API_KEY;
+      return false;
   }
 }
 
@@ -154,15 +155,11 @@ export async function modelAccess(provider: ProviderId, args: string[]) {
   const env: Record<string, string> = {};
   const base = 'http://127.0.0.1:18082';
   if (provider === 'agy') {
-    // This provider requires a real Gemini key in the guest. Never reuse a host login.
-    const key = process.env.RODEO_VM_GEMINI_API_KEY;
-    if (!key) throw Error('Antigravity VM runs require RODEO_VM_GEMINI_API_KEY on the Rodeo server.');
-    env.GEMINI_API_KEY = key;
-    return { env };
+    throw Error('Connect Antigravity in the System dashboard for Apple VM runs.');
   }
   if (provider === 'claude') {
     const api = process.env.ANTHROPIC_API_KEY;
-    if (!api) throw Error('Claude VM runs require ANTHROPIC_API_KEY on the Rodeo server.');
+    if (!api) throw Error('Connect Claude in the System dashboard for Apple VM runs.');
     env.ANTHROPIC_BASE_URL = base;
     env.ANTHROPIC_API_KEY = 'rodeo-vm';
     const server = forward(

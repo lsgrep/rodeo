@@ -5,11 +5,11 @@ import {
   applyFont, applyTheme, fontKey, fonts, storedFont, storedTheme, themeKey, themes,
 } from '../theme';
 
-export function ThemeSwitcher() {
+export function ThemeSwitcher({ loadTheme = storedTheme, loadFont = storedFont } = {}) {
   return (
     <div className="appearance-controls">
-      <AppearanceMenu kind="theme" options={themes} storageKey={themeKey} load={storedTheme} apply={applyTheme} />
-      <AppearanceMenu kind="font" options={fonts} storageKey={fontKey} load={storedFont} apply={applyFont} />
+      <AppearanceMenu kind="theme" options={themes} storageKey={themeKey} load={loadTheme} apply={applyTheme} />
+      <AppearanceMenu kind="font" options={fonts} storageKey={fontKey} load={loadFont} apply={applyFont} />
     </div>
   );
 }
@@ -35,11 +35,24 @@ function AppearanceMenu<Id extends string>({
     function sync(event: StorageEvent) {
       if (event.key === storageKey || event.key === null) setSelected(load());
     }
+    function receive(event: Event) {
+      const { key, id } = (event as CustomEvent).detail;
+      if (key === storageKey && options.some((option) => option.id === id)) save(id);
+    }
     window.addEventListener('storage', sync);
-    return () => window.removeEventListener('storage', sync);
-  }, [load, storageKey]);
+    window.addEventListener('rodeo:apply-appearance', receive);
+    return () => {
+      window.removeEventListener('storage', sync);
+      window.removeEventListener('rodeo:apply-appearance', receive);
+    };
+  }, [load, options, storageKey]);
 
   function choose(id: Id) {
+    save(id);
+    window.dispatchEvent(new CustomEvent('rodeo:appearance', { detail: { key: storageKey, id } }));
+  }
+
+  function save(id: Id) {
     setPreview(undefined);
     setSelected(id);
     try {
@@ -97,8 +110,8 @@ function AppearanceMenu<Id extends string>({
       >
         {isTheme ? <><span aria-hidden="true" className="theme-wheel" />Theme</> : 'Aa'}
       </Menu.Trigger>
-      <Menu.Portal className="appearance-portal">
-        <Menu.Positioner positionMethod="fixed" align="end" sideOffset={9} collisionPadding={10}>
+      <Menu.Portal>
+        <Menu.Positioner className="ui-positioner" align="end" sideOffset={9} collisionPadding={10}>
           <Menu.Popup className="theme-picker" aria-label={heading}>
             <header>{heading}</header>
             <Menu.RadioGroup
@@ -109,12 +122,12 @@ function AppearanceMenu<Id extends string>({
               {isTheme ? (
                 <>
                   <Menu.Group>
-                    <Menu.GroupLabel className="theme-group-label">Light</Menu.GroupLabel>
-                    {options.filter((option) => option.light).map(renderItem)}
-                  </Menu.Group>
-                  <Menu.Group>
                     <Menu.GroupLabel className="theme-group-label">Dark</Menu.GroupLabel>
                     {options.filter((option) => !option.light).map(renderItem)}
+                  </Menu.Group>
+                  <Menu.Group>
+                    <Menu.GroupLabel className="theme-group-label">Light</Menu.GroupLabel>
+                    {options.filter((option) => option.light).map(renderItem)}
                   </Menu.Group>
                 </>
               ) : (

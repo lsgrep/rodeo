@@ -8,6 +8,7 @@ import signal
 import struct
 import sys
 import termios
+import time
 
 def set_winsize(fd: int, rows: int, cols: int):
     try:
@@ -39,6 +40,11 @@ def main():
     stdin_fd = sys.stdin.fileno()
     stdout_fd = sys.stdout.fileno()
     in_buf = b""
+
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     try:
         while True:
@@ -84,9 +90,17 @@ def main():
         except Exception:
             pass
         try:
-            _, status = os.waitpid(pid, os.WNOHANG)
-            if status == 0:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == 0:
                 os.kill(pid, signal.SIGTERM)
+                for _ in range(20):
+                    time.sleep(0.05)
+                    waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                    if waited_pid != 0:
+                        break
+                if waited_pid == 0:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, os.WNOHANG)
         except Exception:
             pass
 

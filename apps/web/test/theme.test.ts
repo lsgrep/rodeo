@@ -58,15 +58,15 @@ test('font previews preserve the saved choice and the active theme', (t) => {
   applyFont(storedFont());
   assert.equal(root.dataset.font, 'geist-light');
   storage.set(fontKey, 'retired');
-  assert.equal(storedFont(), 'geist');
+  assert.equal(storedFont(), 'jetbrains');
   storage.clear();
-  assert.equal(storedFont(), 'geist');
+  assert.equal(storedFont(), 'jetbrains');
   Object.defineProperty(window, 'localStorage', {
     get() {
       throw new Error('Storage unavailable');
     },
   });
-  assert.equal(storedFont(), 'geist');
+  assert.equal(storedFont(), 'jetbrains');
 });
 
 test('theme preview updates the document and light controls without changing the saved choice', (t) => {

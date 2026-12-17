@@ -14,9 +14,12 @@ test('launch preferences start from defaults and survive a database reopen', asy
 
   const db = new RodeoDb(dir);
   assert.deepEqual(db.launchPreferences(), {
-    projectId: '', provider: '', pipeline: false, gateMode: 'auto', worktree: false,
+    projectId: '', provider: '', pipeline: false, gateMode: 'auto', worktree: false, agentOptions: {},
   });
-  const saved = { projectId: 'p1', provider: 'codex', pipeline: false, gateMode: 'plan_inbox', worktree: true } as const;
+  const saved = {
+    projectId: 'p1', provider: 'codex', pipeline: false, gateMode: 'plan_inbox', worktree: true,
+    agentOptions: { codex: { model: 'gpt-5.5', effort: 'ultra' } },
+  } as const;
   db.saveLaunchPreferences(saved);
   db.db.close();
 

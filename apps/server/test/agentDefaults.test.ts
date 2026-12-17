@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import { initialAgents } from '@rodeo/protocol';
-import { agentSchema, modelArgs } from '../src/services/agentDefaults.js';
+import {
+  agentSchema,
+  launchAgentOptionsSchema,
+  launchOptionsSchema,
+  modelArgs,
+  withDefaults,
+} from '../src/services/agentDefaults.js';
 import { draftDefinition } from '../src/services/definitionDraft.js';
 
 test('model arguments are provider-specific and CLI defaults produce no overrides', () => {
@@ -24,6 +30,30 @@ test('model arguments are provider-specific and CLI defaults produce no override
   }
   assert(!agentSchema.safeParse({ ...initialAgents, provider: 'unknown' }).success);
   assert(!agentSchema.safeParse({ ...initialAgents, agy: { ...opts, effort: 'invalid' } }).success);
+});
+
+test('a launch picks its own model and effort within what the agent supports', () => {
+  const saved = { model: 'opus', effort: 'high' };
+  assert.deepEqual(withDefaults('claude', saved), saved);
+  assert.deepEqual(withDefaults('claude', saved, { model: '', effort: '' }), saved);
+  assert.deepEqual(withDefaults('claude', saved, { model: 'haiku', effort: '' }), { model: 'haiku', effort: 'high' });
+  assert.deepEqual(withDefaults('claude', saved, { model: '', effort: 'max' }), { model: 'opus', effort: 'max' });
+  const agy = { model: 'gemini-4-neon-medium', effort: 'medium' };
+  assert.deepEqual(withDefaults('agy', agy), agy);
+  assert.deepEqual(withDefaults('agy', agy, { model: 'gemini-4-carbon-high', effort: '' }), {
+    model: 'gemini-4-carbon-high',
+    effort: '',
+  });
+
+  assert(launchOptionsSchema('codex').safeParse({ model: '', effort: 'ultra' }).success);
+  assert(!launchOptionsSchema('claude').safeParse({ model: '', effort: 'ultra' }).success);
+  assert(!launchOptionsSchema('claude').safeParse({ model: '--help', effort: '' }).success);
+  assert(!launchOptionsSchema('claude').safeParse({ model: 'opus' }).success);
+
+  assert(launchAgentOptionsSchema.safeParse({}).success);
+  assert(launchAgentOptionsSchema.safeParse({ agy: { model: '', effort: 'none' } }).success);
+  assert(!launchAgentOptionsSchema.safeParse({ claude: { model: '', effort: 'none' } }).success);
+  assert(!launchAgentOptionsSchema.safeParse({ unknown: { model: '', effort: '' } }).success);
 });
 
 test('new routines inherit the selected agent unless the draft specifies one', async () => {

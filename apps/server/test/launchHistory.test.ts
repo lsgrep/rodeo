@@ -28,7 +28,7 @@ test('only mentioned runs and pipelines provide private snapshots of saved histo
   const add = (targetId: string, text: string, provider: 'user' | 'claude' = 'claude') =>
     db.addMessage({ targetId, author: provider, provider, text });
   const previous = '\n\n' + launchPromptBlocks.references + launchPromptBlocks.inspection +
-    '{"reference":"@[Routine · Another]","details":"prior-reference-secret"}';
+    '{"reference":"@[Goal · Another]","details":"prior-reference-secret"}';
   add('a', run.instruction + previous, 'user');
   for (let i = 0; i < 205; i++) add('a', 'message ' + i);
   add('a', 'Reply '.repeat(550) + 'end of reply');
@@ -98,7 +98,7 @@ test('only mentioned runs and pipelines provide private snapshots of saved histo
 test('at the 20 reference limit, snapshots keep every detail and previews remain valid JSON', () => {
   const brief = 'quote " and slash \\ '.repeat(800) + 'end of brief';
   const rows = Array.from({ length: 20 }, (_, i) => ({
-    kind: 'routine' as const, id: 'g' + i, title: 'Routine', token: '@[Routine · ' + i + ']', context: 'Test',
+    kind: 'goal' as const, id: 'g' + i, title: 'Goal', token: '@[Goal · ' + i + ']', context: 'Test',
     resolve: () => ({ details: { brief } }),
   }));
   const snapshots: string[] = [];

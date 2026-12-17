@@ -19,7 +19,7 @@ export function projectDefaults(name: string, primaryRepo: string) {
     repos: [primaryRepo],
     emblem: 'generic',
     ciBranches: ['main', '*'],
-    dataSources: [],
+    dataSources: ['GitHub Actions CI'],
     shipCommands: [{
       id: 'commit-push',
       label: 'Commit & Push',

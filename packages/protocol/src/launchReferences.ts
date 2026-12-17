@@ -1,6 +1,8 @@
 // Quick launch can read more kinds of record than the definition editor can change.
 export const referenceNames = {
   project: 'Project',
+  goal: 'Goal',
+  problem: 'Problem',
   routine: 'Routine',
   rule: 'Shared rule',
   check: 'Saved check',
@@ -9,11 +11,21 @@ export const referenceNames = {
   run: 'Run',
   pipeline: 'Pipeline',
   report: 'Report',
+  clue: 'Clue',
+  direction: 'Direction',
+  finding: 'Finding',
+  decision: 'Decision',
+  action: 'Action',
+  result: 'Result',
+  review: 'Review',
+  proposal: 'Proposal',
   playbook: 'Playbook',
   monitor: 'Monitor',
   loop: 'RSI loop',
   inbox: 'Inbox',
   repo: 'Repository',
+  metric: 'Metric',
+  suggestion: 'Suggestion',
   provider: 'Agent',
 } as const;
 export type ReferenceKind = keyof typeof referenceNames;

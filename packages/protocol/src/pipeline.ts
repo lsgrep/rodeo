@@ -149,6 +149,8 @@ export interface PipelinePlanSnapshot {
 export interface Pipeline {
   id: string;
   projectId: string;
+  goalId?: string;
+  problemId?: string;
   approvalInboxId?: string;
   title: string;
   objective: string;
@@ -190,10 +192,6 @@ export interface IntakeRouteSuggestion {
   route: 'solo' | 'pipeline';
   title: string;
   reasoning: string;
-  solo?: {
-    provider: ProviderId;
-    useWorktree: boolean;
-  };
   pipeline?: {
     pattern: PipelinePattern;
     strategySummary: string;

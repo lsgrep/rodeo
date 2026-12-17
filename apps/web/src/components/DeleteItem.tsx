@@ -4,7 +4,7 @@ import { Button } from './ui/button';
 import { RodeoIcon } from './Icons';
 
 interface DeleteProps {
-  kind: 'routine' | 'check';
+  kind: 'action' | 'goal' | 'routine' | 'check' | 'investigation' | 'work plan';
   title: string;
   description: string;
   remove: () => Promise<void>;

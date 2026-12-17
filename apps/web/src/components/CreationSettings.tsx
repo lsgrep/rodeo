@@ -1,8 +1,12 @@
+import { useState } from 'react';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Button } from './ui/button';
 import { Picker, Segments, Toggle, agentOptions, gateOptions, workspaceOptions } from './Controls';
 import {
+  metricTargets,
+  type MetricTarget,
+  type Goal,
   type Routine,
   type RoutineTriggerKind,
   type RsiBlueprint,
@@ -28,6 +32,10 @@ export const emptyBlueprint: RsiBlueprint = {
     'Never auto-merge or auto-deploy. Push the branch, open a Draft GitHub PR (`gh pr create --draft`), and emit Before/After Scorecard.',
 };
 
+export type GoalFields = Pick<
+  Goal,
+  'metricLabel' | 'baselineValue' | 'targetValue' | 'direction' | 'brief' | 'additionalMetrics'
+>;
 export type RoutineFields = Pick<
   Routine,
   | 'triggerKind'
@@ -40,6 +48,116 @@ export type RoutineFields = Pick<
   | 'gateMode'
   | 'promptTemplate'
 >;
+
+export function GoalSettings({
+  goal,
+  setGoal,
+}: {
+  goal: GoalFields;
+  setGoal: (fields: GoalFields) => void;
+}) {
+  const [adding, setAdding] = useState(false);
+  const metrics = metricTargets(goal);
+  if (adding && !metrics.length)
+    metrics.push({ metricLabel: '', baselineValue: '', targetValue: '', direction: 'higher' });
+  function update(next: MetricTarget[]) {
+    const [first, ...additionalMetrics] = next;
+    setAdding(!!first);
+    setGoal({
+      ...goal,
+      ...(first ?? { metricLabel: '', targetValue: '', baselineValue: '' }),
+      additionalMetrics,
+    });
+  }
+  return (
+    <>
+      {metrics.map((metric, i) => {
+        const change = (patch: Partial<MetricTarget>) =>
+          update(metrics.map((m, index) => (index === i ? { ...m, ...patch } : m)));
+        return (
+          <section key={i} className="metric-editor">
+            <div className="goal-metric-line">
+              <strong>Metric {i + 1}</strong>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label={'Remove metric ' + (i + 1)}
+                onClick={() => update(metrics.filter((_, index) => index !== i))}
+              >
+                Remove
+              </Button>
+            </div>
+            <label>
+              Metric name
+              <Input
+                name={'metric-' + i}
+                placeholder="Registered users"
+                value={metric.metricLabel}
+                onChange={(e) => change({ metricLabel: e.target.value })}
+              />
+            </label>
+            <div className="editor-row">
+              <label>
+                Baseline
+                <Input
+                  name={'baseline-' + i}
+                  placeholder="First reading"
+                  value={metric.baselineValue}
+                  onChange={(e) => change({ baselineValue: e.target.value })}
+                />
+              </label>
+              <label>
+                Target
+                <Input
+                  name={'target-' + i}
+                  value={metric.targetValue}
+                  onChange={(e) => change({ targetValue: e.target.value })}
+                />
+              </label>
+              <div className="editor-field">
+                Better when
+                <Segments
+                  label={'Direction ' + (i + 1)}
+                  value={metric.direction}
+                  onChange={(direction) => change({ direction })}
+                  options={[
+                    { value: 'higher', label: 'Higher' },
+                    { value: 'lower', label: 'Lower' },
+                  ]}
+                />
+              </div>
+            </div>
+          </section>
+        );
+      })}
+      {metrics.length < 12 && (
+        <Button
+          type="button"
+          variant="outline"
+          onClick={() =>
+            update([
+              ...metrics,
+              { metricLabel: '', baselineValue: '', targetValue: '', direction: 'higher' },
+            ])
+          }
+        >
+          <RodeoIcon name="plus" />
+          Add metric
+        </Button>
+      )}
+      <label>
+        Brief &amp; Guardrails
+        <Textarea
+          name="brief"
+          rows={4}
+          value={goal.brief}
+          onChange={(e) => setGoal({ ...goal, brief: e.target.value })}
+        />
+      </label>
+    </>
+  );
+}
 
 export function RoutineSettings({
   routine,

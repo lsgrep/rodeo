@@ -1,3 +1,4 @@
+import { useImageUrl } from '../localAccess';
 import React, { Fragment, useMemo, useState } from 'react';
 import { ChevronDown, FileText, Image as ImageIcon } from 'lucide-react';
 import { referenceNames } from '@rodeo/protocol';
@@ -52,7 +53,7 @@ function ReferenceDetails({ reference }: { reference: PromptReference }) {
 
 function PromptImage({ file, index }: { file: string; index: number }) {
   const [failed, setFailed] = useState(false);
-  const url = attachmentUrl(file);
+  const url = useImageUrl(attachmentUrl(file));
   if (!url || failed)
     return (
       <div className="mention-artifact" title={file}>

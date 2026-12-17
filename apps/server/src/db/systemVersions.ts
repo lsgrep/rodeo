@@ -6,6 +6,7 @@ import type {
   DefinitionChange,
   DefinitionKind,
   DefinitionRef,
+  Goal,
   LearnedRule,
   Project,
   Routine,
@@ -18,6 +19,7 @@ export interface Records {
   agent: AgentDefaults & { id: string };
   mr_review: MrReviewSettings & { id: string };
   project: Project;
+  goal: Goal;
   routine: Routine;
   rule: LearnedRule;
   check: SavedCheckSeries;
@@ -37,9 +39,25 @@ const fields = {
     'dataSources',
     'shipCommands',
   ],
+  goal: [
+    'title',
+    'projectId',
+    'brief',
+    'metricLabel',
+    'additionalMetrics',
+    'baselineValue',
+    'targetValue',
+    'direction',
+    'metricProbeCommand',
+    'checklist',
+    'links',
+    'status',
+    'routineId',
+  ],
   routine: [
     'title',
     'projectId',
+    'goalId',
     'description',
     'triggerKind',
     'eventType',
@@ -181,6 +199,7 @@ export class SystemVersions {
     add('agent', [{ id: 'defaults', ...this.agents() }]);
     add('mr_review', [{ id: 'defaults', ...this.mrReview() }]);
     add('project', this.db.listProjects(false));
+    add('goal', this.db.listGoals());
     add('routine', this.db.listRoutines());
     add('rule', this.db.listRules());
     add('check', this.db.listSavedChecks());

@@ -1,3 +1,6 @@
+import { investigationTools } from '../src/services/investigationReports.js';
+import { dailyAudience, inspectTracked } from '../src/services/investigationEvidence.js';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -119,7 +122,27 @@ test('local stdio reports resolve by project, isolate secrets and count sessions
     join(dir, '.claude.json'),
     JSON.stringify({ mcpServers: { 'google-analytics': local, 'search-console': local } })
   );
+  const project = { name: 'Alpha', primaryRepo: root };
+  const visits = await dailyAudience('alpha', project, '/traveler/play');
+  assert.match(visits.text, /2026-12-06 · 4 total, 1 active/);
+  assert.match(visits.text, /page_view events only:[\s\S]*2026-12-06 · 3 total, 1 active/);
+  assert.match((await dailyAudience('alpha', project, 'traveler_game_loaded')).text, /2026-12-06 · 2/);
+  await assert.rejects(dailyAudience('beta', { name: 'Beta', primaryRepo: dir }, 'game_loaded'));
   const config = reportSettings('alpha', { name: 'Alpha', primaryRepo: root });
+  assert.deepEqual(await investigationTools(config), {
+    analytics: true,
+    attribution: true,
+    search: true,
+    index: false,
+    accounts: true,
+  });
+  assert.deepEqual(await investigationTools({ searchMcp: true }), {
+    analytics: false,
+    attribution: false,
+    search: false,
+    index: false,
+    accounts: false,
+  });
   const other = reportSettings('beta', { name: 'Beta', primaryRepo: dir });
   assert.equal(other.supabaseRef, undefined);
   assert.equal(other.chatEvent, undefined);
@@ -164,4 +187,45 @@ test('local stdio reports resolve by project, isolate secrets and count sessions
     summary:
       '2026-12-05 – 2026-12-11 · 25 GA4 users · 31 GA4 sessions · 2 sessions with chat · 3 search clicks · 50 impressions',
   });
+});
+
+test('Supervisor searches only readable tracked project sources and filters sensitive lines', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'rodeo-inspect-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  execFileSync('git', ['init', '-q'], { cwd: root });
+  writeFileSync(
+    join(root, 'tracked.ts'),
+    "log('traveler_game_loaded')\nconst password = 'traveler_game_loaded'"
+  );
+  writeFileSync(join(root, 'other.ts'), 'traveler_game_loaded');
+  writeFileSync(join(root, '.env'), 'traveler_game_loaded');
+  execFileSync('git', ['add', '-f', 'tracked.ts', '.env'], { cwd: root });
+  const source = await inspectTracked(root, 'traveler_game_loaded');
+  const excerpt = await inspectTracked(root, 'tracked.ts#L1');
+  assert.match(excerpt.text, /tracked.ts#L1/);
+  assert.doesNotMatch(excerpt.text, /password/);
+  for (const invalid of ['other.ts#L1', '../tracked.ts#L1', '.env#L1', 'tracked.ts#L99'])
+    await assert.rejects(inspectTracked(root, invalid));
+  assert.match(source.text, /tracked.ts#L1/);
+  assert.doesNotMatch(source.text, /other.ts|password|\.env/);
+  assert.equal((await inspectTracked(root, 'no_such_event')).kind, 'context');
+  await assert.rejects(inspectTracked(root, 'arg; command'));
+  mkdirSync(join(root, 'nested', 'migrations'), { recursive: true });
+  const path = 'nested/migrations/012_create_product_data.sql';
+  writeFileSync(
+    join(root, path),
+    'CREATE TABLE IF NOT EXISTS public.notes (id int);\nCREATE TABLE events (user_id text);'
+  );
+  execFileSync('git', ['add', '-f', path], { cwd: root });
+  const route = 'nested/(routes)/[slug]/page.tsx';
+  mkdirSync(join(root, 'nested/(routes)/[slug]'), { recursive: true });
+  writeFileSync(join(root, route), 'export const page = "product";');
+  execFileSync('git', ['--literal-pathspecs', 'add', '-f', route], { cwd: root });
+  assert.match((await inspectTracked(root, route + '#L1')).text, /product/);
+  const tables = await inspectTracked(root, '012_');
+  assert.equal(tables.kind, 'repository');
+  assert.match(tables.text, /012_create_product_data.sql#L1 CREATE TABLE IF NOT EXISTS public.notes/);
+  assert.match(tables.text, /012_create_product_data.sql#L2 CREATE TABLE events/);
+  assert.doesNotMatch(tables.text, /user_id/);
+  assert.equal((await inspectTracked(root, 'tracked.ts')).kind, 'context');
 });

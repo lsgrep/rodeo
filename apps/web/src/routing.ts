@@ -5,11 +5,14 @@ export const LEGACY_DASHBOARD_PATH = '/dashboard';
 
 const WORKSPACE_ROOT_VIEWS = new Set([
   'inbox',
+  'goals',
+  'problems',
+  'actions',
+  'results',
   'pipelines',
   'routines',
   'runs',
   'checks',
-  'search',
   'projects',
   'system',
   'upgrades',
@@ -24,6 +27,11 @@ export function normalizePathname(pathname: string): string {
   return trimmed || '/';
 }
 
+// Remote and local workspaces share the same paths. Each Mac has its own host.
+export function machineId(hostname: string): string | undefined {
+  return /^([a-z0-9-]+)\.remote\.rdo\.run$/.exec(hostname)?.[1];
+}
+
 export function isArenaPathname(pathname: string): boolean {
   const clean = normalizePathname(pathname);
   return clean === ARENA_PATH || clean.startsWith(ARENA_PATH + '/');
@@ -35,7 +43,7 @@ export function isLegacyDashboardPathname(pathname: string): boolean {
 }
 
 /**
- * Recognizes legacy root hash deep links such as `/#pipelines/p1`,
+ * Recognizes legacy root hash deep links such as `/#goals/g1`, `/#problems/p1`,
  * `/#runs/r1`, or `/#system` so existing bookmarks and docs redirect cleanly to
  * `/arena#...` without hijacking home-page section anchors like `/#faq`.
  */
@@ -96,4 +104,26 @@ export function navigateSpa(href: string): void {
     window.history.pushState(null, '', next);
   }
   window.dispatchEvent(new Event('rodeo:navigate'));
+}
+
+// Run links keep their original /engine/<id> format. Only the goal itself
+// creates a history entry, so Back leaves the workspace after browsing tabs.
+export function workspacePage(hash: string) {
+  if (hash.startsWith('#runs') || hash.startsWith('#pipelines')) return hash;
+  return hash.split('/', hash.startsWith('#goals/') ? 2 : 1).join('/');
+}
+
+export const runViews = ['Map', 'Timeline', 'Problems', 'Actions', 'Results'] as const;
+export type RunView = (typeof runViews)[number];
+
+export function goalRoute(path?: string) {
+  const [goalId, section, run, view] = path?.split('/') ?? [];
+  const runId = section === 'engine' && run !== 'latest' ? run : undefined;
+  const runView = section === 'engine' && runViews.find((v) => v.toLowerCase() === view);
+  return { goalId, section, runId, runView: runView || 'Map' };
+}
+
+export function runSection(run?: string, view: RunView = 'Map') {
+  if (view === 'Map') return 'engine/' + (run ?? 'latest');
+  return 'engine/' + (run ?? 'latest') + '/' + view.toLowerCase();
 }

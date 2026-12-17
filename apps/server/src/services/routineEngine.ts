@@ -16,10 +16,9 @@ import {
   type ReportSnapshot,
   type ServerWsMessage,
   type SoloSession,
-  type Swarm,
 } from '@rodeo/protocol';
 import type { RodeoDb } from '../db/database.js';
-import type { SwarmOrchestrator } from '../orchestrator/swarmOrchestrator.js';
+import type { SessionOrchestrator } from '../orchestrator/sessionOrchestrator.js';
 
 function execShell(
   cmd: string,
@@ -118,10 +117,11 @@ export class RoutineEngine {
   private initialCron?: NodeJS.Timeout;
   private initialPoll?: NodeJS.Timeout;
   private pollingInFlight = false;
+  private schedulesInFlight = false;
 
   constructor(
     private db: RodeoDb,
-    private orchestrator: SwarmOrchestrator,
+    private orchestrator: SessionOrchestrator,
     private broadcast: (msg: ServerWsMessage) => void
   ) {}
 
@@ -129,12 +129,16 @@ export class RoutineEngine {
     // 1. Check cron schedules (including wake catch-up!) on startup and every 30s
     const schedule = () => runInBackground(this.db.activity, 'Scheduled routines', this.tickSchedules());
     this.initialCron = setTimeout(schedule, 4_000);
+    this.initialCron.unref();
     this.cronTimer = setInterval(schedule, 30_000);
+    this.cronTimer.unref();
 
     // 2. Poll GitHub CI events & periodic health checks every 2 minutes
     const poll = () => runInBackground(this.db.activity, 'Routine checks', this.tickEventsAndChecks());
     this.initialPoll = setTimeout(poll, 10_000);
+    this.initialPoll.unref();
     this.pollTimer = setInterval(poll, 2 * 60_000);
+    this.pollTimer.unref();
   }
 
   public stop() {
@@ -175,44 +179,70 @@ export class RoutineEngine {
   }
 
   private async tickSchedules() {
-    const now = new Date();
-    const currentSlot = formatMinuteSlot(now);
+    if (this.schedulesInFlight) return;
+    this.schedulesInFlight = true;
+    try {
+      const now = new Date();
+      const currentSlot = formatMinuteSlot(now);
 
-    for (const rt of this.db.listRoutines()) {
-      if (!rt.enabled || !rt.cronExpr || !hasCronSchedule(rt)) continue;
-      if (this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) continue;
+      for (const rt of this.db.listRoutines()) {
+        if (!rt.enabled || !rt.cronExpr || !hasCronSchedule(rt)) continue;
+        if (this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) continue;
 
-      // On brand-new scheduled routines with no slot baseline yet, anchor `lastScheduledSlot`
-      // unless the current exact minute matches, preventing unwanted retroactive runs on first seed.
-      if (!rt.lastScheduledSlot) {
-        if (matchesCronAtDate(rt.cronExpr, now)) {
-          await this.invokeRoutine(rt.id, { scheduledSlot: currentSlot, origin: 'routine_cron' });
-        } else {
-          this.db.upsertRoutine({
-            ...rt,
-            lastScheduledSlot: currentSlot,
-            updatedAt: now.toISOString(),
-          });
+        try {
+          // On brand-new scheduled routines with no slot baseline yet, anchor `lastScheduledSlot`
+          // unless the current exact minute matches, preventing unwanted retroactive runs on first seed.
+          if (!rt.lastScheduledSlot) {
+            if (matchesCronAtDate(rt.cronExpr, now)) {
+              // Claim the slot before dispatch so slow or failing runs never re-fire every 30s (DEF-05).
+              this.db.upsertRoutine({
+                ...rt,
+                lastScheduledSlot: currentSlot,
+                updatedAt: now.toISOString(),
+              });
+              await this.invokeRoutine(rt.id, { scheduledSlot: currentSlot, origin: 'routine_cron' });
+            } else {
+              this.db.upsertRoutine({
+                ...rt,
+                lastScheduledSlot: currentSlot,
+                updatedAt: now.toISOString(),
+              });
+            }
+            continue;
+          }
+
+          const lookback = rt.catchUpOnWake ? 18 * 60 : 0;
+          const dueSlot = findLatestMatchingCronSlot(rt.cronExpr, now, lookback);
+          if (dueSlot && dueSlot > rt.lastScheduledSlot) {
+            // Claim the slot before dispatch so slow/failing routines do not duplicate or loop (DEF-05).
+            this.db.upsertRoutine({
+              ...rt,
+              lastScheduledSlot: dueSlot,
+              updatedAt: now.toISOString(),
+            });
+            const wasCatchUp = dueSlot !== currentSlot;
+            this.broadcast({
+              type: 'toast',
+              message: wasCatchUp
+                ? `Catch-up Cron firing missed routine: "${rt.title}"`
+                : `Scheduled Routine firing: "${rt.title}"`,
+              level: 'info',
+            });
+            await this.invokeRoutine(rt.id, {
+              scheduledSlot: dueSlot,
+              origin: 'routine_cron',
+            });
+          }
+        } catch (err) {
+          this.db.activity.record(
+            'Scheduler',
+            `Scheduled routine "${rt.title}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
         }
-        continue;
       }
-
-      const lookback = rt.catchUpOnWake ? 18 * 60 : 0;
-      const dueSlot = findLatestMatchingCronSlot(rt.cronExpr, now, lookback);
-      if (dueSlot && dueSlot > rt.lastScheduledSlot) {
-        const wasCatchUp = dueSlot !== currentSlot;
-        this.broadcast({
-          type: 'toast',
-          message: wasCatchUp
-            ? `Catch-up Cron firing missed routine: "${rt.title}"`
-            : `Scheduled Routine firing: "${rt.title}"`,
-          level: 'info',
-        });
-        await this.invokeRoutine(rt.id, {
-          scheduledSlot: dueSlot,
-          origin: 'routine_cron',
-        });
-      }
+    } finally {
+      this.schedulesInFlight = false;
     }
   }
 
@@ -222,10 +252,18 @@ export class RoutineEngine {
     try {
       for (const rt of this.db.listRoutines()) {
         if (!rt.enabled || this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) continue;
-        if (rt.triggerKind === 'event' && rt.eventType === 'github_ci_failure') {
-          await this.pollGithubCiRoutine(rt);
-        } else if (rt.triggerKind === 'check' && rt.checkCommand) {
-          await this.evaluateCheckRoutine(rt);
+        try {
+          if (rt.triggerKind === 'event' && rt.eventType === 'github_ci_failure') {
+            await this.pollGithubCiRoutine(rt);
+          } else if (rt.triggerKind === 'check' && rt.checkCommand) {
+            await this.evaluateCheckRoutine(rt);
+          }
+        } catch (err) {
+          this.db.activity.record(
+            'Scheduler',
+            `Routine check "${rt.title}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            'error'
+          );
         }
       }
     } finally {
@@ -426,9 +464,8 @@ export class RoutineEngine {
       templateVars?: Record<string, string>;
     }
   ): Promise<{
-    kind: 'solo' | 'swarm' | 'check';
+    kind: 'solo' | 'check';
     solo?: SoloSession;
-    swarm?: Swarm;
     run?: RunRecord;
   }> {
     const rt = this.db.getRoutine(routineId);
@@ -486,6 +523,7 @@ export class RoutineEngine {
       const run: RunRecord = {
         id: `run-chk-${crypto.randomUUID().slice(0, 8)}`,
         projectId,
+        goalId: rt.goalId,
         routineId: rt.id,
         sessionKind: 'check',
         provider: 'shell',
@@ -546,50 +584,20 @@ export class RoutineEngine {
       return { kind: 'check', run };
     }
 
-    // 2. Multi-step pipeline routine
+    // 2. Multi-step routines ran as swarms, which were removed. Pipelines replace them.
     if (rt.shape === 'pipeline' && rt.steps && rt.steps.length > 1) {
-      const swarm = await this.orchestrator.dispatchSwarm({
-        title: opts?.titleOverride || rt.title,
-        objective: rt.description,
-        repoPath: targetRepo,
-        pattern: 'playbook',
-        workspaceMode: rt.workspaceMode,
-        autonomyMode: 'autonomous',
-        members: rt.steps,
-      });
-      const run: RunRecord = {
-        id: `run-${swarm.id}`,
-        projectId,
-        routineId: rt.id,
-        sessionId: swarm.id,
-        sessionKind: 'swarm',
-        provider: rt.provider,
-        origin: opts?.origin || 'routine_manual',
-        originLabel: `Multi-Step Routine · ${rt.steps.length} steps`,
-        title: swarm.title,
-        instruction: rt.description,
-        status: swarm.status,
-        repoPath: swarm.repoPath,
-        worktreePath: swarm.worktreePath,
-        branchName: swarm.branchName,
-        diffStat: swarm.diffStat,
-        outcomeSummary: `Executing ${rt.steps.length}-step pipeline…`,
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.db.upsertRun(run);
-      this.recordInvocation(rt, `Running pipeline → ${swarm.branchName}`, now, opts?.scheduledSlot);
-      this.broadcast({ type: 'state.updated' });
-      return { kind: 'swarm', swarm, run };
+      throw new Error('Multi-step routines are no longer supported. Create a Pipeline instead.');
     }
 
     // 3. Blueprint or Single Solo Prompt Routine
     let prompt = rt.promptTemplate;
     if (rt.shape === 'blueprint' && rt.blueprint) {
+      const priorLedger = this.db.buildGoalLedgerPromptContext(rt.goalId);
       prompt = compileRsiBlueprint(
         { title: rt.title, targetRepo },
         rt.blueprint,
-        opts?.focusOverride
+        opts?.focusOverride,
+        priorLedger
       );
     } else if (opts?.templateVars) {
       for (const [k, v] of Object.entries(opts.templateVars)) {
@@ -619,7 +627,9 @@ export class RoutineEngine {
           ? 'Scheduled Routine'
           : origin === 'routine_check'
             ? 'Check Trigger'
-            : 'Manual Routine';
+            : rt.goalId
+              ? 'Goal Cycle'
+              : 'Manual Routine';
 
     const solo = await this.orchestrator.dispatchSolo({
       provider: rt.provider,
@@ -629,6 +639,7 @@ export class RoutineEngine {
       useWorktree: rt.workspaceMode === 'worktree',
       autonomyMode: 'autonomous',
       projectId,
+      goalId: rt.goalId,
       routineId: rt.id,
       runOrigin: origin,
       runOriginLabel: originLabel,

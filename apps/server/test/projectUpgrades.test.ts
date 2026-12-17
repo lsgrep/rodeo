@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import type { ProjectContext } from '../src/services/upgradeContext.js';
-import type { SwarmOrchestrator } from '../src/orchestrator/swarmOrchestrator.js';
+import type { SessionOrchestrator } from '../src/orchestrator/sessionOrchestrator.js';
 import { upgradeScope, readEvidence } from '../src/services/upgradeContext.js';
 import { previousWeek, productReport } from '../src/services/productReport.js';
 
@@ -229,7 +229,7 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
   const saved = created.find((c) => c.projectId === 'alpha')!;
   assert.equal(saved.reportPeriod, 'last7Days');
   assert.deepEqual(saved.reportSources, report.reportSources);
-  const engine = new RoutineEngine(db, {} as SwarmOrchestrator, () => {});
+  const engine = new RoutineEngine(db, {} as SessionOrchestrator, () => {});
   const beta = created.find((c) => c.projectId === 'beta')!;
   assert.equal(await engine.runProjectChecksNow('beta', beta.id), 1);
   assert.match(

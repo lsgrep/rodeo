@@ -18,6 +18,8 @@ type Step = {
   kind: 'call' | 'result' | 'change' | 'error' | 'note';
   label: string;
   title: string;
+  preview?: 'question' | 'plan' | 'action' | 'output';
+  body?: string;
   before?: string;
   after?: string;
 };
@@ -69,7 +71,12 @@ function toolLabel(name: string) {
 function parseStep(message: SwarmMessage, match: boolean): Step {
   const { text: raw, id, turnNumber: number, createdAt: timestamp } = message;
   const base = { raw, id, number, timestamp, match };
+  const agy = message.provider === 'agy';
   let text = raw.trim();
+  if (agy) {
+    // Journal results include timestamps even for a one-line reply.
+    text = text.replace(/^Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?/, '').trim();
+  }
   if (text.startsWith('✻ Thinking:')) {
     const tool = text.match(/\n([\w:-]+ +\{[\s\S]*)$/);
     if (!tool) return { ...base, kind: 'note', label: 'Thinking', title: '' };
@@ -81,13 +88,54 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
     const [, name, input] = call;
     const args = json(input);
     const { label, title } = toolLabel(name);
-    const change = ['Edit', 'MultiEdit', 'Write'].includes(name);
-    const path = String(args?.file_path || args?.path || '')
+    const change =
+      ['Edit', 'MultiEdit', 'Write'].includes(name) ||
+      (agy && ['write_file', 'edit_file'].includes(name));
+    if (agy && name === 'ask_question' && Array.isArray(args?.questions)) {
+      const questions: { question: string; options?: string[] }[] = args.questions.filter(
+        (q: any) => typeof q?.question === 'string'
+      );
+      if (questions.length) {
+        const body = questions
+          .map((q) =>
+            [
+              q.question,
+              ...(Array.isArray(q.options) ? q.options.map((o: string) => '• ' + o) : []),
+            ].join('\n')
+          )
+          .join('\n\n');
+        return {
+          ...base,
+          kind: 'call',
+          label: 'Question',
+          title: questions[0].question,
+          preview: 'question',
+          body,
+        };
+      }
+    }
+    if (agy && name === 'update_steps' && Array.isArray(args?.steps)) {
+      const plan: { title: string; status?: string }[] = args.steps.filter(
+        (s: any) => typeof s?.title === 'string'
+      );
+      const current = plan.find((s) => s.status === 'in_progress') ?? plan.at(-1);
+      if (current)
+        return {
+          ...base,
+          kind: 'call',
+          label: 'Plan',
+          title: current.title,
+          preview: 'plan',
+          body: plan.map((s) => words(String(s.status || 'pending')) + ' · ' + s.title).join('\n'),
+        };
+    }
+    const path = String(args?.file_path || args?.path || (agy && args?.Path) || '')
       .split('/')
       .slice(-2)
       .join('/');
     const summary =
       title ||
+      (agy && (args?.toolSummary || args?.CommandLine)) ||
       args?.description ||
       args?.pattern ||
       path ||
@@ -97,12 +145,29 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
       kind: change ? 'change' : 'call',
       label,
       title: String(summary).slice(0, 160),
-      before: change ? args?.old_string : undefined,
-      after: change ? (args?.new_string ?? args?.content) : undefined,
+      preview: agy && summary ? 'action' : undefined,
+      body: agy && typeof args?.CommandLine === 'string' ? '$ ' + args.CommandLine : undefined,
+      before: change ? (args?.old_string ?? args?.Target) : undefined,
+      after: change
+        ? (args?.new_string ?? args?.content ?? args?.Replacement ?? args?.Content)
+        : undefined,
     };
   }
   const failure = errorSummary(text);
   if (failure) return { ...base, kind: 'error', label: 'Error', title: failure };
+  if (agy) {
+    const exit = text.match(/^Command exited with code (\d+)\./);
+    if (exit && Number(exit[1]) !== 0)
+      return { ...base, kind: 'error', label: 'Error', title: exit[0] };
+    const output = text.replace(/^Command exited with code 0\.\s*Command output:\s*/, '');
+    return {
+      ...base,
+      kind: 'result',
+      label: 'Output',
+      title: output.split('\n', 1)[0].slice(0, 140) || 'No output',
+      preview: output ? 'output' : undefined,
+    };
+  }
   if (command)
     return { ...base, kind: 'call', label: 'Shell', title: text.slice(2, 160).split('\n')[0] };
   const lines = text.split('\n').length;
@@ -205,7 +270,8 @@ function StepRow({ step, expanded, jump }: { step: Step; expanded: boolean; jump
               {typeof step.after === 'string' && <pre className="added">{step.after}</pre>}
             </>
           )}
-          {diff ? (
+          {step.body && <pre>{step.body}</pre>}
+          {diff || step.body ? (
             <details open={step.match}>
               <summary>Raw input</summary>
               <pre>{step.raw}</pre>
@@ -236,6 +302,17 @@ function Activity({
   const nextError = errors.length ? errors[jump % errors.length] : null;
   const targetId = errors.length && jump ? errors[(jump - 1) % errors.length].id : null;
   const open = manual ?? (mode === 'all' || recent || steps.some((s) => s.match));
+  // Keep questions and the latest plan visible even after many subsequent calls.
+  const plan = steps.findLast((s) => s.preview === 'plan');
+  const actions = steps.filter((s) => s.preview === 'action').slice(-3);
+  const output = steps.findLast((s) => s.preview === 'output');
+  const visible = open
+    ? steps
+    : manual === false
+      ? []
+      : steps.filter(
+          (s) => s.preview === 'question' || s === plan || actions.includes(s) || s === output
+        );
   const names = [
     ...new Set(steps.filter((s) => s.kind === 'call' || s.kind === 'change').map((s) => s.label)),
   ];
@@ -281,14 +358,16 @@ function Activity({
           <strong>{jump && errors.length > 1 ? 'Next error' : 'View error'}</strong>
         </button>
       )}
-      {open && (
+      {visible.length > 0 && (
         <div className="activity-steps">
-          {steps.map((step, i) => (
+          {visible.map((step, i) => (
             <StepRow
               key={step.id}
               step={step}
               jump={targetId === step.id ? jump : undefined}
-              expanded={mode === 'all' || (recent && i >= steps.length - 4)}
+              expanded={
+                mode === 'all' || (recent && i >= steps.length - 4) || step.preview === 'question'
+              }
             />
           ))}
         </div>

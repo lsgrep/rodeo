@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dataDirectory } from '../runtime/paths.js';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export type Account = 'claude' | 'agy';
 export type Profile = { volume?: string; ready: boolean; issue?: 'quota' };
-const dir = () => join(dataDirectory(), 'vm-accounts');
+const dir = () => join(process.env.RODEO_DATA_DIR || join(homedir(), '.rodeo'), 'vm-accounts');
 const path = (provider: Account) => join(dir(), provider + '.json');
 export const newVolume = (provider: Account) => 'rodeo-' + provider + '-' + randomUUID();
 
@@ -42,7 +42,7 @@ export function saveProfile(provider: Account, record: Profile) {
 }
 
 // A provider's CLI is the only writer for its profile, even during token rotation.
-// Wait for parallel isolated turns. Interactive operations must never queue a login.
+// Wait for parallel goal turns. Interactive operations must never queue a login.
 const tails = new Map<Account, Promise<void>>();
 export function profileBusy(provider: Account) {
   return tails.has(provider);

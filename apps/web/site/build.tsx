@@ -1,12 +1,13 @@
-import { Features } from './Features';
 import React from 'react';
-import { Tour } from './Tour';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToString } from 'react-dom/server';
 import { copyFile, cp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { build } from 'esbuild';
-import { HomePage } from '../src/components/HomePage';
-import { defaultFont, defaultTheme } from '../src/theme';
+import { HomePage, homeTitle } from '../src/components/HomePage';
+import { PRODUCT_STAGES } from '../src/components/HomeTour';
+
+const defaultFont = 'geist';
+const defaultTheme = 'obsidian';
 
 const root = import.meta.dirname;
 const out = resolve(root, '../../../dist/site');
@@ -15,7 +16,7 @@ await mkdir(out, { recursive: true });
 
 // Give the CSS and scripts new URLs when they change so old styles can't hide the controls.
 const { metafile } = await build({
-  entryPoints: ['init.ts', 'appearance.tsx', 'site.css'].map(file => join(root, file)),
+  entryPoints: ['init.ts', 'appearance.tsx', 'site.css', 'callback.tsx', 'dashboard.tsx'].map((file) => join(root, file)),
   entryNames: '[name]-[hash]',
   outdir: out,
   metafile: true,
@@ -27,13 +28,16 @@ const { metafile } = await build({
   target: 'es2022',
   define: { 'process.env.NODE_ENV': '"production"' },
 });
-const assets = Object.fromEntries(Object.entries(metafile.outputs)
-  .filter(([, info]) => info.entryPoint)
-  .map(([file, info]) => [basename(info.entryPoint!), '/' + basename(file)]));
+const assets = Object.fromEntries(
+  Object.entries(metafile.outputs)
+    .filter(([, info]) => info.entryPoint)
+    .map(([file, info]) => [basename(info.entryPoint!), '/' + basename(file)])
+);
 
 function Page({ missing = false }) {
-  const title = missing ? 'Page not found · Rodeo' : 'Rodeo — A local workspace for coding agents';
-  const description = 'Run Claude Code, Codex, and Antigravity from a local dashboard. Search sessions, share context between agents, generate pipelines, and schedule recurring tasks.';
+  const title = missing ? 'Page not found · Rodeo' : homeTitle;
+  const description =
+    'Run Claude Code, Codex and Antigravity on macOS or Linux. Build pipelines, compare fixes blind, track goals and open your workspace in a browser.';
   return (
     <html lang="en" data-theme={defaultTheme} data-font={defaultFont}>
       <head>
@@ -46,20 +50,26 @@ function Page({ missing = false }) {
         {!missing && <link rel="canonical" href="https://rdo.run/" />}
         <link rel="icon" type="image/svg+xml" href="/rodeo.svg" />
         <script src={assets['init.ts']} />
-        <script async src="https://www.googletagmanager.com/gtm.js?id=GTM-TXQ3KMBC" />
         <link rel="stylesheet" href={assets['site.css']} />
       </head>
       <body>
         {missing ? (
           <main className="home-shell">
-            <div className="home-hero">
-              <h1>Page not found</h1>
-              <p className="home-hint"><a href="/">Back to Rodeo</a></p>
+            <div className="home-backdrop" aria-hidden="true" />
+            <div className="home-main">
+              <section className="home-hero">
+                <h1>Page not found</h1>
+                <p className="home-hint">
+                  <a href="/">Back to Rodeo</a>
+                </p>
+              </section>
             </div>
           </main>
         ) : (
           <>
-            <HomePage mode="public"><Tour /><Features /></HomePage>
+            <div id="homepage">
+              <HomePage />
+            </div>
             <script defer src={assets['appearance.tsx']} />
           </>
         )}
@@ -68,10 +78,41 @@ function Page({ missing = false }) {
   );
 }
 
-await cp(join(root, 'demos'), join(out, 'demos'), { recursive: true });
+// Sign-in pages render in the browser and load no analytics, so OAuth codes never reach a tag.
+function AppPage({ title, script }: { title: string; script: string }) {
+  return (
+    <html lang="en" data-theme={defaultTheme} data-font={defaultFont}>
+      <head>
+        <meta charSet="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="robots" content="noindex" />
+        <title>{title}</title>
+        <link rel="icon" type="image/svg+xml" href="/rodeo.svg" />
+        <script src={assets['init.ts']} />
+        <link rel="stylesheet" href={assets['site.css']} />
+      </head>
+      <body>
+        <div id="root"></div>
+        <script defer src={assets[script]} />
+      </body>
+    </html>
+  );
+}
+
+const demoImages = PRODUCT_STAGES.flatMap(({ id }) => [`${id}-dark.webp`, `${id}-light.webp`]);
+await mkdir(join(out, 'demos'), { recursive: true });
+for (const file of demoImages) {
+  await copyFile(join(root, '../public/demos', file), join(out, 'demos', file));
+}
 await cp(join(root, '../public/fonts'), join(out, 'fonts'), { recursive: true });
 await copyFile(join(root, '../public/rodeo.svg'), join(out, 'rodeo.svg'));
 await copyFile(join(root, '../src/ridgeline.svg'), join(out, 'ridgeline.svg'));
-await copyFile(join(root, '_headers'), join(out, '_headers'));
-await writeFile(join(out, 'index.html'), '<!doctype html>' + renderToStaticMarkup(<Page />));
-await writeFile(join(out, '404.html'), '<!doctype html>' + renderToStaticMarkup(<Page missing />));
+await writeFile(join(out, 'index.html'), '<!doctype html>' + renderToString(<Page />));
+await writeFile(join(out, '404.html'), '<!doctype html>' + renderToString(<Page missing />));
+for (const [path, title, script] of [
+  ['auth/callback', 'Signing in · Rodeo', 'callback.tsx'],
+  ['dashboard', 'Dashboard · Rodeo', 'dashboard.tsx'],
+]) {
+  await mkdir(join(out, path), { recursive: true });
+  await writeFile(join(out, path, 'index.html'), '<!doctype html>' + renderToString(<AppPage title={title} script={script} />));
+}

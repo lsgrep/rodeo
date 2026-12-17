@@ -29,7 +29,7 @@ export async function draftStructuredRsiBlueprint(params: {
   settings: AgentDefaults;
   title: string;
   targetRepo: string;
-  objectiveHint: string;
+  goalHint: string;
 }): Promise<{ tag: string; description: string; blueprint: RsiBlueprint; warning?: string }> {
   const repoDir = fs.existsSync(params.targetRepo) ? path.resolve(params.targetRepo) : process.cwd();
   let topEntries: string[] = [];
@@ -52,10 +52,10 @@ export async function draftStructuredRsiBlueprint(params: {
   }
 
   const prompt = [
-    `You are the Rodeo Routine Architect. Design a concrete, GitHub-native 6-pillar Recursive Self-Improvement (RSI) Blueprint for the following repository.`,
+    `You are the Rodeo Goal & Routine Architect. Design a concrete, GitHub-native 6-pillar Recursive Self-Improvement (RSI) Blueprint for the following repository.`,
     `Title: ${params.title}`,
     `Target Repository: ${repoDir}`,
-    `Objective or metric: ${params.objectiveHint || params.title}`,
+    `User Goal / Metric Hint: ${params.goalHint || params.title}`,
     `Repository Top-Level Entries: ${topEntries.join(', ')}`,
     docSnippet ? `Repository Excerpts:\n${docSnippet}` : '',
     `Output strictly ONE JSON object (no markdown fences) matching this exact schema:`,
@@ -96,11 +96,11 @@ export async function draftStructuredRsiBlueprint(params: {
   return {
     warning: warning + ' Showing the built-in template.',
     tag: 'Closed-Loop Metric · GitHub Draft PR Gate',
-    description: params.objectiveHint || `Closed-loop improvement cycle on ${path.basename(repoDir)}`,
+    description: params.goalHint || `Closed-loop improvement cycle on ${path.basename(repoDir)}`,
     blueprint: {
-      objective: `Improve ${params.objectiveHint || params.title} in ${repoDir} with measurable gain on the target metric and zero regressions on existing tests.`,
+      objective: `Improve ${params.goalHint || params.title} in ${repoDir} with measurable gain on the target metric and zero regressions on existing tests.`,
       groundTruthHarvest:
-        '1. Measure current baseline over a fixed UTC window or eval fixture suite and compare with prior routine run metrics.\n2. Rank the top 1–2 highest-leverage failure cohorts or conversion opportunities.',
+        '1. Measure current baseline over a fixed UTC window or eval fixture suite and compare with prior Goal run metrics.\n2. Rank the top 1–2 highest-leverage failure cohorts or conversion opportunities.',
       traceForensics:
         '1. Correlate selected cases against local source files, logs, and unit/eval fixtures.\n2. Trace 1 hop upstream and downstream before proposing changes.',
       mutationRules:

@@ -73,6 +73,66 @@ const BLUEPRINT_FIELDS: {
   },
 ];
 
+const STARTER_ARCHETYPES: Record<string, { label: string; tag: string; blueprint: RsiBlueprint }> = {
+  detector: {
+    label: '🕵️ Agentic / Rule Detector (DBX Labels + Langfuse + Replay Gate)',
+    tag: 'True Labels • Langfuse Traces • Replay & Volume Gate',
+    blueprint: {
+      objective:
+        'Improve detector recall and lead time on confirmed positive cases while keeping false positives and daily investigation slot/alert volume bounded.',
+      groundTruthHarvest:
+        '1. Query ground-truth case outcome tables and detector findings over `[END_UTC - 14d, END_UTC)`.\n2. Select top 1–2 systemic missed/late cases or low-precision checks.',
+      traceForensics:
+        '1. Join findings with `risk_detector_run_log` (`session_id`, `skills_commit`, `trace_id`) and fetch Langfuse trace/observations (`$LANGFUSE_HOST/api/public/traces/<trace_id>`).\n2. Replay VictoriaLogs/Databricks windows to classify Entry A probe blind spot vs Entry B prompt/skill disambiguation.',
+      mutationRules:
+        '1. Branch `feature/<ticket-or-slug>` off the default branch.\n2. Keep modular boundaries intact, never hardcode entity IDs/IPs, add unit regression tests, and bump rule/version manifests.',
+      fitnessGates:
+        '1. Unit & job-binding test suite passes 100%.\n2. Zero-lookahead replay (`RISK_DETECTOR_STOP_AT_UTC`) catches target case earlier with 0 negative-control regressions and bounded daily alert volume.',
+      promotionGate:
+        'Never auto-merge to `master`. Push branch, open Draft GitLab MR (`glab mr create --draft`), and output Before-vs-After RSI Scorecard.',
+      focusPresets: [{ label: 'Full 14d Cycle', focusText: '' }],
+    },
+  },
+  ml_parity: {
+    label: '📉 ML Serving / Feature Parity (Drift Cohorts + VLogs/VMetrics + Parity Gate)',
+    tag: 'DBX Drift Cohorts • VLogs/VMetrics • Parity & Latency Gate',
+    blueprint: {
+      objective:
+        'Reduce online-vs-offline feature/score mismatches, null/fallback regressions, or timeout drops without degrading p99 latency.',
+      groundTruthHarvest:
+        '1. Query online-vs-offline monitoring SQL in Databricks over a fixed past UTC window (isolating shadow traffic).\n2. Rank top mismatch cohorts or fallback spikes.',
+      traceForensics:
+        '1. Reconstruct expected batch, streaming (Chronon/Flink), and request features from source events.\n2. Correlate with VictoriaLogs, VictoriaMetrics, and local service code.',
+      mutationRules:
+        '1. Branch `feature/<ticket-or-slug>` off the default branch.\n2. Trace 1 hop upstream and downstream, conform to design specs, and add unit/integration tests.',
+      fitnessGates:
+        '1. All unit & integration tests pass 100%.\n2. Cohort verification confirms parity fix with 0 regression on bulk/single serving paths and latency budgets.',
+      promotionGate:
+        'Never auto-merge. Push branch, create Draft GitLab MR (`glab mr create --draft`), and report Before-vs-After Parity Scorecard.',
+      focusPresets: [{ label: 'Top 7d Drift Cohort', focusText: '' }],
+    },
+  },
+  pipeline_reliability: {
+    label: '⚙️ Streaming / Pipeline Reliability (Error Telemetry + Cost/SLO Gate)',
+    tag: 'VLogs/VMetrics • Pipeline Source • Test & SLO Gate',
+    blueprint: {
+      objective:
+        'Eliminate recurring pipeline failures, data-freshness SLA breaches, or resource bottlenecks while preserving output schema contracts.',
+      groundTruthHarvest:
+        '1. Query recent failed/delayed runs, watermark lags, and error rates from VictoriaLogs, VictoriaMetrics, and run metadata over `[END_UTC - 7d, END_UTC)`.\n2. Pick the highest-impact recurring root cause.',
+      traceForensics:
+        '1. Correlate job logs, upstream sensor/partition schedules, SQL write modes, and OTel metrics against local repo source.',
+      mutationRules:
+        '1. Branch `feature/<ticket-or-slug>` off the default branch.\n2. Apply minimal safe-by-default fix with unit tests; preserve backward-compatible schemas.',
+      fitnessGates:
+        '1. Local unit/compile/DAG validation suite passes 100%.\n2. Dry-run / historical partition replay confirms clean execution and unchanged downstream contract.',
+      promotionGate:
+        'Never auto-merge. Push branch, open Draft GitLab MR (`glab mr create --draft`), and report RSI Reliability Scorecard.',
+      focusPresets: [{ label: 'Last 7d SLA & Failure Sweep', focusText: '' }],
+    },
+  },
+};
+
 function BlueprintFieldsEditor({
   blueprint,
   onChange,
@@ -129,21 +189,17 @@ export function RsiLoopsSection({
 
   // New Structured RSI Loop Builder state
   const [newOpen, setNewOpen] = useState(false);
+  const [archetypeKey, setArchetypeKey] = useState<string>('detector');
   const [newTitle, setNewTitle] = useState('');
-  const [newObjectiveHint, setNewObjectiveHint] = useState('');
-  const [newTag, setNewTag] = useState('');
+  const [newGoalHint, setNewGoalHint] = useState('');
+  const [newTag, setNewTag] = useState(STARTER_ARCHETYPES.detector.tag);
   const [newDesc, setNewDesc] = useState('');
   const [newRepo, setNewRepo] = useState(defaultRepoPath);
   const [newProvider, setNewProvider] = useState<ProviderId>('claude');
   const [newWorkspace, setNewWorkspace] = useState<WorkspaceMode>('worktree');
-  const [newBlueprint, setNewBlueprint] = useState<RsiBlueprint>({
-    objective: '',
-    groundTruthHarvest: '',
-    traceForensics: '',
-    mutationRules: '',
-    fitnessGates: '',
-    promotionGate: '',
-  });
+  const [newBlueprint, setNewBlueprint] = useState<RsiBlueprint>(
+    STARTER_ARCHETYPES.detector.blueprint
+  );
   const [draftingAi, setDraftingAi] = useState(false);
 
   const handleRun = async (loop: RsiLoop) => {
@@ -217,6 +273,26 @@ export function RsiLoopsSection({
                 Every RSI loop follows the same 6 structured phases: Objective → Ground-Truth Harvest → Trace Forensics → Constrained Mutation → Fitness Gate → Promotion Gate.
               </div>
             </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>Archetype:</span>
+              <Picker
+                value={archetypeKey}
+                onChange={(next) => {
+                  const k = next;
+                  setArchetypeKey(k);
+                  const arch = STARTER_ARCHETYPES[k];
+                  if (arch) {
+                    setNewTag(arch.tag);
+                    setNewBlueprint(arch.blueprint);
+                  }
+                }}
+                label="Starter"
+                options={Object.entries(STARTER_ARCHETYPES).map(([value, v]) => ({
+                  value,
+                  label: v.label,
+                }))}
+              />
+            </div>
           </div>
 
           <div style={{ display: 'grid', gridTemplateColumns: '1.1fr 1.4fr auto', gap: 8, alignItems: 'end' }}>
@@ -225,28 +301,28 @@ export function RsiLoopsSection({
               <Input
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="Name this loop"
+                placeholder="e.g., Flink-Chronon Streaming Lag & Cost RSI"
               />
             </div>
             <div className="form-group" style={{ marginTop: 0 }}>
-              <label>Objective (for AI Blueprint Drafter)</label>
+              <label>1-Line Goal Hint (for AI Blueprint Drafter)</label>
               <Input
-                value={newObjectiveHint}
-                onChange={(e) => setNewObjectiveHint(e.target.value)}
-                placeholder="What should improve and how will you measure it?"
+                value={newGoalHint}
+                onChange={(e) => setNewGoalHint(e.target.value)}
+                placeholder="e.g., Reduce Chronon streaming watermark lag & OOM restarts using VLogs/VMetrics"
               />
             </div>
             <Button
               type="button"
               variant="outline"
-              disabled={draftingAi || (!newTitle.trim() && !newObjectiveHint.trim())}
+              disabled={draftingAi || (!newTitle.trim() && !newGoalHint.trim())}
               onClick={async () => {
                 setDraftingAi(true);
                 try {
                   const drafted = await api.draftRsiBlueprint({
-                    title: newTitle.trim() || newObjectiveHint.trim(),
+                    title: newTitle.trim() || newGoalHint.trim(),
                     targetRepo: newRepo.trim() || defaultRepoPath,
-                    objectiveHint: newObjectiveHint.trim() || newTitle.trim(),
+                    goalHint: newGoalHint.trim() || newTitle.trim(),
                   });
                   setNewTag(drafted.tag);
                   setNewDesc(drafted.description);
@@ -324,7 +400,7 @@ export function RsiLoopsSection({
                 });
                 setNewOpen(false);
                 setNewTitle('');
-                setNewObjectiveHint('');
+                setNewGoalHint('');
                 setNewDesc('');
                 await onRefresh();
                 onToast('Saved structured RSI Loop!');

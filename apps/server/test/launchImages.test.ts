@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchImageLimits } from '@rodeo/protocol';
+import { launchImageLimits, launchPromptBlocks } from '@rodeo/protocol';
 import { prepareFollowUp, prepareLaunch, readAttachment, withImagePaths, withPastedText } from '../src/services/launchImages.js';
 
 const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
@@ -87,4 +87,34 @@ test('the transcript can read back a launch image but nothing outside its own fo
   assert.equal(found?.data.toString('base64'), png.split(',')[1]);
   for (const [d, f] of [[dir, 'image-9.png'], ['..', file], [dir, '../' + file], ['launch-x/..', file], [dir, 'image-1.svg']])
     assert.equal(await readAttachment(home, d, f), undefined);
+});
+
+test('follow-ups resolve selected references like a launch and reject unselected tokens', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'rodeo-reply-refs-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const token = '@[Run · Fix login]';
+  const entries = [{
+    kind: 'run' as const, id: 'r1', title: 'Fix login', context: '', token,
+    resolve: () => ({ details: { status: 'done' } }),
+  }];
+  let loaded = 0;
+  const catalog = () => (loaded++, entries);
+  const mentions = [{ kind: 'run', id: 'r1', token }];
+
+  const reply = await prepareFollowUp(home, { text: `Compare with ${token}`, mentions }, catalog);
+  assert.ok(reply.prompt.startsWith(`Compare with ${token}\n\n${launchPromptBlocks.references}`));
+  assert.match(reply.prompt, /"id":"r1".*"status":"done"/);
+
+  const mentionOnly = await prepareFollowUp(home, { text: token, texts: ['log'], mentions }, catalog);
+  assert.ok(mentionOnly.prompt.startsWith(`${token} Use the pasted text below.`));
+  assert.throws(() => prepareFollowUp(home, { text: token, mentions }, catalog), { statusCode: 400 });
+
+  await assert.rejects(prepareFollowUp(home, { text: `See ${token}` }, catalog), { statusCode: 400 });
+  await assert.rejects(
+    prepareFollowUp(home, { text: 'See @[Run · Other]', mentions: [{ kind: 'run', id: 'x', token: '@[Run · Other]' }] }, catalog),
+    { statusCode: 409 }
+  );
+  const plain = await prepareFollowUp(home, { text: 'Continue' }, catalog);
+  assert.equal(plain.prompt, 'Continue');
+  assert.equal(loaded, 3);
 });

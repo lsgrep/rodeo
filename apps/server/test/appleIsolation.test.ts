@@ -126,6 +126,7 @@ test('real Apple VM isolates commands, credentials, files, network and test edit
     test ! -w /input/project/marker
     test -z "$RODEO_TEST_SECRET$OPENAI_API_KEY$ANTHROPIC_API_KEY$GEMINI_API_KEY"
     test "$(curl --max-time 5 --proxy "$HTTPS_PROXY" --noproxy '' -s -o /dev/null -w '%{http_connect}' https://localhost:443 || :)" = 403
+    test "$(curl --max-time 5 --proxy "$HTTPS_PROXY" --noproxy '' -s -o /dev/null -w '%{http_connect}' https://example.com:443 || :)" = 403
     echo changed > marker
   `,
     ],

@@ -1,6 +1,6 @@
 import { Button } from './ui/button';
 import { Textarea } from './ui/textarea';
-import { useLayoutEffect, useRef, useState, type ClipboardEventHandler } from 'react';
+import { useLayoutEffect, useRef, useState, type ClipboardEventHandler, type ReactNode } from 'react';
 import {
   initialMrReview,
   referenceNames,
@@ -21,7 +21,7 @@ interface Choice extends DefinitionRef {
 }
 
 export function mentionChoices(
-  snapshot: Pick<DashboardSnapshot, 'projects' | 'routines' | 'rules' | 'savedChecks' | 'mrReview'>
+  snapshot: Pick<DashboardSnapshot, 'projects' | 'goals' | 'routines' | 'rules' | 'savedChecks' | 'mrReview'>
 ): Choice[] {
   const rows: Choice[] = [];
   const projectNames = new Map(snapshot.projects.map((p) => [p.id, p.name]));
@@ -29,6 +29,7 @@ export function mentionChoices(
     const title = label.replace(/[\[\]\r\n]/g, ' ').trim();
     rows.push({ kind, id, title, context, token: `@[${definitionNames[kind]} · ${title}]` });
   }
+  for (const g of snapshot.goals) add('goal', g.id, g.title, projectNames.get(g.projectId));
   for (const r of snapshot.routines)
     add('routine', r.id, r.title, projectNames.get(r.projectId) || 'All projects');
   for (const p of snapshot.projects) add('project', p.id, p.name);
@@ -55,6 +56,7 @@ export function mentionChoices(
 const searchAliases: Partial<Record<LaunchReference['kind'], string>> = {
   run: 'session history',
   pipeline: 'run session history stages',
+  finding: 'evidence answer',
 };
 
 export function searchMentions<T extends LaunchReference>(choices: T[], term: string) {
@@ -84,7 +86,7 @@ export function resolveMentions(text: string, choices: Choice[], scope?: Definit
   const missing = scope && !selected.some((c) => refKey(c) === refKey(scope));
   const unresolved =
     !!missing ||
-    /@\[|\[(?:Project|Routine|Shared rule|Saved check|MR review|System) · |(^|[\s(,])@(?:[\p{L}\d_-]|$|\s)/u.test(rest);
+    /@\[|\[(?:Goal|Project|Routine|Shared rule|Saved check|MR review|System) · |(^|[\s(,])@(?:[\p{L}\d_-]|$|\s)/u.test(rest);
   return { selected, unresolved, hasRequest: !!rest.trim() };
 }
 
@@ -101,7 +103,14 @@ export function UpgradeMentions({
   onPreview,
   composer,
 }: {
-  composer?: { onPaste: ClipboardEventHandler<HTMLTextAreaElement>; message: string };
+  // A chat composer starts as one line, grows with its text and stays focused while sending.
+  composer?: {
+    onPaste: ClipboardEventHandler<HTMLTextAreaElement>;
+    message: string;
+    accessory?: ReactNode;
+    label?: string;
+    chat?: boolean;
+  };
   label?: string;
   inputId?: string;
   choices: LaunchReference[];
@@ -144,6 +153,14 @@ export function UpgradeMentions({
     el.setSelectionRange(next.position, next.position);
     if (next.open) locate(el);
   });
+  const chat = !!composer?.chat;
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!chat || !el) return;
+    el.style.height = 'auto';
+    el.style.height = `${el.scrollHeight}px`;
+    el.style.overflowY = el.scrollHeight > el.clientHeight ? 'auto' : 'hidden';
+  }, [chat, value]);
   function replace(start: number, end: number, insert: string) {
     const next = value.slice(0, start) + insert + value.slice(end);
     caret.current = { position: start + insert.length, open: insert.endsWith('@') };
@@ -189,11 +206,12 @@ export function UpgradeMentions({
         <Textarea
           ref={input}
           id={inputId}
-          rows={3}
+          rows={chat ? 1 : 3}
           className={composer ? 'mention-text composer-input' : 'mention-text'}
-          aria-label={composer ? 'Task description' : undefined}
+          aria-label={composer ? composer.label ?? 'Task description' : undefined}
           onPaste={composer?.onPaste}
-          disabled={disabled}
+          disabled={disabled && !chat}
+          readOnly={disabled && chat}
           placeholder={placeholder}
           value={value}
           aria-autocomplete="list"
@@ -252,6 +270,7 @@ export function UpgradeMentions({
           }}
         />
         <MentionHighlights input={input} value={value} refs={selected} />
+        {composer?.accessory && <div className="composer-accessory">{composer.accessory}</div>}
         {query && (
           <div
             className="mention-options"

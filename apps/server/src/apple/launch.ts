@@ -15,7 +15,7 @@ import { applyCandidate, snapshot } from './workspace.js';
 
 const image = 'rodeo-agent:v1';
 const exec = promisify(execFile);
-const setup = 'Apple isolation unavailable. Run npm run setup:apple and check container system status.';
+const setup = 'Apple isolation unavailable. Run npx rdo.run setup:apple and check container system status.';
 const minimalEnv = () => ({
   HOME: homedir(),
   PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -202,7 +202,7 @@ export async function launch(task: Task | Internal) {
         copied = staged.copied;
         if (staged.assets.length) spec.assets = staged.assets;
       }
-      await expose('web', publicProxy());
+      await expose('web', publicProxy(task.kind === 'check' ? 'offline' : undefined));
       if (task.kind === 'check') {
         spec.check = true;
         spec.bin = task.bin;

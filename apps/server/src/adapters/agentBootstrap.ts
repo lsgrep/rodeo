@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,12 +12,12 @@ const CODEX_TOML_PATH = path.join(HOME, '.codex/config.toml');
 const AGY_SETTINGS_PATH = path.join(HOME, '.gemini/antigravity-cli/settings.json');
 
 const trustedSessionCache = new Set<string>();
-const autoTrust = process.env.RODEO_AUTO_TRUST !== '0';
+const autoTrust = process.env.RODEO_AUTO_TRUST === '1';
 
 function atomicWriteFileSync(targetPath: string, content: string) {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  const tmpPath = `${targetPath}.rodeo-tmp-${process.pid}`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
+  const tmpPath = `${targetPath}.rodeo-tmp-${randomUUID()}`;
+  fs.writeFileSync(tmpPath, content, { mode: 0o600, flag: 'wx' });
   fs.renameSync(tmpPath, targetPath);
 }
 
@@ -119,7 +120,7 @@ export function ensureWorkspacesTrusted(dirs: string[]): number {
 }
 
 /**
- * Pre-trusts discovered local Git workspaces (~/code/* and configured roots) plus ~/.rodeo-core/worktrees/* in bulk.
+ * Pre-trusts discovered local Git workspaces (~/code/* and configured roots) plus ~/.rodeo/worktrees/* in bulk.
  */
 export function pretrustLocalWorkspaces(extraDirs: string[] = []): BootstrapStatus {
   if (!autoTrust) return getBootstrapStatus();

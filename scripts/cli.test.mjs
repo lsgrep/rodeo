@@ -3,80 +3,104 @@ import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import test from 'node:test';
 
-test('npx starts the packed CLI in the current folder without editing agent settings', async (t) => {
+test('the public CLI serves Goals and account routes outside the checkout', async (t) => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'rodeo-cli-')));
   const cwd = join(home, 'my project');
   mkdirSync(cwd);
+  const env = { PATH: process.env.PATH, HOME: home, PORT: '0' };
   let server;
-  let timeout;
   t.after(async () => {
-    clearTimeout(timeout);
     if (server && server.exitCode === null && server.signalCode === null) {
       const closed = once(server, 'close');
-      process.kill(-server.pid, 'SIGTERM');
+      server.kill();
       await closed;
     }
     rmSync(home, { recursive: true, force: true });
   });
   const manifest = JSON.parse(readFileSync('dist/cli/package.json', 'utf8'));
   assert.equal(manifest.name, 'rdo.run');
-  assert.equal(manifest.homepage, 'https://rdo.run/');
-  assert.match(readFileSync('dist/cli/README.md', 'utf8'), /^npx rdo\.run start$/m);
-  assert.ok(!manifest.private);
+  assert.equal(manifest.license, 'AGPL-3.0-only');
+  assert.equal(manifest.repository.url, 'git+https://github.com/lsgrep/rodeo.git');
   assert.equal(manifest.publishConfig.access, 'public');
-  assert.deepEqual(manifest.bin, { rodeo: 'rodeo.mjs' });
+  assert.ok(!manifest.private);
   assert.equal(manifest.dependencies['@rodeo/protocol'], undefined);
-  assert.equal(execFileSync(process.execPath, ['dist/cli/rodeo.mjs', '--version'], { encoding: 'utf8' }).trim(), manifest.version);
-  const pack = execFileSync('npm', ['pack', './dist/cli', '--json', '--pack-destination', home]);
+  assert.match(readFileSync('dist/cli/README.md', 'utf8'), /^npx rdo\.run start$/m);
+  const pack = execFileSync('npm', ['pack', './dist/cli', '--json', '--pack-destination', cwd]);
   const [pkg] = JSON.parse(pack);
-  assert.ok(pkg.files.some(entry => entry.path === 'README.md'));
-  assert.ok(pkg.files.some(entry => entry.path === 'rodeo.mjs' && (entry.mode & 0o111)));
-  assert.ok(pkg.files.some(entry => entry.path === 'core.js'));
-  assert.ok(!pkg.files.some(entry => /^(?:pro\.js|goals\/|node_modules\/)|\.env|\.db$|\.map$/.test(entry.path)));
-  for (const file of ['pty_bridge.py', 'account.cjs', 'guest.cjs', 'relay.cjs', 'workspace.cjs']) {
+  assert.ok(!pkg.files.some(entry => /(^|\/)(node_modules|\.env)|\.(db|map)$/.test(entry.path)));
+  for (const platform of ['darwin', 'linux']) {
+    for (const arch of ['arm64', 'x64']) {
+      const path = 'mesh/' + platform + '-' + arch + '/rodeo-mesh';
+      assert.ok(pkg.files.some(entry => entry.path === path && (entry.mode & 0o111)), path);
+    }
+  }
+  for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'rodeo.mjs', 'cli.js', 'sessionHost.js', 'web/index.html',
+    'apple/setup.sh', 'apple/Dockerfile', 'pty_bridge.py', 'account.cjs', 'guest.cjs', 'relay.cjs', 'workspace.cjs']) {
     assert.ok(pkg.files.some(entry => entry.path === file), file);
   }
-  server = spawn('npx', ['--yes', 'file:' + join(home, pkg.filename), 'start'], {
+  execFileSync('npm', ['install', '--no-audit', '--no-fund', join(cwd, pkg.filename)], { cwd });
+  const bin = join(cwd, 'node_modules/.bin/rodeo');
+  const installed = join(cwd, 'node_modules/rdo.run');
+  assert.deepEqual(readFileSync(join(installed, 'LICENSE')), readFileSync('LICENSE'));
+  assert.equal(execFileSync(bin, ['--version'], { cwd, env, encoding: 'utf8' }).trim(), manifest.version);
+  const mesh = join(installed, 'mesh', process.platform + '-' + process.arch, 'rodeo-mesh');
+  execFileSync(mesh, ['-help'], { cwd, env, stdio: 'pipe' });
+  server = spawn(bin, ['start'], {
     cwd,
-    env: { PATH: process.env.PATH, HOME: home, PORT: '0', npm_config_update_notifier: 'false' },
-    detached: true,
+    env,
     stdio: ['ignore', 'pipe', 'inherit'],
+    timeout: 30000,
   });
-  timeout = setTimeout(() => process.kill(-server.pid, 'SIGTERM'), 90000);
   for await (const line of createInterface({ input: server.stdout })) {
     const url = line.match(/Listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
     if (!url) continue;
-    assert.deepEqual(await (await fetch(url + '/api/health')).json(), { ok: true, repoRoot: cwd });
-    const snapshot = await (await fetch(url + '/api/snapshot')).json();
+    const headers = { authorization: 'Bearer ' + readFileSync(join(home, '.rodeo-core/auth.token'), 'utf8').trim() };
+    assert.equal((await fetch(url + '/api/snapshot')).status, 401);
+    assert.deepEqual(await (await fetch(url + '/api/health', { headers })).json(), { ok: true, repoRoot: cwd });
+    const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
+    assert.equal(snapshot.investigationsEnabled, true);
+    assert.ok(Array.isArray(snapshot.problems));
+    assert.equal(snapshot.projects.length, 1);
+    assert.equal(snapshot.projects[0].primaryRepo, cwd);
+    assert.ok(existsSync(join(home, '.rodeo-core/rodeo.db')));
     for (const file of ['.claude.json', '.codex/config.toml', '.gemini/antigravity-cli/settings.json']) {
       assert.equal(existsSync(join(home, file)), false, file);
     }
-    assert.equal(existsSync(join(cwd, 'node_modules')), false);
-    assert.equal(snapshot.projects.length, 1);
-    const [project] = snapshot.projects;
-    assert.equal(project.name, basename(cwd));
-    assert.equal(project.primaryRepo, cwd);
-    assert.equal(project.ciStatus, 'Not checked');
-    assert.deepEqual(project.dataSources, []);
-    for (const key of ['routines', 'savedChecks', 'rules', 'monitors', 'playbooks', 'rsiLoops']) {
+    for (const key of ['routines', 'savedChecks', 'rules', 'monitors', 'goals']) {
       assert.deepEqual(snapshot[key], [], key);
     }
-    for (const runtime of Object.values(snapshot.runtimes)) {
-      assert.equal('vmAuthConfigured' in runtime, false);
-    }
-    assert.equal(snapshot.goals, undefined);
-    assert.equal(snapshot.problems, undefined);
-    assert.equal((await fetch(url + '/api/goals')).status, 404);
-    const html = await (await fetch(url)).text();
+    const created = await fetch(url + '/api/goals', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ projectId: snapshot.projects[0].id, title: 'Reduce build time' }),
+    });
+    assert.equal(created.status, 200);
+    const { goal } = await created.json();
+    const updated = await (await fetch(url + '/api/snapshot', { headers })).json();
+    assert.equal(updated.goals[0].id, goal.id);
+    const refs = await (await fetch(url + '/api/runs/references', { headers })).json();
+    assert.ok(refs.some(ref => ref.kind === 'goal' && ref.id === goal.id));
+    const html = await (await fetch(url + '/arena')).text();
     const asset = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
     assert.ok(asset);
     const response = await fetch(url + asset);
     assert.equal(response.status, 200);
     assert.ok((await response.arrayBuffer()).byteLength);
+
+    const port = new URL(url).port;
+    const status = execFileSync(bin, ['status'], {
+      cwd,
+      env: { ...env, PORT: port },
+      encoding: 'utf8',
+    });
+    assert.match(status, new RegExp(`Rodeo is running at ${url} for ${cwd}`));
+    assert.match(status, /Not signed in/);
+    const login = await (await fetch(url + '/api/cloud/login', { method: 'POST', headers })).json();
+    assert.equal(new URL(login.url).searchParams.get('redirect_to'), `http://127.0.0.1:${port}/auth/callback`);
     return;
   }
   assert.fail('Rodeo exited before listening');

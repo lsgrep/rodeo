@@ -25,7 +25,7 @@ function launch(entry: URL, repoRoot: string, webDist: string) {
 
 // Hold a separate connection for the lifetime of this listener, even with no
 // browser tabs open. Losing a tab or a streaming HTTP response never stops work.
-async function attach(control: string, entry: URL, repoRoot: string, webDist: string) {
+async function attach(control: string, entry: URL, repoRoot: string, webDist: string, quiet: boolean) {
   const deadline = Date.now() + 30_000;
   do {
     const socket = createConnection(control);
@@ -36,15 +36,12 @@ async function attach(control: string, entry: URL, repoRoot: string, webDist: st
       const lines = createInterface({ input: socket });
       for await (const line of lines) {
         const host = JSON.parse(line);
-        // A running host bypasses database initialization and its edition check.
-        if (host.edition !== 'core') {
-          throw Error('Another edition of Rodeo is running. Use a separate RODEO_DATA_DIR for Rodeo Core.');
-        }
+        if (!host.authenticated) throw Error('Restart the older session host before using this version of Rodeo.');
         if (host.repoRoot !== repoRoot) {
           throw Error('Rodeo is already running for ' + host.repoRoot +
             '. Start there or use a separate RODEO_DATA_DIR.');
         }
-        console.log('[Rodeo Server] Session host PID ' + host.pid);
+        if (!quiet) console.log('[Rodeo Server] Session host PID ' + host.pid);
         return socket;
       }
       socket.destroy();
@@ -70,7 +67,7 @@ function forward(client: Socket, path: string) {
   client.pipe(upstream).pipe(client);
 }
 
-export async function startFacade(repoRoot: string, webDist: string, entry: URL) {
+export async function startFacade(repoRoot: string, webDist: string, entry: URL, quiet = false) {
   const paths = sessionPaths();
   // Reserve the public port before starting the database owner. Forward raw
   // streams so WebSocket upgrades, streaming responses and backpressure survive.
@@ -79,7 +76,10 @@ export async function startFacade(repoRoot: string, webDist: string, entry: URL)
   await once(listener, 'listening');
   const address = listener.address();
   if (!address || typeof address === 'string') throw Error('Missing listener address');
-  const lease = attach(paths.control, entry, repoRoot, webDist);
+  const lease = attach(paths.control, entry, repoRoot, webDist, quiet).catch(error => {
+    listener.close();
+    throw error;
+  });
   listener.on('connection', client => {
     client.on('error', () => client.destroy());
     void lease.then(() => {
@@ -96,5 +96,7 @@ export async function startFacade(repoRoot: string, webDist: string, entry: URL)
   // The detached owner sees EOF even if this process is killed without notice.
   process.once('SIGINT', () => process.exit(0));
   process.once('SIGTERM', () => process.exit(0));
-  console.log(`[Rodeo Server] Listening on http://127.0.0.1:${address.port}`);
+  const url = `http://127.0.0.1:${address.port}`;
+  if (!quiet) console.log(`[Rodeo Server] Listening on ${url}`);
+  return { url, repoRoot };
 }

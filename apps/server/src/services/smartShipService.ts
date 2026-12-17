@@ -1,4 +1,5 @@
-import { exec, execFileSync } from 'node:child_process';
+import { workspaceRoot } from './workspaceAccess.js';
+import { exec, execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,6 +28,8 @@ function runGitSync(cwd: string, args: string[]): string {
 export function detectCredentialBlockReason(repoPath: string, relPath: string): string | undefined {
   const base = path.basename(relPath);
   const lower = relPath.toLowerCase();
+  const stat = fs.lstatSync(path.join(repoPath, relPath), { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) return 'Only individual regular files can be selected';
 
   if (/^\.env(\..+)?$/i.test(base) && !/\.example$|\.sample$|\.template$/i.test(base)) {
     return 'Environment secrets (.env)';
@@ -102,13 +105,10 @@ export class SmartShipService {
 
   public previewCommitAndPush(projectId: string, repoOverride?: string): SmartShipPreview {
     const project = this.db.getProject(projectId);
-    const repoPath = path.resolve(
-      repoOverride && fs.existsSync(repoOverride)
-        ? repoOverride
-        : project?.primaryRepo || this.db.defaultRepoPath
-    );
+    const repoPath = path.resolve(repoOverride || project?.primaryRepo || this.db.defaultRepoPath);
 
-    const diff = this.git.getDiffSummary(repoPath);
+    if (!workspaceRoot(this.db, repoPath, true)) throw Error('Choose a registered repository.');
+    const diff = this.git.getDiffSummary(repoPath, 'main', true);
     const files: SmartShipFileCandidate[] = diff.files.map((f) => {
       const blockedReason = detectCredentialBlockReason(repoPath, f.path);
       return {
@@ -141,9 +141,11 @@ export class SmartShipService {
   }): Promise<{ ok: boolean; output: string; run: RunRecord }> {
     const preview = this.previewCommitAndPush(params.projectId, params.repoPath);
     const repoPath = preview.repoPath;
-    const safeFiles = params.files.filter(
-      (f) => !detectCredentialBlockReason(repoPath, f)
-    );
+    const allowed = new Set(preview.files.filter(f => !f.blockedReason).map(f => f.path));
+    const safeFiles = params.files.filter(f => allowed.has(f));
+    if (safeFiles.length !== params.files.length) throw Error('Review the selected files again.');
+    const staged = runGitSync(repoPath, ['diff', '--cached', '--name-only', '-z']);
+    if (staged.split('\0').some(f => f && !safeFiles.includes(f))) throw Error('Unstage unselected files first.');
 
     if (safeFiles.length === 0) {
       throw new Error('No safe files selected to commit.');
@@ -151,7 +153,7 @@ export class SmartShipService {
     const msg = params.commitMessage.trim() || preview.suggestedCommitMessage;
 
     const logs: string[] = [];
-    runGitSync(repoPath, ['add', '--', ...safeFiles]);
+    runGitSync(repoPath, ['--literal-pathspecs', 'add', '--', ...safeFiles]);
     logs.push(`$ git add -- ${safeFiles.join(' ')}`);
 
     const commitOut = runGitSync(repoPath, ['commit', '-m', msg]);
@@ -159,8 +161,8 @@ export class SmartShipService {
 
     if (params.push !== false) {
       const pushOut = await new Promise<string>((resolve, reject) => {
-        exec(
-          `git push -u origin ${preview.branch === 'HEAD' ? 'HEAD' : preview.branch}`,
+        execFile(
+          'git', ['push', '-u', '--', 'origin', preview.branch],
           { cwd: repoPath, timeout: 45_000 },
           (err, stdout, stderr) => {
             const combined = `${stdout}\n${stderr}`.trim();

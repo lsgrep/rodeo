@@ -1,6 +1,6 @@
 import { agentNames, type AgentDefaults } from '@rodeo/protocol';
 import { agyDesigner } from './agyDesigner.js';
-import { codexPreview } from './codexPreview.js';
+import { codexDesigner } from './designComparison.js';
 import { requestConfiguration } from './upgradePlanner.js';
 import type { Publish } from './upgradeStream.js';
 
@@ -15,7 +15,7 @@ export function previewAgent(settings: AgentDefaults, publish?: Publish) {
       case 'claude':
         return requestConfiguration(prompt, publish && report, options);
       case 'codex':
-        return codexPreview(options)(prompt, report);
+        return codexDesigner(options)(prompt, report);
       case 'agy':
         return agyDesigner(options)(prompt, report);
     }

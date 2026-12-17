@@ -1,11 +1,11 @@
 import { projectDefaults, projectIdForName } from '../services/projectRegistration.js';
-import { dataDirectory } from '../runtime/paths.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   compileRsiBlueprint,
+  type Goal,
   type LearnedRule,
   type Playbook,
   type Project,
@@ -16,7 +16,7 @@ import {
 
 const HOME = os.homedir();
 const USER_SEEDS_PATH =
-  process.env.RODEO_SEEDS_PATH || path.join(dataDirectory(), 'seeds.json');
+  process.env.RODEO_SEEDS_PATH || path.join(process.env.RODEO_DATA_DIR || path.join(HOME, '.rodeo'), 'seeds.json');
 
 export interface UserSeedsFile {
   workspaceRoots?: string[];
@@ -174,18 +174,84 @@ export function workspaceProject(directory: string): Project {
     id: projectIdForName(name),
     githubRemote: detectGithubRemoteSlug(primaryRepo),
     ciStatus: 'Not checked',
+    dataSources: [],
     shipCommands,
     createdAt: now,
     updatedAt: now,
   };
 }
 
-export function convertRsiLoopToRoutine(
+/**
+ * Converts an existing custom `RsiLoop` into a stateful v2 `Goal` + `Routine` pair
+ * without losing any user-authored blueprint instructions.
+ */
+export function convertRsiLoopToGoalAndRoutine(
   loop: RsiLoop,
   projectId: string
-): Routine {
+): { goal: Goal; routine: Routine } {
   const now = new Date().toISOString();
   const cleanTitle = loop.title.replace(/\s+RSI$/i, '').trim();
+  const lowerTitle = cleanTitle.toLowerCase();
+
+  let metricLabel = 'Primary Optimization Metric';
+  let baselineValue = 'Baseline';
+  let currentValue = 'Measuring';
+  let targetValue = 'Target';
+  let direction: 'higher' | 'lower' = 'higher';
+  let progressPct = 15;
+  let trendPoints = [15, 18];
+
+  if (lowerTitle.includes('turn reliability')) {
+    metricLabel = 'Failed + degraded turn rate';
+    baselineValue = '2.4%';
+    currentValue = '2.4%';
+    targetValue = '< 0.8%';
+    direction = 'lower';
+    progressPct = 12;
+    trendPoints = [24, 24];
+  } else if (lowerTitle.includes('useful-memory') || lowerTitle.includes('brain')) {
+    metricLabel = 'useful_memory_rate (BIP-0006 cited & non-dismissed)';
+    baselineValue = '50%';
+    currentValue = '50%';
+    targetValue = '68%';
+    direction = 'higher';
+    progressPct = 12;
+    trendPoints = [50, 50];
+  } else if (lowerTitle.includes('preference') || lowerTitle.includes('profile')) {
+    metricLabel = 'repeat_instruction_rate';
+    baselineValue = '4.5%';
+    currentValue = '4.5%';
+    targetValue = '< 1.5%';
+    direction = 'lower';
+    progressPct = 12;
+    trendPoints = [45, 45];
+  } else if (lowerTitle.includes('search demand') || lowerTitle.includes('content')) {
+    metricLabel = 'Non-brand Search Console clicks (28d)';
+    baselineValue = '1,140';
+    currentValue = '1,140';
+    targetValue = '2,500';
+    direction = 'higher';
+    progressPct = 12;
+    trendPoints = [1140, 1140];
+  } else if (lowerTitle.includes('wordsmith') || lowerTitle.includes('engagement')) {
+    metricLabel = 'Round completion rate (start → engaged)';
+    baselineValue = '62%';
+    currentValue = '62%';
+    targetValue = '74%';
+    direction = 'higher';
+    progressPct = 12;
+    trendPoints = [62, 62];
+  } else {
+    const firstBullet = loop.blueprint.objective
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.startsWith('- Primary:'));
+    if (firstBullet) {
+      metricLabel = firstBullet.replace(/^- Primary:\s*/i, '').slice(0, 80);
+    }
+  }
+
+  const goalId = `goal-${loop.id.replace(/^rsi-/, '')}`;
   const routineId = `rt-${loop.id.replace(/^rsi-/, '')}`;
 
   // Clean any legacy glab references in promotionGate
@@ -197,11 +263,37 @@ export function convertRsiLoopToRoutine(
     ),
   };
 
-  return {
+  const goal: Goal = {
+    id: goalId,
+    projectId,
+    title: cleanTitle,
+    brief: (loop.blueprint.objective || loop.description).split('\n')[0].trim(),
+    metricLabel,
+    baselineValue,
+    currentValue,
+    targetValue,
+    direction,
+    progressPct,
+    trendPoints,
+    checklist: [
+      { id: 'c1', text: 'Measure baseline & log first Run metric', done: loop.runCount > 0 },
+      { id: 'c2', text: 'Verify worktree fitness gates & open Draft PR', done: false },
+      { id: 'c3', text: 'Grade cohort delta on subsequent cycle', done: false },
+    ],
+    links: [],
+    status: 'active',
+    routineId,
+    ledger: [],
+    createdAt: loop.createdAt || now,
+    updatedAt: now,
+  };
+
+  const routine: Routine = {
     id: routineId,
     projectId,
+    goalId,
     title: `${cleanTitle} Cycle`,
-    description: loop.description || loop.blueprint.objective,
+    description: loop.description || goal.brief,
     triggerKind: 'manual',
     catchUpOnWake: true,
     shape: 'blueprint',
@@ -221,6 +313,8 @@ export function convertRsiLoopToRoutine(
     createdAt: loop.createdAt || now,
     updatedAt: now,
   };
+
+  return { goal, routine };
 }
 
 export function buildDefaultPlaybooks(fallbackRepo: string): Playbook[] {

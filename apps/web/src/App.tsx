@@ -1,10 +1,12 @@
-import { navigateSpa, shouldInterceptNavigation } from './routing';
+import type { GoalViews } from './goalViews';
+import { goalRoute, machineId, navigateSpa, shouldInterceptNavigation, workspacePage } from './routing';
 import { version as appVersion } from '../package.json';
+import { MachineStatus } from './components/MachineStatus';
 import { ThemeSwitcher } from './components/ThemeSwitcher';
 import { WorkspaceSearch, shortcutKey } from './components/WorkspaceSearch';
 import { DeleteItem } from './components/DeleteItem';
 import { ActionButton, Button } from './components/ui/button';
-import { LoadingScene, Orbit, RunActivity, RunWave, runActivity } from './components/ActivityMotion';
+import { LoadingScene, Orbit, WorkMark, RunActivity, RunWave, runActivity } from './components/ActivityMotion';
 import { UpgradeMentions } from './components/UpgradeMentions';
 import { useLaunchMentions } from './components/useLaunchMentions';
 import { usePastedAttachments } from './components/LaunchImages';
@@ -13,7 +15,8 @@ import { ProjectSuggestions } from './components/ProjectSuggestions';
 import { WorkItemsPage, workItemPrompt } from './components/WorkItemsPage';
 import { Input } from './components/ui/input';
 import { Picker, projectOptions, agentOptions, gateOptions, Segments, TickBox, workspaceOptions } from './components/Controls';
-import { agentNames, hasCronSchedule } from '@rodeo/protocol';
+import { agentNames, initialAgents, leadingSignal, workSignals } from '@rodeo/protocol';
+import { LaunchModelMenu, launchOptions } from './components/LaunchOptions';
 import { RoutineTrigger, routineStatus } from './components/RoutineTrigger';
 import { CheckReport } from './components/CheckReport';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -22,6 +25,7 @@ import { Gauge, PanelRight, ChevronDown } from 'lucide-react';
 import type {
   DashboardSnapshot,
   DefinitionRef,
+  Goal,
   InboxItem,
   WorkItem,
   LiveRunProgress,
@@ -36,7 +40,6 @@ import type {
   ShipCommand,
   SmartShipPreview,
   SoloSession,
-  Swarm,
 } from '@rodeo/protocol';
 import { api, wsHub } from './api';
 import {
@@ -50,7 +53,6 @@ import { SystemLogs } from './components/SystemLogs';
 import { SystemOverview } from './components/SystemOverview';
 import { SystemUpgrades } from './components/SystemUpgrades';
 import { DefinitionEditor, type EditorTarget } from './components/DefinitionEditor';
-import { HistoricalSearchView } from './components/HistoricalSearchView';
 import { PtyTerminal } from './components/PtyTerminal';
 import { PipelineWorkspace } from './components/PipelineWorkspace';
 import { PipelinesPage } from './components/PipelinesPage';
@@ -58,10 +60,14 @@ import { WorkspaceDiff } from './components/WorkspaceDiff';
 import { Transcript, type StepExpandMode } from './components/Transcript';
 import { formatMessageTimestamp, formatRelativeAndDate, formatRelativeOnly } from './utils/time';
 
-type ViewId = 'inbox' | 'gitlab' | 'jira' | 'pipelines' | 'routines' | 'runs' | 'checks' | 'search' | 'projects' | 'system' | 'upgrades' | 'logs';
+type ViewId = 'results' | 'problems' | 'inbox' | 'gitlab' | 'jira' | 'goals' | 'pipelines' | 'routines' | 'runs' | 'checks' | 'projects' | 'system' | 'upgrades' | 'logs';
 type StudioTab = 'transcript' | 'diff' | 'tui';
-const HASH_VIEWS: ViewId[] = ['gitlab', 'jira', 'pipelines', 'routines', 'runs', 'checks', 'search', 'projects', 'system', 'upgrades', 'logs'];
-function viewFromHash(hash: string): ViewId {
+const HASH_VIEWS: ViewId[] = ['gitlab', 'jira', 'pipelines', 'routines', 'runs', 'checks', 'projects', 'system', 'upgrades', 'logs'];
+function viewFromHash(hash: string, hasGoals: boolean): ViewId {
+  if (!hasGoals && /^#(goals|problems|actions|results)/.test(hash)) return 'inbox';
+  if (hash.startsWith('#results/')) return 'results';
+  if (/^#(problems|actions)\//.test(hash)) return 'problems';
+  if (/^#(goals|problems|actions|results)/.test(hash)) return 'goals';
   const name = hash.slice(1).split('/')[0] as ViewId;
   return HASH_VIEWS.includes(name) ? name : 'inbox';
 }
@@ -74,12 +80,14 @@ function pipelineIdFromHash(hash: string) {
   return id ? decodeURIComponent(id) : '';
 }
 
-export function App() {
+export function App({ goalViews }: { goalViews?: GoalViews }) {
+  const hasGoals = !!goalViews;
+  const device = machineId(location.hostname);
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   useEffect(() => {
-    document.title = 'Rodeo — Projects, Routines & Runs';
-  }, []);
-  const [view, setView] = useState<ViewId>(() => viewFromHash(location.hash));
+    document.title = hasGoals ? 'Rodeo — Projects, Goals, Routines & Runs' : 'Rodeo — Projects, Routines & Runs';
+  }, [hasGoals]);
+  const [view, setView] = useState<ViewId>(() => viewFromHash(location.hash, hasGoals));
   const [activeRunId, setActiveRunId] = useState<string>(() => runIdFromHash(location.hash));
   const [activePipelineId, setActivePipelineId] = useState<string>(() => pipelineIdFromHash(location.hash));
   const inSystem = view === 'system' || view === 'upgrades' || view === 'logs';
@@ -87,36 +95,50 @@ export function App() {
   useEffect(() => {
     if (inSystem && mainRef.current) mainRef.current.scrollTop = 0;
   }, [view, inSystem]);
+  const [goalPath, setGoalPath] = useState<string | undefined>(() => location.hash.split('#goals/')[1]);
+  const { goalId, section: goalSection, runId: engineRun, runView } = goalRoute(goalPath);
+  const [problemId, setProblemId] = useState<string | undefined>(() => location.hash.split(/^#(?:problems|actions|results)\//)[1]);
+  useEffect(() => {
+    if ((view === 'results' || view === 'goals') && mainRef.current) mainRef.current.scrollTop = 0;
+  }, [view, problemId, goalId]);
+  const activeAction = snapshot?.goalActions?.find(a=>a.id === problemId?.split('/')[0]);
+  const actionRoute = !!activeAction || (!snapshot && location.hash.startsWith('#actions/'));
   useEffect(() => {
     const navigate = () => {
-      const next = viewFromHash(location.hash);
+      const next = viewFromHash(location.hash, hasGoals);
       const runId = next === 'runs' && runIdFromHash(location.hash);
       if (runId) return openRunRef.current(runId);
       const pipeId = next === 'pipelines' && pipelineIdFromHash(location.hash);
       if (pipeId) setActivePipelineId(pipeId);
+      if (hasGoals && /^#(goals|problems|actions|results)/.test(location.hash)) {
+        setGoalPath(location.hash.split('#goals/')[1]);
+        setProblemId(location.hash.split(/^#(?:problems|actions|results)\//)[1]);
+        if (location.hash !== '#goals') setActiveProject('all');
+      }
       setView(next);
     };
     window.addEventListener('hashchange', navigate);
     return () => window.removeEventListener('hashchange', navigate);
-  }, []);
+  }, [hasGoals]);
   useEffect(() => {
-    const hash = view === 'pipelines' ? '#pipelines' + (activePipelineId ? '/' + encodeURIComponent(activePipelineId) : '')
+    const hash = view === 'results' ? '#results/'+problemId
+      : view === 'problems' ? (actionRoute ? '#actions' : '#problems') + (problemId ? '/' + problemId : '')
+      : view === 'goals' ? '#goals'+(goalPath?'/'+goalPath:'')
+      : view === 'pipelines' ? '#pipelines' + (activePipelineId ? '/' + encodeURIComponent(activePipelineId) : '')
       : view === 'runs' ? '#runs' + (activeRunId ? '/' + encodeURIComponent(activeRunId) : '')
       : view === 'inbox' ? '' : '#' + view;
     if (location.hash === hash) return;
     const url = location.pathname + location.search + hash;
     // A new view or a new run is a new history entry, so Back returns to it.
-    const page = (h: string) => (h.startsWith('#runs') || h.startsWith('#pipelines')) ? h : h.split('/')[0];
-    if (page(location.hash) !== page(hash)) window.history.pushState(null, '', url);
+    if (workspacePage(location.hash) !== workspacePage(hash)) window.history.pushState(null, '', url);
     else window.history.replaceState(null, '', url);
-  }, [view, activeRunId, activePipelineId]);
+  }, [view, problemId, goalPath, actionRoute, activeRunId, activePipelineId]);
   const [activeProject, setActiveProject] = useState<string>('all');
   const [snapshotFailed, setSnapshotFailed] = useState(false);
 
   // Studio / Active Run state
   const [activeDetail, setActiveDetail] = useState<
     | { kind: 'pipeline'; pipeline: Pipeline; run?: RunRecord }
-    | { kind: 'swarm'; swarm: Swarm; run?: RunRecord }
     | { kind: 'solo'; solo: SoloSession; run?: RunRecord }
     | null
   >(null);
@@ -144,6 +166,11 @@ export function App() {
   const qlMentions = useLaunchMentions(qlInput, qlProjectId);
   const [qlProvider, setQlProvider] = useState<ProviderId>();
   const defaultAgent = snapshot?.agentDefaults?.provider ?? 'claude';
+  const [qlAgentOptions, setQlAgentOptions] = useState<LaunchPreferences['agentOptions']>({});
+  const [agentModels, setAgentModels] = useState<Partial<Record<ProviderId, string[]>>>({});
+  const qlAgent = qlProvider ?? defaultAgent;
+  const qlDefaults = (snapshot?.agentDefaults ?? initialAgents)[qlAgent];
+  const qlOptions = launchOptions(qlAgent, qlDefaults, qlAgentOptions[qlAgent]);
   const [qlPipeline, setQlPipeline] = useState<boolean>(false);
   const [qlPipelinePattern, setQlPipelinePattern] = useState<PipelinePattern>('compare');
   const [qlWorktree, setQlWorktree] = useState<boolean>(false);
@@ -203,6 +230,8 @@ export function App() {
     try {
       const snap = await api.getSnapshot();
       if (sequence !== snapshotSequence.current) return;
+      // A newly built UI can be served while an older daemon finishes live investigations.
+      snap.workSignals ??= workSignals(snap.problems ?? [], snap.solos);
       setSnapshot(snap);
       setLiveProgressMap(previous => {
         const stopped = snap.solos.filter(s => s.status !== 'running' && previous[s.id]);
@@ -267,15 +296,7 @@ export function App() {
       } else if (msg.type === 'message.created') {
         setActiveDetail((prev) => {
           if (!prev || prev.kind === 'pipeline') return prev;
-          const curTarget = prev.kind === 'swarm' ? prev.swarm.id : prev.solo.id;
-          if (msg.targetId !== curTarget) return prev;
-          if (prev.kind === 'swarm') {
-            if (prev.swarm.messages.some((m) => m.id === msg.message.id)) return prev;
-            return {
-              ...prev,
-              swarm: { ...prev.swarm, messages: [...prev.swarm.messages, msg.message] },
-            };
-          }
+          if (msg.targetId !== prev.solo.id) return prev;
           const cur = prev.solo.messages || [];
           if (cur.some((m) => m.id === msg.message.id)) return prev;
           return {
@@ -286,21 +307,7 @@ export function App() {
       } else if (msg.type === 'message.delta') {
         setActiveDetail((prev) => {
           if (!prev || prev.kind === 'pipeline') return prev;
-          const curTarget = prev.kind === 'swarm' ? prev.swarm.id : prev.solo.id;
-          if (msg.targetId !== curTarget) return prev;
-          if (prev.kind === 'swarm') {
-            return {
-              ...prev,
-              swarm: {
-                ...prev.swarm,
-                messages: prev.swarm.messages.map((m) =>
-                  m.id === msg.messageId
-                    ? { ...m, text: (m.text === '…' ? '' : m.text) + msg.delta }
-                    : m
-                ),
-              },
-            };
-          }
+          if (msg.targetId !== prev.solo.id) return prev;
           return {
             ...prev,
             solo: {
@@ -326,9 +333,7 @@ export function App() {
         const curTarget =
           activeDetail?.kind === 'pipeline'
             ? activeDetail.pipeline.id
-            : activeDetail?.kind === 'swarm'
-              ? activeDetail.swarm.id
-              : activeDetail?.solo.id;
+            : activeDetail?.solo.id;
         const steps = lastDiskSyncStepRef.current;
         if (p.phase === 'done') delete steps[p.targetId];
         // Native replies replace the streaming placeholder. Fetch each new Codex
@@ -344,6 +349,7 @@ export function App() {
   }, [activeRunId, activeDetail, view, refreshSnapshot, loadRunDetail, pushToast, transcriptHighlight]);
 
   const projects = snapshot?.projects || [];
+  const goals = snapshot?.goals || [];
 
   // Restore the saved Quick Launch choices once, when the first snapshot arrives.
   const launchPreferencesLoaded = useRef(false);
@@ -356,7 +362,13 @@ export function App() {
     setQlPipeline(Boolean(saved.pipeline));
     setQlGate(saved.gateMode);
     setQlWorktree(saved.worktree);
+    setQlAgentOptions(saved.agentOptions);
   }, [snapshot, defaultAgent]);
+  useEffect(() => {
+    api.getAgentModels().then(setAgentModels).catch(() => {
+      /* The saved default model is still listed. */
+    });
+  }, []);
   useEffect(() => {
     // A provider that becomes the default no longer has a separate picker option.
     setQlProvider((current) => current === defaultAgent ? undefined : current);
@@ -368,12 +380,26 @@ export function App() {
       pipeline: qlPipeline,
       gateMode: qlGate,
       worktree: qlWorktree,
+      agentOptions: qlAgentOptions,
       ...change,
     };
     api.saveLaunchPreferences(next).catch((err: Error) => pushToast(`Could not save launch preferences: ${err.message}`));
   };
+  const inGoalDetail = view==='problems'||view==='results';
+  const parentGoal = activeAction?.goalId ?? (view==='results'?snapshot?.goalResults?.find(r=>r.actionId===problemId?.split('/')[0])?.goalId:undefined) ?? snapshot?.problems?.find(p=>p.id===problemId?.split('/')[0])?.goalId
+    ?? snapshot?.goalActions?.find(a=>a.plans.some(p=>p.id===problemId))?.goalId;
+  function openGoal(id?:string){
+    setGoalPath(id);
+    setView('goals');
+    if(mainRef.current)mainRef.current.scrollTop=0;
+  }
+  function openProblem(id?:string){
+    if(!id)return openGoal(parentGoal);
+    setProblemId(id);setView('problems');
+  }
   function changeProject(id:string){
     setActiveProject(id);
+    if(inGoalDetail||view==='goals')openGoal();
   }
   const routines = snapshot?.routines || [];
   const pipelines = snapshot?.pipelines || [];
@@ -390,6 +416,12 @@ export function App() {
     for (const p of projects) m.set(p.id, p);
     return m;
   }, [projects]);
+
+  const goalMap = useMemo(() => {
+    const m = new Map<string, Goal>();
+    for (const g of goals) m.set(g.id, g);
+    return m;
+  }, [goals]);
 
   const matchesActiveProject = useCallback(
     (projectId?: string) => {
@@ -455,12 +487,6 @@ export function App() {
     [routines, matchesActiveProject, routineFilter]
   );
 
-  const scheduledCount = routines.filter((r) => r.enabled && hasCronSchedule(r)).length;
-  const visibleChecks = savedChecks
-    .filter((s) => matchesActiveProject(s.projectId))
-    .sort((a, b) => Number(!!b.reportSources) - Number(!!a.reportSources));
-  const hasCheckRoutines = routines.some((r) => r.shape === 'saved_check' && matchesActiveProject(r.projectId));
-
   const filteredRuns = useMemo(() => {
     return runs.filter((r) => {
       if (!matchesActiveProject(r.projectId)) return false;
@@ -474,6 +500,14 @@ export function App() {
       return true;
     });
   }, [runs, matchesActiveProject, runOriginFilter, studioSearch]);
+
+  // The snapshot only carries the most recent runs; say so when the unfiltered list is truncated.
+  const runsTotal = snapshot?.runsTotal ?? runs.length;
+  const runsUnfiltered = activeProject === 'all' && runOriginFilter === 'all' && !studioSearch.trim();
+  const runsCountLabel =
+    runsUnfiltered && runsTotal > filteredRuns.length
+      ? `${filteredRuns.length} of ${runsTotal}`
+      : String(filteredRuns.length);
 
   const activeRunRecord = useMemo(() => {
     const matched =
@@ -659,6 +693,7 @@ export function App() {
         texts: qlImages.texts(),
         useWorktree: qlWorktree,
         gateMode: qlGate,
+        settings: qlOptions.model || qlOptions.effort ? qlOptions : undefined,
       });
       setQlInput('');
       qlImages.clear();
@@ -712,9 +747,7 @@ export function App() {
   const workspacePath =
     (activeDetail?.kind === 'pipeline'
       ? activeDetail.pipeline.promotedWorktreePath || activeDetail.pipeline.repoPath
-      : activeDetail?.kind === 'swarm'
-        ? activeDetail.swarm.worktreePath
-        : activeDetail?.solo.worktreePath ||
+      : activeDetail?.solo.worktreePath ||
           activeDetail?.solo.telemetry?.projectRootCwd ||
           activeDetail?.solo.cwd) ||
     activeRunRecord?.worktreePath ||
@@ -723,24 +756,22 @@ export function App() {
     activeRunRecord?.branchName ||
     (activeDetail?.kind === 'pipeline'
       ? activeDetail.pipeline.promotedBranchName || activeDetail.pipeline.baseBranch
-      : activeDetail?.kind === 'swarm'
-        ? activeDetail.swarm.branchName
-        : activeDetail?.solo.branchName);
+      : activeDetail?.solo.branchName);
 
   const activeSessionTargetId =
     activeDetail?.kind === 'pipeline'
       ? activeDetail.pipeline.id
-      : activeDetail?.kind === 'swarm'
-        ? activeDetail.swarm.id
-        : activeDetail?.solo.id || '';
+      : activeDetail?.solo.id || '';
   const phaseFor = (run: RunRecord, progress = liveProgressMap[run.sessionId || run.id]) =>
     runActivity(run, progress);
+  const goalsSignal = leadingSignal(Object.values(snapshot?.workSignals ?? {}));
   const hasActiveRun = runs.some((run) => phaseFor(run));
   const hasActivePipeline = pipelines.some((p) => p.status === 'running');
   const pipelinesAtGateCount = pipelines.filter((p) =>
     ['draft', 'paused_at_gate', 'awaiting_pick'].includes(p.status)
   ).length;
   const liveProgress = activeSessionTargetId ? liveProgressMap[activeSessionTargetId] : undefined;
+  const mergeRequestNumber = /\/merge_requests\/(\d+)/.exec(activeRunRecord?.prUrl ?? '')?.[1];
   const activePhase = activeRunRecord ? phaseFor(activeRunRecord, liveProgress) : '';
 
   // Reconcile on return from a sleeping tab and during quiet, long-running commands.
@@ -766,9 +797,7 @@ export function App() {
   const transcriptRows =
     activeDetail?.kind === 'solo'
       ? activeDetail.solo.messages
-      : activeDetail?.kind === 'swarm'
-        ? activeDetail.swarm.messages
-        : undefined;
+      : undefined;
   const totalTurns = activeDetail?.kind === 'solo' ? activeDetail.solo.telemetry?.totalTurns : undefined;
   const jumpToLatest = () => {
     const body = studioBodyRef.current;
@@ -800,11 +829,12 @@ export function App() {
         <div>
           <div className="brand-v2">
             <a
-              href="/"
+              href={device ? 'https://rdo.run/dashboard' : '/'}
+              target={device ? '_top' : undefined}
               className="brand-left brand-home-link"
-              title="Back to Rodeo Home"
+              title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
               onClick={(e) => {
-                if (!shouldInterceptNavigation(e)) return;
+                if (device || !shouldInterceptNavigation(e)) return;
                 e.preventDefault();
                 navigateSpa('/');
               }}
@@ -819,22 +849,24 @@ export function App() {
           {(
             [
               ['inbox', 'inbox', 'Inbox', inbox.length, inbox.length > 0],
+              ...(hasGoals ? [['goals', 'goal', 'Goals', goals.length, false] as const] : []),
               ['pipelines', 'branch', 'Pipelines', pipelines.length, pipelinesAtGateCount > 0],
               ['routines', 'routine', 'Routines', routines.length, false],
-              ['runs', 'run', 'Runs', snapshot?.runsTotal ?? runs.length, false],
+              ['runs', 'run', 'Runs', runsTotal, false],
             ] as const
           ).map(([id, ico, label, count, urgent]) => (
             <Fragment key={id}>
             <button
-              className={`nav-item ${view === id ? 'active' : ''}`}
+              className={`nav-item ${view === id || (id==='goals' && inGoalDetail) ? 'active' : ''}`}
               aria-current={view === id ? 'page' : undefined}
               aria-keyshortcuts={id === 'inbox' ? 'Meta+P Control+P' : undefined}
               title={id === 'inbox' ? `Inbox (${shortcutKey('P')})` : undefined}
-              onClick={() => setView(id)}
+              onClick={() => id==='goals'?openGoal():setView(id)}
             >
               <span className="nav-left">
                 <RodeoIcon name={ico} size={16} className="nav-icon" />
                 <span>{label}</span>
+                {id === 'goals' && goalsSignal && view !== 'goals' && !inGoalDetail && <WorkMark signal={goalsSignal} />}
                 {id === 'pipelines' && view !== 'pipelines' && hasActivePipeline && (
                   <span className="run-activity" role="img" aria-label="Pipeline in progress"><RunWave /></span>
                 )}
@@ -851,6 +883,9 @@ export function App() {
                 </span>
               )}
             </button>
+            {id==='goals' && goalViews && snapshot && (view==='goals'||inGoalDetail) &&
+              <goalViews.Tree snapshot={snapshot} project={activeProject} goalId={inGoalDetail?parentGoal:goalId} resultAction={view==='results'?problemId?.split('/')[0]:undefined}
+                selected={view==='problems'?problemId?.split('/')[0]:undefined} openProblem={openProblem} openGoal={openGoal}/>}
             </Fragment>
           ))}
 
@@ -878,7 +913,6 @@ export function App() {
           {(
             [
               ['checks', 'check', 'Saved Checks', savedChecks.length],
-              ['search', 'search', 'History', snapshot?.solos.length || 0],
               ['projects', 'project', 'Projects & Rules', projects.length],
             ] as const
           ).map(([id, ico, label, count]) => (
@@ -930,10 +964,13 @@ export function App() {
 
         <div className="sidebar-footer">
           <div className="daemon-row">
-            <span>Rodeo Core</span>
+            <span className="live-dot" />
+            <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
             <span className="version-chip" title={appVersion}>v{appVersion.replace(/\.0$/, "")}</span>
           </div>
-          {snapshot && <span>{scheduledCount} enabled {scheduledCount === 1 ? 'schedule' : 'schedules'}</span>}
+          <a href={`https://github.com/lsgrep/rodeo/tree/v${appVersion}`} target="_blank" rel="noreferrer">
+            Source code · AGPL-3.0
+          </a>
         </div>
       </aside>
 
@@ -961,6 +998,8 @@ export function App() {
                 return;
               }
               if (project) setActiveProject(project);
+              if (page === 'problems' || page === 'results') setProblemId(id);
+              if (page === 'goals') setGoalPath(id);
               if (page === 'routines') setRoutineFilter('all');
               if (!inSystem && !id) {
                 setUpgradePrompt('');
@@ -980,6 +1019,7 @@ export function App() {
             }}
           />
         )}
+        <MachineStatus device={device} />
       </header>
 
       {/* ROW 3: MAIN CONTENT */}
@@ -1020,6 +1060,16 @@ export function App() {
           />
           </div>
         )}
+        {goalViews && (view === 'goals' || view === 'problems' || view === 'results') && (
+          <goalViews.Page
+            view={view} snapshot={snapshot} project={activeProject} goalId={goalId} problemId={problemId}
+            engineRun={engineRun} runView={runView} goalSection={goalSection}
+            onGoalSection={section => setGoalPath(section ? goalId + '/' + section : goalId)}
+            openProblem={openProblem} openGoal={openGoal} refresh={refreshSnapshot}
+            projectFilter={projectFilter} createGoal={() => setEditor({ kind: 'goal' })}
+            editGoal={id => openUpgrades({ kind: 'goal', id })} openRun={openRunInStudio} progress={liveProgressMap}
+          />
+        )}
         {/* ==================== VIEW 1: INBOX & COMMAND COMPOSER ==================== */}
         {view === 'inbox' && (
           <div className="view-container inbox-home">
@@ -1031,7 +1081,7 @@ export function App() {
                   <span>Waiting on You ({filteredInbox.length})</span>
                 </div>
                 <span className="section-hint">
-                  Verified CI patches, plan gates & check anomalies
+                  Verified CI patches, plan gates, Goal scorecards & check anomalies
                 </span>
               </div>
 
@@ -1051,6 +1101,8 @@ export function App() {
                         ? { cls: 'tile-ci', ico: 'ci' as IconName }
                         : item.kind === 'plan_approval'
                           ? { cls: 'tile-approval', ico: 'pauseGate' as IconName }
+                          : item.kind === 'goal_scorecard'
+                            ? { cls: 'tile-goal', ico: 'goal' as IconName }
                             : { cls: 'tile-check', ico: 'check' as IconName };
                     return (
                       <div className="inbox-item" key={item.id}>
@@ -1162,6 +1214,20 @@ export function App() {
                   composer={{
                     message: qlMentions.message,
                     onPaste: qlImages.onPaste,
+                    accessory: (
+                      <LaunchModelMenu
+                        provider={qlAgent}
+                        defaults={qlDefaults}
+                        models={agentModels[qlAgent] ?? []}
+                        value={qlOptions}
+                        disabled={launching}
+                        onChange={(next) => {
+                          const agentOptions = { ...qlAgentOptions, [qlAgent]: next };
+                          setQlAgentOptions(agentOptions);
+                          saveLaunchPreferences({ agentOptions });
+                        }}
+                      />
+                    ),
                   }}
                 />
                 {qlMentions.unresolved && !qlMentions.message && (
@@ -1272,6 +1338,7 @@ export function App() {
             >
               {runs.filter((r) => runOriginFilter === 'all' || (runOriginFilter === 'discovered') === (r.origin === 'discovered_cli')).slice(0, 18).map((r) => {
                 const proj = projectMap.get(r.projectId);
+                const goal = r.goalId ? goalMap.get(r.goalId) : undefined;
                 const phase = phaseFor(r);
                 return (
                   <div
@@ -1334,6 +1401,13 @@ export function App() {
                           </>
                         )}
                       </span>
+                      {goal ? (
+                        <span className="tag-soft tag-goal">
+                          <RodeoIcon name="goal" size={12} /> {goal.title}
+                        </span>
+                      ) : (
+                        <span>One-off</span>
+                      )}
                     </div>
                   </div>
                 );
@@ -1403,13 +1477,9 @@ export function App() {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {snapshot && !filteredRoutines.length && (
-                <p className="card page-sub">
-                  {routines.length ? 'No routines match these filters.' : 'Choose New Routine to save a task or set a schedule.'}
-                </p>
-              )}
               {filteredRoutines.map((rt) => {
                 const proj = projectMap.get(rt.projectId);
+                const goal = rt.goalId ? goalMap.get(rt.goalId) : undefined;
                 const isExpanded = expandedRoutineId === rt.id;
                 const status = routineStatus(rt);
 
@@ -1452,6 +1522,11 @@ export function App() {
                             }}
                           />
                           <span className="tag-soft">{rt.shape}</span>
+                          {goal && (
+                            <span className="tag-soft tag-goal">
+                              <RodeoIcon name="goal" size={12} /> {goal.title}
+                            </span>
+                          )}
                         </div>
                         <div className="card-title">{rt.title}</div>
                         <div className="card-desc">{rt.description}</div>
@@ -1497,7 +1572,7 @@ export function App() {
                             const res = await api.invokeRoutine(rt.id);
                             await refreshSnapshot();
                             pushToast(`Invoked "${rt.title}"`);
-                            const nextId = res.run?.id || res.solo?.id || res.swarm?.id;
+                            const nextId = res.run?.id || res.solo?.id;
                             if (nextId) openRunInStudio(nextId);
                           }}
                         >
@@ -1583,7 +1658,7 @@ export function App() {
               <div className="studio-list">
                 <div className="run-search">
                   <div className="run-list-head">
-                    <h2>Runs <span>{filteredRuns.length}</span></h2>
+                    <h2>Runs <span>{runsCountLabel}</span></h2>
                     {shipMenu}
                   </div>
                   {projectFilter}
@@ -1645,6 +1720,12 @@ export function App() {
                             <RodeoIcon name="branch" size={12} />{' '}
                             {workspaceBranch || 'Local'}
                           </span>
+                          {activeRunRecord.goalId && goalMap.get(activeRunRecord.goalId) && (
+                            <span className="run-goal">
+                              <RodeoIcon name="goal" size={12} />{' '}
+                              {goalMap.get(activeRunRecord.goalId)!.title}
+                            </span>
+                          )}
                         </div>
                         <h2 title={activeRunRecord.title}>{activeRunRecord.title}</h2>
                       </div>
@@ -1686,52 +1767,6 @@ export function App() {
                           ]}
                         />
 
-                        {activeRunRecord.prUrl && (
-                          <a className="run-mr-link" href={activeRunRecord.prUrl} target="_blank" rel="noreferrer"
-                            title={activeRunRecord.prUrl}>
-                            <RodeoIcon name="branch" size={13} />
-                            {/merge_requests\/(\d+)/.exec(activeRunRecord.prUrl)?.[1] ? 'MR !' + /merge_requests\/(\d+)/.exec(activeRunRecord.prUrl)![1] : 'PR'} ↗
-                          </a>
-                        )}
-                        {snapshot.workQueue?.items.some((item) => item.reviewRuns?.some((run) => run.runId === activeRunRecord.id)) && (
-                          <ActionButton
-                            variant="outline" size="sm"
-                            disabled={['running', 'collaborating'].includes(activeRunRecord.status)}
-                            title={['running', 'collaborating'].includes(activeRunRecord.status)
-                              ? 'Wait for the current pass to finish'
-                              : 'Review the merge request again in this session, with the current instructions'}
-                            busyLabel="Starting…"
-                            onFailure={pushToast}
-                            action={async () => {
-                              await api.reviewMergeRequest({ runId: activeRunRecord.id });
-                              pushToast('Reviewing the merge request again in this session');
-                            }}
-                          >
-                            <RodeoIcon name="refresh" size={13} /> Review again
-                          </ActionButton>
-                        )}
-                        {activeRunRecord.sessionKind === 'solo' && (
-                          <ActionButton
-                            variant="outline"
-                            size="sm"
-                            title="Ask Rodeo to re-plan this request as a multi-agent Pipeline (stops at Approve Gate first)"
-                            busyLabel="Planning…"
-                            onFailure={pushToast}
-                            action={async () => {
-                              const drafted = await api.createPipelineDraft({
-                                projectId: activeRunRecord.projectId,
-                                title: activeRunRecord.title,
-                                objective: activeRunRecord.instruction,
-                                repoPath: activeRunRecord.repoPath,
-                              });
-                              await refreshSnapshot();
-                              openRunInStudio(drafted.run.id, 'transcript');
-                              pushToast('Drafted Pipeline plan — approve the gate to launch');
-                            }}
-                          >
-                            <RodeoIcon name="routine" size={13} /> Re-plan as Pipeline
-                          </ActionButton>
-                        )}
                         <Button
                           variant="ghost" size="sm"
                           aria-expanded={showRunDetails}
@@ -1740,25 +1775,6 @@ export function App() {
                         >
                           <PanelRight size={14} /> Details
                         </Button>
-                        {!!projectMap.get(activeRunRecord.projectId)?.shipCommands.length && (
-                          <Button
-                            variant="ship" size="sm"
-                            onClick={() => {
-                              const p = projectMap.get(activeRunRecord.projectId)!;
-                              const cmd = p.shipCommands[0];
-                              if (cmd) {
-                                void openShipModal(
-                                  p,
-                                  cmd,
-                                  undefined,
-                                  activeRunRecord.worktreePath || activeRunRecord.repoPath
-                                );
-                              }
-                            }}
-                          >
-                            <RodeoIcon name="ship" size={13} /> Ship
-                          </Button>
-                        )}
                       </div>
                     </div>
 
@@ -1776,9 +1792,7 @@ export function App() {
                             base={
                               activeDetail?.kind === 'pipeline'
                                 ? activeDetail.pipeline.baseCommit || activeDetail.pipeline.baseBranch
-                                : activeDetail?.kind === 'swarm'
-                                  ? activeDetail.swarm.baseBranch
-                                  : 'main'
+                                : 'main'
                             }
                             updatedAt={activeRunRecord.updatedAt}
                           />
@@ -1799,9 +1813,7 @@ export function App() {
                                   ? `${activeRunRecord.provider} --resume ${
                                       activeDetail.kind === 'solo'
                                         ? activeDetail.solo.nativeId || activeDetail.solo.id
-                                        : activeDetail.kind === 'pipeline'
-                                          ? activeDetail.pipeline.id
-                                          : activeDetail.swarm.id
+                                        : activeDetail.pipeline.id
                                     }`
                                   : `zsh (${activeRunRecord.worktreePath || activeRunRecord.repoPath})`}
                               </span>
@@ -1839,9 +1851,7 @@ export function App() {
                             cwd={
                               activeDetail.kind === 'solo'
                                 ? activeDetail.solo.worktreePath || activeDetail.solo.cwd
-                                : activeDetail.kind === 'pipeline'
-                                  ? activeDetail.pipeline.promotedWorktreePath || activeDetail.pipeline.repoPath
-                                  : activeDetail.swarm.worktreePath
+                                : activeDetail.pipeline.promotedWorktreePath || activeDetail.pipeline.repoPath
                             }
                             nativeSessionId={
                               ptyMode === 'agent' && activeDetail.kind === 'solo'
@@ -1902,7 +1912,7 @@ export function App() {
                           {activeDetail ? (
                             <Transcript
                               key={JSON.stringify([activeRunId, stepExpandMode, transcriptHighlight])}
-                              messages={activeDetail.kind === 'swarm' ? activeDetail.swarm.messages : activeDetail.solo.messages || []}
+                              messages={activeDetail.solo.messages || []}
                               highlight={transcriptHighlight}
                               mode={stepExpandMode}
                               live={liveProgress}
@@ -1931,7 +1941,7 @@ export function App() {
                         <RunComposer
                           key={activeRunId}
                           targetId={activeSessionTargetId}
-                          swarm={activeDetail?.kind === 'swarm'}
+                          projectId={activeRunRecord.projectId}
                           onCancel={activeDetail?.kind === 'solo' && activeDetail.solo.status === 'running'
                             ? async () => {
                                 await api.stopSolo(activeDetail.solo.id);
@@ -1949,12 +1959,68 @@ export function App() {
                 )}
               </div>
 
-              {/* RIGHT PANE: RUN METADATA & ZERO-AI SHIP */}
+              {/* RIGHT PANE: RUN METADATA, GOAL LINK & ZERO-AI SHIP */}
               {activeRunRecord && showRunDetails && (
                 <div className="studio-right" id="run-details">
                   <Button variant="ghost" size="sm" className="details-close" onClick={() => setShowRunDetails(false)}>
                     <RodeoIcon name="close" size={14}/> Close details
                   </Button>
+                  {snapshot.workQueue?.items.some((item) => item.reviewRuns?.some((run) => run.runId === activeRunRecord.id)) && (
+                    <ActionButton
+                      variant="outline" size="sm"
+                      disabled={['running', 'collaborating'].includes(activeRunRecord.status)}
+                      title={['running', 'collaborating'].includes(activeRunRecord.status)
+                        ? 'Wait for the current pass to finish'
+                        : 'Review the merge request again in this session, with the current instructions'}
+                      busyLabel="Starting…"
+                      onFailure={pushToast}
+                      action={async () => {
+                        await api.reviewMergeRequest({ runId: activeRunRecord.id });
+                        pushToast('Reviewing the merge request again in this session');
+                      }}
+                    >
+                      <RodeoIcon name="refresh" size={13} /> Review again
+                    </ActionButton>
+                  )}
+                  {activeRunRecord.sessionKind === 'solo' && (
+                    <ActionButton
+                      variant="outline"
+                      size="sm"
+                      title="Ask Rodeo to re-plan this request as a multi-agent Pipeline (stops at Approve Gate first)"
+                      busyLabel="Planning…"
+                      onFailure={pushToast}
+                      action={async () => {
+                        const drafted = await api.createPipelineDraft({
+                          projectId: activeRunRecord.projectId,
+                          goalId: activeRunRecord.goalId,
+                          title: activeRunRecord.title,
+                          objective: activeRunRecord.instruction,
+                          repoPath: activeRunRecord.repoPath,
+                        });
+                        await refreshSnapshot();
+                        openRunInStudio(drafted.run.id, 'transcript');
+                        pushToast('Drafted Pipeline plan — approve the gate to launch');
+                      }}
+                    >
+                      <RodeoIcon name="routine" size={13} /> Re-plan as Pipeline
+                    </ActionButton>
+                  )}
+                  {activeRunRecord.sessionKind === 'solo' && (
+                    <Button
+                      variant="outline" size="sm"
+                      title="Save this request as a reusable Routine"
+                      onClick={() => setEditor({
+                        kind: 'routine',
+                        seed: {
+                          title: activeRunRecord.title,
+                          prompt: activeRunRecord.instruction || activeRunRecord.title,
+                          repoPath: activeRunRecord.repoPath,
+                        },
+                      })}
+                    >
+                      <RodeoIcon name="routine" size={13} /> Save as Routine
+                    </Button>
+                  )}
                   <div className="card">
                     <div
                       style={{
@@ -1990,23 +2056,32 @@ export function App() {
                       </div>
                       {activeRunRecord.prUrl && (
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span style={{ color: 'var(--text-muted)' }}>PR</span>
+                          <span style={{ color: 'var(--text-muted)' }}>Code review</span>
                           <a
-                            href={activeRunRecord.prUrl}
+                            href={/^https?:\/\//i.test(activeRunRecord.prUrl) ? activeRunRecord.prUrl : undefined}
                             target="_blank"
                             rel="noreferrer"
                             className="md-link mono"
                             style={{ fontSize: 11 }}
                           >
-                            Open PR
+                            {mergeRequestNumber ? 'Open MR !' + mergeRequestNumber : 'Open PR'}
                           </a>
                         </div>
                       )}
                     </div>
 
+                    {goalViews && (
+                      <goalViews.Metrics key={activeRunRecord.id + '-' + activeRunRecord.goalId}
+                        runId={activeRunRecord.id} goal={goalMap.get(activeRunRecord.goalId || '')}
+                        refresh={refreshSnapshot} toast={pushToast} />
+                    )}
                   </div>
 
-                  {projectMap.get(activeRunRecord.projectId) && (
+                  {goalViews && (
+                    <goalViews.Link run={activeRunRecord} goals={goals} refresh={refreshSnapshot} toast={pushToast} />
+                  )}
+
+                  {!!projectMap.get(activeRunRecord.projectId)?.shipCommands.length && (
                     <div className="card">
                       <div
                         style={{
@@ -2082,7 +2157,7 @@ export function App() {
               </div>
               <div className="upgrade-buttons">
                 {projectFilter}
-                <Button variant="outline" busyLabel={runningCheck === 'all' && 'Running…'} disabled={!!runningCheck || (!visibleChecks.length && !hasCheckRoutines)} onClick={()=>void runChecks()}>
+                <Button variant="outline" busyLabel={runningCheck === 'all' && 'Running…'} disabled={!!runningCheck} onClick={()=>void runChecks()}>
                   <RodeoIcon name="routine" size={14} /> Run Project Checks
                 </Button>
                 <Button variant="default" onClick={()=>openUpgrades(activeProject==='all'?undefined:{kind:'project',id:activeProject},'Add a saved check ')}>
@@ -2092,14 +2167,10 @@ export function App() {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {snapshot && !visibleChecks.length && (
-                <p className="card page-sub">
-                  {hasCheckRoutines
-                    ? 'Run Project Checks to collect the first results.'
-                    : 'Choose New Check to track a command or product report.'}
-                </p>
-              )}
-              {visibleChecks.map((series) => {
+              {savedChecks
+                .filter((s) => matchesActiveProject(s.projectId))
+                .sort((a,b) => Number(!!b.reportSources) - Number(!!a.reportSources))
+                .map((series) => {
                   const proj = projectMap.get(series.projectId);
                   const linked = routines.find((r) => r.id === series.routineId && r.projectId === series.projectId && r.shape === 'saved_check');
                   return (
@@ -2151,12 +2222,12 @@ export function App() {
                         {series.reportSources && <CheckReport key={series.reportView || 'default'} series={series}/>}
                         {!!series.setupNeeded?.length && <details className="report-setup">
                           <summary>Set up {series.setupNeeded.join(', ')} for {series.projectId}</summary>
-                          <p>Add these project settings to <code>~/.rodeo-core/reporting.json</code>. Fill in your connection details and keep existing projects in the file.</p>
+                          <p>Add these project settings to <code>reporting.json</code> in your data directory (<code>~/.rodeo-core</code> for the packaged CLI, <code>~/.rodeo</code> for source builds, or <code>RODEO_DATA_DIR</code> if set). Replace the example values and keep other projects in the same file.</p>
                           <pre>{JSON.stringify({[series.projectId]:{
-                            pgService:series.reportSources?.includes('supabase')?'<PostgreSQL service>':undefined,
-                            chatEvent:series.reportSources?.includes('chatSessions')?'<event name>':undefined,
-                            ga4Property:series.reportSources?.some(s=>s==='ga4'||s==='chatSessions')?'<GA4 property ID>':undefined,
-                            searchSite:series.reportSources?.includes('searchConsole')?'<Search Console property>':undefined
+                            pgService:series.reportSources?.includes('supabase')?'read-only-service-name':undefined,
+                            chatEvent:series.reportSources?.includes('chatSessions')?'chat_message_sent':undefined,
+                            ga4Property:series.reportSources?.some(s=>s==='ga4'||s==='chatSessions')?'123456789':undefined,
+                            searchSite:series.reportSources?.includes('searchConsole')?'sc-domain:example.com':undefined
                           }},null,2)}</pre>
                           <p>Rodeo uses local Google MCP servers when available. You can also use psql services and gcloud. Keep passwords and tokens out of this file.</p>
                         </details>}
@@ -2203,26 +2274,6 @@ export function App() {
                   );
                 })}
             </div>
-          </div>
-        )}
-
-        {/* ==================== VIEW 6: HISTORY SEARCH ==================== */}
-        {view === 'search' && (
-          <div className="view-container">
-            <div className="page-filter-row">{projectFilter}</div>
-            <HistoricalSearchView
-              activeProjectFilter={
-                activeProject !== 'all'
-                  ? projectMap.get(activeProject)?.name.toLowerCase() || ''
-                  : ''
-              }
-              onOpenTranscript={(hit, kw) => openRunInStudio(hit.id, 'transcript', kw)}
-              onResumePty={(hit) => openRunInStudio(hit.id, 'tui')}
-              onPromoteToRoutine={(hit) => {
-                setEditor({ kind: 'routine', hit });
-              }}
-              onToast={pushToast}
-            />
           </div>
         )}
 
@@ -2406,9 +2457,6 @@ export function App() {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {snapshot && !rules.length && (
-                <p className="card page-sub">Choose New Shared Rule to add instructions for your agents.</p>
-              )}
               {rules.map((r) => (
                 <div className="card" key={r.id}>
                   <div className="card-top">
@@ -2648,12 +2696,14 @@ export function App() {
         <DefinitionEditor
           target={editor}
           projects={projects}
+          goals={goals}
           defaultProject={selectedShipProject}
           defaultAgent={defaultAgent}
           onClose={() => setEditor(null)}
-          onSaved={(projectId) => {
+          onSaved={(projectId, newGoalId) => {
             setEditor(null);
             if (projectId && !matchesActiveProject(projectId)) setActiveProject(projectId);
+            if (editor.kind === 'goal') openGoal(newGoalId);
             if (editor.kind === 'routine') {
               setRoutineFilter('all');
               setView('routines');

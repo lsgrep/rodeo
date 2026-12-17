@@ -19,7 +19,7 @@ type Stored = {
 };
 
 export type GlabRunner = (host: string, args: string[]) => Promise<unknown>;
-export type HttpFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) =>
+export type HttpFetch = (url: string, init: { redirect?: 'error'; method: string; headers: Record<string, string>; body?: string }) =>
   Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 export const defaultIntegrations: Stored = {
@@ -150,6 +150,9 @@ export function findLocalRepo(projectPath: string, repos: string[]) {
 
 export function reviewPrompt(item: WorkItem, repo?: string, settings: MrReviewSettings = initialMrReview) {
   const { host, iid, projectPath: project, sourceBranch: source, targetBranch: target } = item.mr!;
+  if (![host, project, source, target, String(iid)].every(value => /^[a-zA-Z0-9_][a-zA-Z0-9_./:-]*$/.test(value))) {
+    throw Error('Review requires safe repository and branch names.');
+  }
   const glab = `GITLAB_HOST=${host} glab mr`;
   const activeChecks = settings.checks.filter(check => check.enabled);
   const checks = (activeChecks.length ? activeChecks : initialMrReview.checks).map(
@@ -235,9 +238,14 @@ export class Integrations {
     if (id === 'gitlab') {
       s.gitlab = { enabled, host: normalizeHost(text('host', s.gitlab.host)) || defaultIntegrations.gitlab.host };
     } else {
+      const site = normalizeHost(text('site', s.jira.site)).toLowerCase();
+      if (site && !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(site))
+        throw Object.assign(Error('Enter a valid Jira hostname.'), { statusCode: 400 });
+      if (site !== s.jira.site && this.token() && body.clearToken !== true && !(typeof body.token === 'string' && body.token.trim()))
+        throw Object.assign(Error('Clear the saved token or enter a new token for this Jira site.'), { statusCode: 400 });
       s.jira = {
         enabled,
-        site: normalizeHost(text('site', s.jira.site)),
+        site,
         email: text('email', s.jira.email),
         jql: text('jql', s.jira.jql) || defaultJiraJql,
       };
@@ -256,6 +264,7 @@ export class Integrations {
   private jira(apiPath: string, body?: unknown) {
     const { site, email } = this.stored().jira;
     return this.http(`https://${site}${apiPath}`, {
+      redirect: 'error',
       method: body ? 'POST' : 'GET',
       headers: {
         Accept: 'application/json',

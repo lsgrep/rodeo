@@ -41,12 +41,37 @@ export async function runStructuredCli(options: {
         signal: options.signal,
       });
     let timedOut = false;
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
-      if (vm) vm.cancel();
-      else child.kill();
+      if (vm) {
+        vm.cancel();
+      } else {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // already exited
+        }
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null) {
+              try { child.kill('SIGKILL'); } catch { /* already exited */ }
+            }
+          }, 5000);
+          killTimer.unref();
+        }
+      }
+    };
+    const cleanup = () => {
+      if (vm) options.signal?.removeEventListener('abort', onAbort);
+      clearTimeout(timeout);
+      if (killTimer) clearTimeout(killTimer);
     };
     const onAbort = () => stop();
-    if (vm) options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (vm) {
+      if (options.signal?.aborted) stop();
+      else options.signal?.addEventListener('abort', onAbort, { once: true });
+    }
     const timeout = options.timeout
       ? setTimeout(() => {
           timedOut = true;
@@ -57,9 +82,12 @@ export async function runStructuredCli(options: {
     child.on('error', (error: NodeJS.ErrnoException) => {
       failure = error.code ?? 'unknown';
     });
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     child.on('close', async (code, signal) => {
-      if (vm) options.signal?.removeEventListener('abort', onAbort);
-      clearTimeout(timeout);
+      cleanup();
+      rl.close();
+      if (settled) return;
+      settled = true;
       try {
         await vm?.finished;
       } catch (error) {
@@ -74,12 +102,17 @@ export async function runStructuredCli(options: {
       });
     });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => options.diagnostic?.(chunk));
-    createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (line) => {
+    rl.on('line', (line) => {
       try {
         options.line(line);
       } catch (err) {
-        stop();
-        reject(err);
+        if (!settled) {
+          settled = true;
+          cleanup();
+          rl.close();
+          stop();
+          reject(err);
+        }
       }
     });
     child.stdin.on('error', () => {}).end(options.input);

@@ -32,8 +32,13 @@ type AddReference = (
   parent?: string
 ) => void;
 
+export interface ReferenceSource {
+  projectDetails?(projectId: string): Record<string, unknown>;
+  addReferences(add: AddReference): void;
+}
+
 // Only labels go to the picker. Resolve data again on submission using the original IDs.
-export function launchReferences(db: RodeoDb) {
+export function launchReferences(db: RodeoDb, source?: ReferenceSource) {
   const entries: Entry[] = [];
   const projects = db.listProjects(false);
   const names = new Map(projects.map((p) => [p.id, p.name]));
@@ -62,11 +67,13 @@ export function launchReferences(db: RodeoDb) {
         primaryRepo: p.primaryRepo,
         repos: p.repos,
         ciStatus: p.ciStatus,
+        ...source?.projectDetails?.(p.id),
       }),
       p.id
     );
     for (const repo of p.repos) add('repo', p.id + '/' + repo, basename(repo), () => ({ repo }), p.id);
   }
+  source?.addReferences(add);
   for (const r of db.listRoutines())
     add(
       'routine',

@@ -105,12 +105,21 @@ export function withImagePaths(instruction: string, imagePaths: string[] = []) {
   return instruction + '\n\n' + launchPromptBlocks.images + imagePaths.join('\n');
 }
 
-export function prepareFollowUp(home: string, body: { text?: string; images?: unknown; texts?: unknown }) {
+// Mentions resolve like a launch. The catalog is only loaded when the message selected some.
+export function prepareFollowUp(
+  home: string,
+  body: { text?: string; images?: unknown; texts?: unknown; mentions?: unknown },
+  catalog: () => ReturnType<typeof launchReferences> = () => []
+) {
   const text = typeof body?.text === 'string' ? body.text.trim() : '';
+  const request = text.replace(/@\[[^[\]\n]*\]/g, '').trim();
   const pasted = Array.isArray(body?.texts) && body.texts.length > 0;
-  if (!text && !pasted && !(Array.isArray(body?.images) && body.images.length)) {
+  if (!request && !pasted && !(Array.isArray(body?.images) && body.images.length)) {
     invalid('Add a message or paste an image.');
   }
   const fallback = pasted ? 'Use the pasted text below.' : 'Describe the attached images.';
-  return prepareLaunch(home, text || fallback, body.images, body.texts);
+  const references = body.mentions != null || text.includes('@[')
+    ? { mentions: body.mentions, entries: body.mentions ? catalog() : [] }
+    : undefined;
+  return prepareLaunch(home, request ? text : `${text} ${fallback}`.trim(), body.images, body.texts, references);
 }

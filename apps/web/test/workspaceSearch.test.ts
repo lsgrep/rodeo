@@ -25,12 +25,11 @@ function sampleSnapshot(): DashboardSnapshot {
         updatedAt: '2026-12-10T00:00:00Z',
       },
     ],
+    goals: [{ id: 'g1', projectId: 'atlas', title: 'Reduce latency' } as any],
     routines: [],
     savedChecks: [],
     inbox: [],
-    swarms: [],
     approvals: [],
-    escalations: [],
     playbooks: [],
     monitors: [],
     rules: [],
@@ -231,9 +230,9 @@ test('Command-K merges FTS5 full-transcript hits into existing sessions and appe
   assert.equal(sessionHighlightForQuery(results[1], 'deadletter'), 'deadletter');
 });
 
-test('workspace search only exposes Core destinations', () => {
+test('the host without Goals omits its navigation and records from workspace search', () => {
   const snapshot = sampleSnapshot();
-  const list = buildWorkspaceDestinations(snapshot);
+  const list = buildWorkspaceDestinations({ ...snapshot, investigationsEnabled: false });
   assert.ok(!list.some(({ view }) => ['goals', 'problems', 'results'].includes(view)));
   assert.ok(list.some(({ view }) => view === 'runs'));
 });

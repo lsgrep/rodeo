@@ -1,7 +1,9 @@
 import type {
+  VmAccount, VmAccountProvider, VmAccountAction,
   ActiveMonitor,
   LaunchReference,
   LaunchMention,
+  AgentOptions,
   AgentQuota,
   AgentDefaults,
   MrReviewSettings,
@@ -19,12 +21,21 @@ import type {
   UpgradeActivity,
   UpgradeStreamEvent,
   GitDiffSummary,
+  Goal,
   LearnedRule,
   Pipeline,
   PipelinePattern,
   PipelinePlanPatch,
   PipelineTaskProvider,
   Playbook,
+  WorkRecord,
+  InvestigationAction,
+  PlanningOptions,
+  ExecutionPlan,
+  ProblemAction,
+  WorkSummary, ProblemSuggestion, SuggestionChoice, ProblemAdjustment,
+  TrashedProblem,
+  ProblemStreamEvent,
   Project,
   ProjectIcon,
   ProviderId,
@@ -39,21 +50,19 @@ import type {
   SessionSortMode,
   SmartShipPreview,
   SoloSession,
-  Swarm,
-  TaskMasterIntakeResponse,
-  TaskMasterRoutePlan,
   WorkspaceMode,
   IntegrationId,
   IntegrationSettings,
   WorkQueue,
 } from '@rodeo/protocol';
+import { apiFetch, localToken } from './localAccess';
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body != null && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, { ...init, headers });
+  const res = await apiFetch(url, { ...init, headers });
   if (!res.ok) {
     const errText = await res.text().catch(() => res.statusText);
     let message = errText;
@@ -80,7 +89,14 @@ async function previewUpgrade(
   update: (event: UpgradeActivity) => void,
   signal: AbortSignal
 ): Promise<UpgradePreview> {
-  const response = await fetch('/api/upgrades/preview', {
+  return streamActivity('/api/upgrades/preview', body, update, 'preview', signal);
+}
+
+function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'preview', signal: AbortSignal): Promise<UpgradePreview>;
+function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'problem'): Promise<ExecutionPlan>;
+function streamActivity(url:string,body:unknown,update:(event:UpgradeActivity)=>void,kind:'discovery'):Promise<number>;
+async function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'preview'|'problem'|'discovery', signal?:AbortSignal): Promise<ExecutionPlan|UpgradePreview|number> {
+  const response = await apiFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
     body: JSON.stringify(body),
@@ -103,12 +119,14 @@ async function previewUpgrade(
       pending = done ? '' : lines.pop()!;
       for (const line of lines) {
         if (!line.trim()) continue;
-        const frame: UpgradeStreamEvent = JSON.parse(line);
+        const frame: UpgradeStreamEvent | ProblemStreamEvent = JSON.parse(line);
         if (frame.type === 'error') throw new Error(frame.message);
-        if (frame.type === 'preview') return frame.preview;
+        if (frame.type === 'preview' && kind==='preview') return frame.preview;
+        if (frame.type === 'problem' && kind==='problem') return frame.problem;
+        if (frame.type==='discovery' && kind==='discovery') return frame.discovery;
         if (frame.type === 'activity') update(frame.event);
       }
-      if (done) throw new Error('The preview stream ended early. No changes were saved.');
+      if (done) throw new Error(kind==='preview' ? 'The preview stream ended early. No changes were saved.' : 'Lost connection to Rodeo. Check recent problems before retrying.');
     }
   } finally {
     reader.releaseLock();
@@ -116,7 +134,52 @@ async function previewUpgrade(
 }
 
 export const api = {
+  goalGraph: (goalId: string, signal?: AbortSignal, runId?: string) =>
+    jsonFetch<import('@rodeo/protocol').GoalGraph>(
+      '/api/goals/' +
+        encodeURIComponent(goalId) +
+        '/graph' +
+        (runId ? '?run=' + encodeURIComponent(runId) : ''),
+      { signal }
+    ),
+  goalApproaches: () => jsonFetch<import('@rodeo/protocol').GoalApproach[]>('/api/goal-approaches'),
+  checkGoal: (id: string, command: import('@rodeo/protocol').GoalCheckCommand) =>
+    jsonFetch<{ok:boolean}>('/api/goals/'+encodeURIComponent(id)+'/check', {method:'POST',body:JSON.stringify(command)}),
+  findProblems: (id:string, update:(event:UpgradeActivity)=>void) =>
+    streamActivity('/api/goals/'+encodeURIComponent(id)+'/find-problems',{},update,'discovery'),
+  chooseSuggestion:(s:ProblemSuggestion,choice:SuggestionChoice)=>
+    jsonFetch<{problemId?:string}>('/api/suggestions/'+encodeURIComponent(s.id),{method:'POST',body:JSON.stringify({revision:s.revision,choice})}),
+  adjustProblem:(p:WorkSummary,adjust:ProblemAdjustment)=>
+    jsonFetch('/api/goal-problems/'+encodeURIComponent(p.id),{method:'POST',body:JSON.stringify({revision:p.revision,adjust})}),
+  newInvestigation: (projectId: string, prompt: string, goalId?: string) =>
+    jsonFetch<WorkRecord>('/api/investigations', { method:'POST', body:JSON.stringify({projectId,prompt,goalId}) }),
+  deleteProblem: (item: WorkSummary) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/${item.investigation ? 'investigations' : 'problems'}/${encodeURIComponent(item.id)}?revision=${item.revision}`,
+      { method: 'DELETE' }
+    ),
+  restoreProblem: (item: TrashedProblem) =>
+    jsonFetch<{ ok: boolean }>(
+      `/api/${item.collection}/${encodeURIComponent(item.id)}/restore?revision=${item.revision}`,
+      { method: 'POST' }
+    ),
+  planningOptions: (id: string) => jsonFetch<PlanningOptions>('/api/investigations/' + encodeURIComponent(id) + '/planning'),
+  investigation: (id: string) => jsonFetch<WorkRecord>('/api/investigations/' + encodeURIComponent(id)),
+  recordResult: (id: string, input: import('@rodeo/protocol').ResultInput) =>
+    jsonFetch<import('@rodeo/protocol').GoalResult>('/api/actions/' + encodeURIComponent(id) + '/results', {method:'POST',body:JSON.stringify(input)}),
+  investigate: (id: string, input: InvestigationAction) =>
+    jsonFetch<WorkRecord>('/api/investigations/' + encodeURIComponent(id), { method:'POST', body:JSON.stringify(input) }),
+  planProblem: (projectId: string, prompt: string, update: (event: UpgradeActivity) => void, compare = false, goalId?: string) =>
+    streamActivity('/api/problems', {projectId, prompt, compare, goalId}, update, 'problem'),
+  problem: (id: string) => jsonFetch<ExecutionPlan>('/api/problems/' + encodeURIComponent(id)),
+  problemAction: (id: string, action: ProblemAction, update: (event: UpgradeActivity) => void) =>
+    streamActivity('/api/problems/' + encodeURIComponent(id), action, update, 'problem'),
   getSystemLogs: (after: number) => jsonFetch<SystemLogEntry[]>('/api/system/logs?after=' + after),
+  vmAccounts: () => jsonFetch<Record<VmAccountProvider, VmAccount>>('/api/system/vm-accounts'),
+  vmAccountAction: (provider: VmAccountProvider, action: VmAccountAction) =>
+    jsonFetch<VmAccount>('/api/system/vm-accounts', {
+      method: 'POST', headers: { 'x-rodeo-account': '1' }, body: JSON.stringify({ provider, action }),
+    }),
   getAgentModels: () => jsonFetch<Record<ProviderId, string[]>>('/api/system/models'),
   saveAgentDefaults: (settings: AgentDefaults, baseVersion: number) =>
     jsonFetch<{ version: number; settings: AgentDefaults }>('/api/system/agents', {
@@ -142,6 +205,15 @@ export const api = {
     method: 'POST', body: JSON.stringify({ token }),
   }),
 
+  // Time a fresh request to the Mac itself, including the gateway and mesh.
+  async pingMachine(signal: AbortSignal) {
+    const start = performance.now();
+    const response = await apiFetch('/api/health', { cache: 'no-store', redirect: 'error', signal });
+    if (!response.ok || (await response.json()).ok !== true) throw Error('Health check failed');
+    const name = response.headers.get('X-Rodeo-Device-Name');
+    return { name: name && decodeURIComponent(name), ms: Math.round(performance.now() - start) };
+  },
+
   getSnapshot: () => jsonFetch<DashboardSnapshot>('/api/snapshot'),
 
   getSessionDetail: (
@@ -159,7 +231,6 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return jsonFetch<
       | { kind: 'pipeline'; pipeline: Pipeline; run?: RunRecord }
-      | { kind: 'swarm'; swarm: Swarm; run?: RunRecord }
       | { kind: 'solo'; solo: SoloSession; run?: RunRecord }
     >(`/api/sessions/${encodeURIComponent(id)}${suffix}`);
   },
@@ -182,74 +253,6 @@ export const api = {
       body: '{}',
     }),
 
-  dispatchSwarm: (body: {
-    title?: string;
-    objective: string;
-    repoPath?: string;
-    pattern?: 'collaborative' | 'arena' | 'playbook';
-    masterProvider?: ProviderId;
-    workspaceMode?: WorkspaceMode;
-    autonomyMode?: AutonomyMode;
-    members?: { provider: ProviderId; role: string; instruction?: string }[];
-  }) => jsonFetch<{ swarm: Swarm }>('/api/swarms', { method: 'POST', body: JSON.stringify(body) }),
-
-  auditSwarmWithMaster: (swarmId: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/swarms/${encodeURIComponent(swarmId)}/master-audit`, {
-      method: 'POST',
-      body: '{}',
-    }),
-
-  setSwarmMasterProvider: (swarmId: string, masterProvider: ProviderId) =>
-    jsonFetch<{ ok: boolean }>(`/api/swarms/${encodeURIComponent(swarmId)}/master-provider`, {
-      method: 'POST',
-      body: JSON.stringify({ masterProvider }),
-    }),
-
-  resolveEscalation: (escalationId: string, action: 'resume' | 'dismiss', note?: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/escalations/${encodeURIComponent(escalationId)}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ action, note }),
-    }),
-
-  stopSwarm: (swarmId: string) =>
-    jsonFetch<{ ok: boolean; killed: number }>(`/api/swarms/${encodeURIComponent(swarmId)}/stop`, {
-      method: 'POST',
-      body: '{}',
-    }),
-
-  closeSwarm: (swarmId: string, opts?: { permanent?: boolean; reason?: string }) =>
-    jsonFetch<{ ok: boolean; deleted: boolean; worktreeCleaned: boolean }>(
-      `/api/swarms/${encodeURIComponent(swarmId)}/close`,
-      {
-        method: 'POST',
-        body: JSON.stringify(opts || {}),
-      }
-    ),
-
-  reopenSwarm: (swarmId: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/swarms/${encodeURIComponent(swarmId)}/reopen`, {
-      method: 'POST',
-      body: '{}',
-    }),
-
-  closeFailedSwarms: (opts?: { includeStalled?: boolean; permanent?: boolean }) =>
-    jsonFetch<{ ok: boolean; closedCount: number }>('/api/swarms/close-failed', {
-      method: 'POST',
-      body: JSON.stringify(opts || {}),
-    }),
-
-  retrySwarmMember: (swarmId: string, memberIdx: number) =>
-    jsonFetch<{ ok: boolean }>(
-      `/api/swarms/${encodeURIComponent(swarmId)}/members/${memberIdx}/retry`,
-      { method: 'POST', body: '{}' }
-    ),
-
-  sendSwarmMessage: (swarmId: string, target: string, text: string, images?: string[], texts?: string[]) =>
-    jsonFetch<{ ok: boolean }>(`/api/swarms/${encodeURIComponent(swarmId)}/messages`, {
-      method: 'POST',
-      body: JSON.stringify({ target, text, images, texts }),
-    }),
-
   dispatchSolo: (body: {
     provider: ProviderId;
     title?: string;
@@ -265,10 +268,10 @@ export const api = {
       body: '{}',
     }),
 
-  sendSoloMessage: (soloId: string, text: string, images?: string[], texts?: string[]) =>
+  sendSoloMessage: (soloId: string, text: string, images?: string[], texts?: string[], mentions?: LaunchMention[]) =>
     jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ text, images, texts }),
+      body: JSON.stringify({ text, images, texts, mentions }),
     }),
 
   getGitDiff: (targetPath: string, baseBranch = 'main') =>
@@ -286,7 +289,7 @@ export const api = {
   }) => jsonFetch<{ ok: boolean; message: string }>('/api/git/merge', { method: 'POST', body: JSON.stringify(body) }),
 
   createApproval: (body: {
-    targetType: 'swarm' | 'solo';
+    targetType: 'solo';
     targetId: string;
     provider: ProviderId;
     agentLabel: string;
@@ -308,12 +311,6 @@ export const api = {
     steps: Playbook['steps'];
     cronSchedule?: string;
   }) => jsonFetch<{ playbook: Playbook }>('/api/playbooks', { method: 'POST', body: JSON.stringify(body) }),
-
-  invokePlaybook: (id: string, repoPath?: string, workspaceMode?: WorkspaceMode) =>
-    jsonFetch<{ swarm: Swarm }>(`/api/playbooks/${encodeURIComponent(id)}/invoke`, {
-      method: 'POST',
-      body: JSON.stringify({ repoPath, workspaceMode }),
-    }),
 
   updatePlaybookConfig: (
     id: string,
@@ -365,7 +362,7 @@ export const api = {
       body: '{}',
     }),
 
-  draftRsiBlueprint: (body: { title: string; targetRepo?: string; objectiveHint?: string }) =>
+  draftRsiBlueprint: (body: { title: string; targetRepo?: string; goalHint?: string }) =>
     jsonFetch<{ tag: string; description: string; blueprint: RsiBlueprint; warning?: string }>(
       '/api/rsi-loops/draft',
       {
@@ -428,30 +425,12 @@ export const api = {
 
   getSearchStats: () => jsonFetch<SearchStats>('/api/search/stats'),
 
-  taskMasterIntake: (
-    rawInput: string,
-    autoDispatch = true,
-    preferredProvider: ProviderId = 'claude'
-  ) =>
-    jsonFetch<TaskMasterIntakeResponse>('/api/task-master/intake', {
-      method: 'POST',
-      body: JSON.stringify({ rawInput, autoDispatch, preferredProvider }),
-    }),
-
-  taskMasterExecutePlan: (plan: TaskMasterRoutePlan) =>
-    jsonFetch<{ targetKind: 'swarm' | 'solo'; targetId: string }>(
-      '/api/task-master/execute-plan',
-      {
-        method: 'POST',
-        body: JSON.stringify({ plan }),
-      }
-    ),
-
-  // ---- V2 ENDPOINTS: RUNS, PROJECTS, ROUTINES, INBOX & SMART SHIP ----
+  // ---- V2 ENDPOINTS: RUNS, PROJECTS, GOALS, ROUTINES, INBOX & SMART SHIP ----
   launchReferences: () => jsonFetch<LaunchReference[]>('/api/runs/references'),
   launchRun: (body: {
     mentions?: LaunchMention[];
     projectId?: string;
+    goalId?: string;
     provider?: ProviderId;
     mode?: 'auto' | 'solo' | 'pipeline';
     pipelinePattern?: PipelinePattern;
@@ -465,6 +444,7 @@ export const api = {
     repoPath?: string;
     useWorktree?: boolean;
     gateMode?: RoutineGateMode;
+    settings?: AgentOptions;
   }) =>
     jsonFetch<{
       ok: boolean;
@@ -472,7 +452,7 @@ export const api = {
       pipeline?: Pipeline;
       reasoning?: string;
       targetId: string;
-      targetKind: 'solo' | 'swarm' | 'pipeline';
+      targetKind: 'solo' | 'pipeline';
     }>('/api/runs/launch', {
       method: 'POST',
       body: JSON.stringify(body),
@@ -495,6 +475,8 @@ export const api = {
 
   createPipelineDraft: (body: {
     projectId?: string;
+    goalId?: string;
+    problemId?: string;
     title?: string;
     objective: string;
     repoPath?: string;
@@ -594,6 +576,24 @@ export const api = {
       body: JSON.stringify({ provider, useWorktree }),
     }),
 
+  assignRunGoal: (runId: string, goalId: string | null) =>
+    jsonFetch<{ ok: boolean; run?: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/goal`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ goalId }),
+      }
+    ),
+
+  logRunMetric: (runId: string, measuredValue: string, summary?: string, metricLabel?: string) =>
+    jsonFetch<{ ok: boolean; run: RunRecord }>(
+      `/api/runs/${encodeURIComponent(runId)}/metric`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ measuredValue, summary, metricLabel }),
+      }
+    ),
+
   integrations: () => jsonFetch<IntegrationSettings>('/api/integrations'),
 
   updateIntegration: (id: IntegrationId, body: Record<string, unknown>) =>
@@ -641,6 +641,22 @@ export const api = {
       body: JSON.stringify({ kind, prompt }),
     }),
 
+  logGoalMetrics: (id:string, values: Record<string,string>) =>
+    jsonFetch<{ok:boolean}>(`/api/goals/${encodeURIComponent(id)}/measurements`, {
+      method: 'POST', body: JSON.stringify({ values }),
+    }),
+
+  saveGoal: (body: Partial<Goal> & { title: string; projectId: string }) =>
+    jsonFetch<{ goal: Goal }>('/api/goals', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteGoal: (goalId: string, version?: number) =>
+    jsonFetch<{ ok: boolean }>(`/api/goals/${encodeURIComponent(goalId)}${version === undefined ? '' : '?version=' + version}`, {
+      method: 'DELETE',
+    }),
+
   saveRoutine: (body: Partial<Routine> & { title: string; projectId: string }) =>
     jsonFetch<{ routine: Routine }>('/api/routines', {
       method: 'POST',
@@ -654,7 +670,7 @@ export const api = {
     }),
 
   invokeRoutine: (routineId: string, opts?: { repoOverride?: string; focusOverride?: string }) =>
-    jsonFetch<{ ok: boolean; kind: string; solo?: SoloSession; swarm?: Swarm; run?: RunRecord }>(
+    jsonFetch<{ ok: boolean; kind: string; solo?: SoloSession; run?: RunRecord }>(
       `/api/routines/${encodeURIComponent(routineId)}/invoke`,
       {
         method: 'POST',
@@ -735,7 +751,8 @@ class RodeoWsHub {
       return;
     }
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    this.ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+    const token = localToken();
+    this.ws = new WebSocket(`${proto}://${window.location.host}/ws`, token ? ['rodeo', token] : []);
 
     this.ws.onopen = () => {
       for (const attach of this.terminals.values()) attach();
