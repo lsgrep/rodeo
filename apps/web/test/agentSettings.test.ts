@@ -7,6 +7,30 @@ import { initialAgents, type DashboardSnapshot } from '@rodeo/protocol';
 import { AgentSettings, VmConnection } from '../src/components/AgentSettings.tsx';
 import { LaunchModelMenu, launchOptions } from '../src/components/LaunchOptions.tsx';
 
+test('Apple VM settings show read-only readiness for a remote Mac', t => {
+  const runtime = { installed: true, activeCount: 0, vmAuthConfigured: true };
+  const snapshot = {
+    systemVersion: 1,
+    runtimes: { codex: runtime, claude: { ...runtime, vmAuthConfigured: false }, agy: runtime },
+  } as DashboardSnapshot;
+  const render = (hostname: string) => {
+    const window = { location: { hostname }, sessionStorage: { getItem: () => 'local' } };
+    Object.assign(globalThis, { window });
+    return renderToStaticMarkup(React.createElement(AgentSettings, {
+      snapshot, revision: 1, refreshSnapshot: async () => {}, children: () => null,
+    }));
+  };
+  t.after(() => { Reflect.deleteProperty(globalThis, 'window'); });
+  const remote = render('mac.remote.rdo.run');
+  assert.equal(remote.match(/>Configured</g)?.length, 2);
+  assert.equal(remote.match(/>Not ready</g)?.length, 1);
+  assert.match(remote, /Manage VM accounts on the Mac running Rodeo/);
+  assert.doesNotMatch(remote, /Checking VM account|Retrying|vm-actions/);
+  const local = render('localhost');
+  assert.match(local, /Checking VM account/);
+  assert.doesNotMatch(local, /Manage VM accounts/);
+});
+
 test('Antigravity shows browser handoff and quota failure separately from sign-in failure', () => {
   const connection = (phase: 'finishing' | 'idle') => renderToStaticMarkup(
     React.createElement(VmConnection, {

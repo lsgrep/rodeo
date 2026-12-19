@@ -16,6 +16,7 @@ import {
   type VmAccountAction,
 } from '@rodeo/protocol';
 import { api } from '../api';
+import { localToken } from '../localAccess';
 import { ProviderTag } from './Icons';
 import { effortLabel } from './LaunchOptions';
 
@@ -270,11 +271,13 @@ export function AgentSettings({
   refreshSnapshot: () => Promise<void>;
   children: (provider: ProviderId, model: string) => ReactNode;
 }) {
+  const canManageVM = Boolean(localToken());
   const [accounts, setAccounts] = useState<Record<VmAccountProvider, VmAccount>>();
   const [accountError, setAccountError] = useState(false);
   const request = useRef(0);
   const polling = accounts && Object.values(accounts).some((a) => a.busy || a.phase !== 'idle');
   useEffect(() => {
+    if (!canManageVM) return;
     let valid = true;
     async function read() {
       const seq = ++request.current;
@@ -294,7 +297,7 @@ export function AgentSettings({
       valid = false;
       clearInterval(timer);
     };
-  }, [polling, snapshot.runtimes.claude.vmAuthConfigured, snapshot.runtimes.agy.vmAuthConfigured]);
+  }, [canManageVM, polling, snapshot.runtimes.claude.vmAuthConfigured, snapshot.runtimes.agy.vmAuthConfigured]);
 
   async function accountAction(id: VmAccountProvider, action: VmAccountAction) {
     const account = await api.vmAccountAction(id, action);
@@ -399,7 +402,7 @@ export function AgentSettings({
           {error}
         </p>
       )}
-      {accountError && (
+      {canManageVM && accountError && (
         <p className="agent-save-error" role="alert">
           VM account status unavailable. Retrying…
         </p>
@@ -461,14 +464,22 @@ export function AgentSettings({
                   )}
                 </button>
               </div>
-              {runtime.vmAuthConfigured !== undefined && (
+              {runtime.vmAuthConfigured !== undefined && (canManageVM ? (
                 <VmConnection
                   provider={id}
                   configured={runtime.vmAuthConfigured}
                   state={id === 'codex' ? undefined : accounts?.[id]}
                   onAction={accountAction}
                 />
-              )}
+              ) : (
+                <div className="vm-connection" data-connected={runtime.vmAuthConfigured}>
+                  <div className="vm-status" role="status">
+                    <span>Apple VM</span>
+                    <span>{runtime.vmAuthConfigured ? 'Configured' : 'Not ready'}</span>
+                  </div>
+                  <small>Manage VM accounts on the Mac running Rodeo.</small>
+                </div>
+              ))}
               <fieldset
                 className="agent-options"
                 disabled={!confirmed.version}
