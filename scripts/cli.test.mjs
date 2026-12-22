@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -11,6 +11,12 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'rodeo-cli-')));
   const cwd = join(home, 'my project');
   mkdirSync(cwd);
+  const sessions = join(home, '.codex/sessions');
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, 'sample.jsonl'), JSON.stringify({
+    type: 'token_usage_record', timestamp: '2026-01-02T10:00:00',
+    payload: { response_id: 'r', model: 'gpt-5.4', usage: { input_tokens: 10000, cached_input_tokens: 4000, output_tokens: 1000 } },
+  }));
   const env = { PATH: process.env.PATH, HOME: home, PORT: '0' };
   let server;
   t.after(async () => {
@@ -61,6 +67,10 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
     const headers = { authorization: 'Bearer ' + readFileSync(join(home, '.rodeo-core/auth.token'), 'utf8').trim() };
     assert.equal((await fetch(url + '/api/snapshot')).status, 401);
     assert.deepEqual(await (await fetch(url + '/api/health', { headers })).json(), { ok: true, repoRoot: cwd });
+    assert.equal((await fetch(url + '/api/system/token-usage')).status, 401);
+    const usage = await fetch(url + '/api/system/token-usage', { headers });
+    assert.equal(usage.headers.get('cache-control'), 'no-store');
+    assert.deepEqual((await usage.json()).days[0].hourlyCosts[10], { usd: 0.031, pricedTokens: 11000 });
     const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
     assert.equal(snapshot.investigationsEnabled, true);
     assert.ok(Array.isArray(snapshot.problems));

@@ -1135,6 +1135,34 @@ export interface AgentQuota {
   notice?: string;
 }
 
+export interface TokenCounts {
+  inputTokens: number;
+  /** Cache reads are already included in inputTokens. */
+  cachedInputTokens: number;
+  outputTokens: number;
+}
+
+export interface TokenCost {
+  usd: number;
+  /** Tokens with a known model rate, including cache reads. */
+  pricedTokens: number;
+}
+
+export interface TokenUsageHistory {
+  checkedAt: string;
+  timeZone: string;
+  today: string;
+  partial: boolean;
+  days: (TokenCounts & {
+    day: string;
+    provider: ProviderId;
+    /** Each hourly total includes input and output, indexed by host clock hour (0–23). */
+    hourlyTokens: number[];
+    /** Standard API estimates by host clock hour. Missing hours have no priced usage. */
+    hourlyCosts?: Partial<Record<number, TokenCost>>;
+  })[];
+}
+
 export type DefinitionDraft =
   | ({ kind: 'goal' } & Pick<Goal,
       'title' | 'metricLabel' | 'baselineValue' | 'targetValue' | 'direction' | 'brief' | 'additionalMetrics'>)

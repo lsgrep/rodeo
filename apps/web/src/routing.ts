@@ -15,6 +15,8 @@ const WORKSPACE_ROOT_VIEWS = new Set([
   'checks',
   'projects',
   'system',
+  'usage',
+  'token-usage',
   'upgrades',
   'logs',
   'gitlab',

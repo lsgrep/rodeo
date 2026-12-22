@@ -57,6 +57,7 @@ import { launchBodyLimit, prepareFollowUp, prepareLaunch, readAttachment } from 
 import { RODEO_HOME, RodeoDb } from './db/database.js';
 import { LocalSessionDiscovery } from './discovery/localScanner.js';
 import { sessionMessages } from './discovery/sessionMessages.js';
+import { TokenHistory } from './discovery/tokenUsage.js';
 import { HistoricalSearchIndexer } from './discovery/historicalIndexer.js';
 import {
   buildSoloTelemetry,
@@ -316,6 +317,12 @@ export async function createSessionHost(
     if (!parsed.success) return reply.code(400).send({ error: 'Check the launch preferences.' });
     db.saveLaunchPreferences(parsed.data);
     return parsed.data;
+  });
+
+  const tokenHistory = new TokenHistory(db.db);
+  app.get('/api/system/token-usage', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return tokenHistory.read();
   });
 
   app.get('/api/system/inventory', async (_req, reply) => {

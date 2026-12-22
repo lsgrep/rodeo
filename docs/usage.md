@@ -21,6 +21,14 @@ Sign in through the agent CLI in a terminal under the same OS account that start
 
 In **System → Overview**, check which agents are installed and which quotas their CLIs report. An unavailable reading means the CLI supplied no usable value. Under **Agent defaults**, select the provider, model, and reasoning effort for new work. Choose **CLI default** to leave an option to the provider. Existing sessions and assigned routines keep their selections.
 
+## Token usage and costs
+
+Open [System → Usage](http://127.0.0.1:4310/arena#usage) to see token counts and estimated USD costs for Claude Code, Codex and Antigravity. Select an agent or a date range to filter the chart and daily totals. Select a month to see days or a day to see hours in the host computer's time zone. Hover over a bar or use the arrow keys to inspect the totals.
+
+Rodeo reads local CLI logs across projects, including work outside Rodeo. It refreshes every two minutes while the page is visible. Counts, recognized model IDs and identifiers used to remove duplicates stay in a local index even after the original logs are removed. Total tokens include input and output. Input includes cache reads.
+
+Rodeo uses the [standard rates bundled with the CLI](../apps/server/src/discovery/tokenPricing.ts) to estimate each response's cost, accounting for cache reads, reported cache writes and output. Subscriptions, discounts, tool fees and service tiers can change your actual bill. An asterisk marks a subtotal that excludes tokens without known pricing. A dash means no estimate is available.
+
 ## Remote access
 
 Local work, including Goals, works without a Rodeo account. For optional remote access, run `rodeo login` on each Mac to sign in with GitHub, or `rodeo login --provider google` to use Google. Run `rodeo connect` to share the local dashboard with devices on your account. Check `rodeo status` to see connected devices.

@@ -50,6 +50,8 @@ test('home and /arena routing preserves home section anchors and redirects legac
     '#checks',
     '#projects',
     '#system',
+    '#usage',
+    '#token-usage',
     '#upgrades',
     '#logs',
     '#gitlab',

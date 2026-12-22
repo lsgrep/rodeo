@@ -1,3 +1,5 @@
+@import './components/tokenUsage.css';
+
 :root {
   --ridge: url('./ridgeline.svg');
 

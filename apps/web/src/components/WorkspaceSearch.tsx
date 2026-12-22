@@ -42,6 +42,7 @@ export type WorkspaceDestination = {
     | 'checks'
     | 'gitlab'
     | 'system'
+    | 'usage'
     | 'logs'
     | 'upgrades';
   icon: IconName;
@@ -142,6 +143,10 @@ export function buildWorkspaceDestinations(
       searchText: 'Runs Studio Sessions transcripts live TUI',
     },
     { view: 'system', icon: 'audit', title: 'Overview', detail: 'System' },
+    {
+      view: 'usage', icon: 'check', title: 'Usage', detail: 'System',
+      searchText: 'System token usage consumption history input output cache agents daily monthly charts estimated costs dollars USD',
+    },
     { view: 'upgrades', icon: 'spark', title: 'Upgrades', detail: 'System' },
     {
       view: 'gitlab',

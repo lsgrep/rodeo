@@ -135,6 +135,13 @@ test('shortcutKey formats platform-appropriate Inbox and Jump shortcuts', () => 
   assert.equal(inbox.detail, 'Workspace · ⌘ P');
 });
 
+test('Command-K finds System usage by token and cost keywords', () => {
+  const items = buildWorkspaceDestinations(sampleSnapshot());
+  for (const query of ['System Usage', 'token history', 'token cost', 'USD']) {
+    assert.equal(filterWorkspaceDestinations(items, query)[0].view, 'usage');
+  }
+});
+
 test('Command-K finds sessions by title, instruction, branch, regex-special query, and agent+keyword without duplicates', () => {
   const snap = sampleSnapshot();
 

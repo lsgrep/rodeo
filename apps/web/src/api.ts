@@ -5,6 +5,7 @@ import type {
   LaunchMention,
   AgentOptions,
   AgentQuota,
+  TokenUsageHistory,
   AgentDefaults,
   MrReviewSettings,
   LaunchPreferences,
@@ -57,6 +58,8 @@ import type {
 } from '@rodeo/protocol';
 import { apiFetch, localToken } from './localAccess';
 
+export class MissingApiRoute extends Error {}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body != null && !headers.has('Content-Type')) {
@@ -71,6 +74,9 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
       message = body.message || body.error || errText;
     } catch {
       // Some endpoints return plain text.
+    }
+    if (res.status === 404 && message === `Route ${init?.method || 'GET'}:${url} not found`) {
+      throw new MissingApiRoute(message);
     }
     throw new Error(message || `HTTP ${res.status}`);
   }
@@ -196,6 +202,7 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(preferences),
     }),
+  getTokenUsage: () => jsonFetch<TokenUsageHistory>('/api/system/token-usage'),
   getSystemInventory: () => jsonFetch<SystemInventory>('/api/system/inventory'),
   getQuota: (provider: ProviderId, refresh = false) =>
     jsonFetch<AgentQuota>(`/api/system/quota/${provider}${refresh ? '?refresh=1' : ''}`),

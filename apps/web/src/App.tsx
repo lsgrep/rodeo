@@ -21,7 +21,7 @@ import { RoutineTrigger, routineStatus } from './components/RoutineTrigger';
 import { CheckReport } from './components/CheckReport';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Menu } from '@base-ui/react/menu';
-import { Gauge, PanelRight, ChevronDown } from 'lucide-react';
+import { ChartColumn, Gauge, PanelRight, ChevronDown } from 'lucide-react';
 import type {
   DashboardSnapshot,
   DefinitionRef,
@@ -50,6 +50,7 @@ import {
   type IconName,
 } from './components/Icons';
 import { SystemLogs } from './components/SystemLogs';
+import { TokenUsage } from './components/TokenUsage';
 import { SystemOverview } from './components/SystemOverview';
 import { SystemUpgrades } from './components/SystemUpgrades';
 import { DefinitionEditor, type EditorTarget } from './components/DefinitionEditor';
@@ -60,15 +61,16 @@ import { WorkspaceDiff } from './components/WorkspaceDiff';
 import { Transcript, type StepExpandMode } from './components/Transcript';
 import { formatMessageTimestamp, formatRelativeAndDate, formatRelativeOnly } from './utils/time';
 
-type ViewId = 'results' | 'problems' | 'inbox' | 'gitlab' | 'jira' | 'goals' | 'pipelines' | 'routines' | 'runs' | 'checks' | 'projects' | 'system' | 'upgrades' | 'logs';
+type ViewId = 'results' | 'problems' | 'inbox' | 'gitlab' | 'jira' | 'goals' | 'pipelines' | 'routines' | 'runs' | 'checks' | 'projects' | 'system' | 'usage' | 'upgrades' | 'logs';
 type StudioTab = 'transcript' | 'diff' | 'tui';
-const HASH_VIEWS: ViewId[] = ['gitlab', 'jira', 'pipelines', 'routines', 'runs', 'checks', 'projects', 'system', 'upgrades', 'logs'];
+const HASH_VIEWS: ViewId[] = ['gitlab', 'jira', 'pipelines', 'routines', 'runs', 'checks', 'projects', 'system', 'usage', 'upgrades', 'logs'];
 function viewFromHash(hash: string, hasGoals: boolean): ViewId {
   if (!hasGoals && /^#(goals|problems|actions|results)/.test(hash)) return 'inbox';
   if (hash.startsWith('#results/')) return 'results';
   if (/^#(problems|actions)\//.test(hash)) return 'problems';
   if (/^#(goals|problems|actions|results)/.test(hash)) return 'goals';
   const name = hash.slice(1).split('/')[0] as ViewId;
+  if (hash === '#token-usage') return 'usage';
   return HASH_VIEWS.includes(name) ? name : 'inbox';
 }
 function runIdFromHash(hash: string) {
@@ -90,7 +92,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   const [view, setView] = useState<ViewId>(() => viewFromHash(location.hash, hasGoals));
   const [activeRunId, setActiveRunId] = useState<string>(() => runIdFromHash(location.hash));
   const [activePipelineId, setActivePipelineId] = useState<string>(() => pipelineIdFromHash(location.hash));
-  const inSystem = view === 'system' || view === 'upgrades' || view === 'logs';
+  const inSystem = view === 'system' || view === 'usage' || view === 'upgrades' || view === 'logs';
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (inSystem && mainRef.current) mainRef.current.scrollTop = 0;
@@ -937,6 +939,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             <div id="system-pages">
               {([
                 ['system', 'Overview', <Gauge size={15} className="nav-icon" />],
+                ['usage', 'Usage', <ChartColumn size={15} className="nav-icon" />],
                 ['upgrades', 'Upgrades', <RodeoIcon name="spark" size={15} className="nav-icon" />],
                 ['logs', 'Logs', <RodeoIcon name="terminal" size={15} className="nav-icon" />],
               ] as const).map(([id, label, icon]) => (
@@ -1034,6 +1037,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             ) : <LoadingScene>Loading workspace…</LoadingScene>}
           </div>
         ) : <>
+        {view === 'usage' && <TokenUsage />}
         {view === 'logs' && <SystemLogs projects={snapshot.projects}/>}
         {view === 'system' && (
           <SystemOverview snapshot={snapshot} refreshSnapshot={refreshSnapshot} pushToast={pushToast}
