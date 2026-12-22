@@ -99,8 +99,12 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
     });
     assert.match(status, new RegExp(`Rodeo is running at ${url} for ${cwd}`));
     assert.match(status, /Not signed in/);
-    const login = await (await fetch(url + '/api/cloud/login', { method: 'POST', headers })).json();
-    assert.equal(new URL(login.url).searchParams.get('redirect_to'), `http://127.0.0.1:${port}/auth/callback`);
+    for (const [query, provider] of [['', 'github'], ['?provider=google', 'google']]) {
+      const login = await (await fetch(url + '/api/cloud/login' + query, { method: 'POST', headers })).json();
+      const params = new URL(login.url).searchParams;
+      assert.equal(params.get('provider'), provider);
+      assert.equal(params.get('redirect_to'), `http://127.0.0.1:${port}/auth/callback`);
+    }
     return;
   }
   assert.fail('Rodeo exited before listening');

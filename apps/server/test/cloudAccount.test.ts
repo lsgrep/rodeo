@@ -3,7 +3,7 @@ import { verify } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import Fastify from 'fastify';
 import { CloudAccount } from '../src/cloud/account.js';
 import { DeviceKey } from '../src/cloud/deviceKey.js';
@@ -67,6 +67,24 @@ test('login, status and callback routes only answer this machine', async (t) => 
   assert.ok(url.searchParams.get('code_challenge'));
   assert.match(readFileSync(join(home, 'cloud.json'), 'utf8'), /code-verifier/);
 
+  for (const provider of ['google', 'github']) {
+    const result = await app.inject({
+      method: 'POST', url: '/api/cloud/login?provider=' + provider, headers: { host: 'localhost:5123' },
+    });
+    assert.equal(result.statusCode, 200);
+    const params = new URL(result.json().url).searchParams;
+    assert.equal(params.get('provider'), provider);
+    assert.equal(params.get('redirect_to'), 'http://localhost:5123/auth/callback');
+    assert.equal(params.get('scopes'), provider === 'google' ? 'openid' : null);
+    assert.equal(params.get('code_challenge_method'), 's256');
+    assert.notEqual(params.get('code_challenge'), url.searchParams.get('code_challenge'));
+  }
+  const before = readFileSync(join(home, 'cloud.json'), 'utf8');
+  for (const query of ['provider=twitter', 'provider=', 'provider=github&provider=google']) {
+    const invalid = await app.inject({ method: 'POST', url: '/api/cloud/login?' + query, headers: local });
+    assert.equal(invalid.statusCode, 400);
+    assert.equal(readFileSync(join(home, 'cloud.json'), 'utf8'), before);
+  }
   const foreign = await app.inject({
     method: 'POST',
     url: '/api/cloud/login',
@@ -93,6 +111,15 @@ test('login, status and callback routes only answer this machine', async (t) => 
   assert.equal(denied.statusCode, 400);
   assert.match(denied.headers['content-type'] as string, /text\/html/);
   assert.match(denied.body, /The user denied access/);
+  assert.match(denied.body, /rodeo login --provider google/);
+  for (const query of ['code=one&code=two', 'code=one&error=access_denied', 'code=%20']) {
+    const invalid = await app.inject({ method: 'GET', url: '/auth/callback?' + query, headers: local });
+    assert.equal(invalid.statusCode, 400);
+    assert.match(invalid.body, /rodeo login --provider google/);
+  }
+  const retry = await app.inject({ method: 'POST', url: '/api/cloud/login?provider=google', headers: local });
+  assert.equal(new URL(retry.json().url).searchParams.get('provider'), 'google');
+  assert.notEqual(readFileSync(join(home, 'cloud.json'), 'utf8'), before);
   const missing = await app.inject({ method: 'GET', url: '/auth/callback', headers: local });
   assert.equal(missing.statusCode, 400);
 
@@ -108,6 +135,142 @@ test('login, status and callback routes only answer this machine', async (t) => 
   const disconnect = await app.inject({ method: 'POST', url: '/api/cloud/disconnect', headers: local });
   assert.deepEqual(disconnect.json(), { enabled: false, connected: false, peers: [] });
 });
+
+// Exercise the real auth client, local session storage and device registration.
+function mockSupabase(t: TestContext, devices: (request: Request, url: URL) => Promise<Response>) {
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    if (url.pathname === '/auth/v1/token') {
+      assert.equal(url.searchParams.get('grant_type'), 'pkce');
+      const body = await request.json();
+      assert.ok(body.code_verifier);
+      return Response.json({
+        access_token: 'access', refresh_token: 'refresh', token_type: 'bearer', expires_in: 3600,
+        user: {
+          id: 'user-1', email: 'alex@example.com', app_metadata: { provider: 'google' },
+          user_metadata: body.auth_code === 'first' ? { name: 'Alex Lee' } : { full_name: ' ' },
+        },
+      });
+    }
+    if (url.pathname === '/auth/v1/logout') {
+      assert.equal(url.searchParams.get('scope'), 'local');
+      return new Response(null, { status: 204 });
+    }
+    assert.equal(url.pathname, '/rest/v1/devices');
+    assert.equal(request.headers.get('authorization'), 'Bearer access');
+    return devices(request, url);
+  });
+}
+
+test('Google login registers once, reuses a paired Mac and falls back to email', async (t) => {
+  const home = tempHome(t);
+  const device = { id: 'd1', name: 'Test Mac', revoked_at: null };
+  let key: string | undefined;
+  let inserts = 0;
+  mockSupabase(t, async (request, url) => {
+    if (request.method === 'GET') {
+      if (key) assert.equal(url.searchParams.get('public_key'), 'eq.' + key);
+      return Response.json(key ? [device] : []);
+    }
+    assert.equal(request.method, 'POST');
+    key = (await request.json()).public_key;
+    inserts++;
+    return Response.json(device);
+  });
+
+  const account = new CloudAccount(home);
+  for (const [code, name] of [['first', 'Alex Lee'], ['second', 'alex@example.com']]) {
+    await account.startLogin('http://127.0.0.1:4310/auth/callback', 'google');
+    const status = await account.finishLogin(code);
+    assert.ok(status.signedIn);
+    assert.equal(status.account.name, name);
+    assert.equal(status.account.handle, undefined);
+    assert.equal(status.device?.id, device.id);
+    assert.equal(inserts, 1);
+    assert.ok(key);
+    await account.logout();
+    assert.deepEqual(await account.status(), { signedIn: false });
+  }
+});
+
+for (const code of ['PT409', '23505']) {
+  test(`an invisible pairing (${code}) preserves the key and leaves no session`, async (t) => {
+    const home = tempHome(t);
+    const original = DeviceKey.load(home).publicKey;
+    let posts = 0;
+    let originalOwner = false;
+    mockSupabase(t, async (request, url) => {
+      if (request.method === 'GET') {
+        assert.equal(url.searchParams.get('public_key'), 'eq.' + original);
+        return Response.json(originalOwner ? [{ id: 'existing', name: 'Mac', revoked_at: null }] : []);
+      }
+      posts++;
+      return Response.json({ code, message: 'database details' }, { status: 409 });
+    });
+    const account = new CloudAccount(home);
+    const callback = 'http://127.0.0.1:4310/auth/callback';
+    await account.startLogin(callback, 'google');
+    await assert.rejects(account.finishLogin('other'), /already paired/);
+    assert.equal(DeviceKey.load(home).publicKey, original);
+    const status = await account.status();
+    assert.ok(!status.signedIn);
+    assert.match(status.loginError!, /original Rodeo account/);
+    assert.equal(await account.accessToken(), null);
+    assert.deepEqual(await new CloudAccount(home).status(), { signedIn: false });
+
+    originalOwner = true;
+    await account.startLogin(callback, 'github');
+    assert.deepEqual(await account.status(), { signedIn: false });
+    const retry = await account.finishLogin('first');
+    assert.ok(retry.signedIn);
+    assert.equal(retry.device?.id, 'existing');
+    assert.equal(posts, 1);
+  });
+}
+
+test('a concurrent insert by the same owner reuses the winning registration', async (t) => {
+  const home = tempHome(t);
+  const original = DeviceKey.load(home).publicKey;
+  let posts = 0;
+  mockSupabase(t, async request => {
+    if (request.method === 'GET') return Response.json(posts ? [{ id: 'winner', name: 'Mac', revoked_at: null }] : []);
+    posts++;
+    return Response.json({ code: 'PT409', message: 'Already paired' }, { status: 409 });
+  });
+  const account = new CloudAccount(home);
+  await account.startLogin('http://127.0.0.1:4310/auth/callback');
+  const status = await account.finishLogin('first');
+  assert.ok(status.signedIn);
+  assert.equal(status.device?.id, 'winner');
+  assert.equal(posts, 1);
+  assert.equal(DeviceKey.load(home).publicKey, original);
+});
+
+for (const visible of [true, false]) {
+  test(`a confirmed revocation permits a fresh key (same account: ${visible})`, async (t) => {
+    const home = tempHome(t);
+    const original = DeviceKey.load(home).publicKey;
+    const keys: string[] = [];
+    mockSupabase(t, async request => {
+      if (request.method === 'GET') return Response.json(visible ? [{ id: 'old', revoked_at: '2026-12-19' }] : []);
+      const key = (await request.json()).public_key;
+      keys.push(key);
+      if (key === original) return Response.json({
+        code: '23505', hint: 'rodeo_device_key_revoked', message: 'Revoked',
+      }, { status: 409 });
+      return Response.json({ id: 'new', name: 'Mac' });
+    });
+    const account = new CloudAccount(home);
+    await account.startLogin('http://127.0.0.1:4310/auth/callback');
+    const status = await account.finishLogin('first');
+    assert.ok(status.signedIn);
+    assert.equal(status.device?.id, 'new');
+    const rotated = DeviceKey.load(home).publicKey;
+    assert.notEqual(rotated, original);
+    assert.deepEqual(keys, visible ? [rotated] : [original, rotated]);
+  });
+}
 
 test('status waits for an in-flight login to register this Mac', async (t) => {
   const home = tempHome(t);
@@ -136,9 +299,11 @@ test('status waits for an in-flight login to register this Mac', async (t) => {
   };
 
   const login = account.finishLogin('code');
+  await assert.rejects(account.finishLogin('duplicate'), /already finishing/);
   await new Promise((resolve) => setTimeout(resolve, 10));
   const status = await account.status();
   assert.ok(status.signedIn);
   assert.deepEqual(status.device, { id: 'd1', name: 'Test Mac' });
   await login;
+  await assert.rejects(account.finishLogin('replay'), /already signed in/);
 });

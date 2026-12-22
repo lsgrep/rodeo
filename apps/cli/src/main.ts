@@ -38,7 +38,7 @@ export async function main(startForeground: Deps['startForeground'], appleSetup:
       const home = process.env.RODEO_DATA_DIR || join(homedir(), '.rodeo');
       const token = readFileSync(join(home, 'auth.token'), 'utf8').trim();
       const req = request({
-        socketPath: sessionPaths().api, path: url.pathname, method: init?.method,
+        socketPath: sessionPaths().api, path: url.pathname + url.search, method: init?.method,
         headers: { host: url.host, authorization: 'Bearer ' + token },
       }, res => {
         let data = '';

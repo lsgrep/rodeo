@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import { stripVTControlCharacters } from 'node:util';
 import { createUI } from '../src/ui.js';
 import { runCli, type Deps } from '../src/cli.js';
+import { LocalRodeo } from '../src/local.js';
+import { SUPABASE_URL } from '../../server/src/cloud/config.js';
 
 type Handler = (req: IncomingMessage, res: ServerResponse) => void;
 
@@ -50,6 +52,7 @@ const signedIn = {
 test('help lists the commands and unknown commands fail', async () => {
   const help = deps('http://127.0.0.1:9');
   assert.equal(await runCli(['--help'], help.d), 0);
+  assert.match(help.out.join('\n'), /--provider google/);
   for (const command of ['start', 'status', 'login', 'logout']) {
     assert.ok(help.out.join('\n').includes('rodeo ' + command), command);
   }
@@ -80,6 +83,107 @@ test('login opens GitHub through the local server and waits for the account', as
   assert.match(out.join('\n'), /This Mac is registered as Alex’s MacBook Pro/);
 });
 
+test('login selects a provider and shows a Google identity without a GitHub handle', async (t) => {
+  const requests: string[] = [];
+  let ready = false;
+  const base = await fakeRodeo(t, (req, res) => {
+    const url = new URL(req.url!, 'http://localhost');
+    if (url.pathname === '/api/health') return json(res, { ok: true });
+    if (url.pathname === '/api/cloud/status') {
+      return json(res, ready ? { ...signedIn, account: { name: 'Alex Lee' } } : { signedIn: false });
+    }
+    if (url.pathname === '/api/cloud/login' && req.method === 'POST') {
+      const provider = url.searchParams.get('provider') ?? 'github';
+      requests.push(provider);
+      ready = true;
+      return json(res, { url: 'https://auth.example/authorize?provider=' + provider });
+    }
+    json(res, {}, 404);
+  });
+  for (const provider of ['google', 'github']) {
+    ready = false;
+    const { d, out, opened } = deps(base);
+    assert.equal(await runCli(['login', '--provider', provider], d), 0);
+    assert.deepEqual(opened, ['https://auth.example/authorize?provider=' + provider]);
+    assert.match(out.join('\n'), provider === 'google' ? /sign in with Google/ : /sign in with GitHub/);
+    assert.match(out.join('\n'), /Signed in as Alex Lee\./);
+  }
+  assert.deepEqual(requests, ['google', 'github']);
+});
+
+test('login rejects invalid options before contacting the host', async () => {
+  for (const args of [['google'], ['--provider'], ['--provider', 'other'], ['--provider', 'google', 'extra']]) {
+    const { d, out, opened } = deps('http://localhost', { localFetch: async () => assert.fail('unexpected request') });
+    assert.equal(await runCli(['login', ...args], d), 1);
+    assert.match(out.join('\n'), /--provider google\|github/);
+    assert.deepEqual(opened, []);
+  }
+});
+
+test('Google login detects older hosts and keeps the provider on timeout', async () => {
+  for (const provider of ['github', 'google']) {
+    const { d, out, opened } = deps('http://localhost', {
+      localFetch: async input => Response.json(String(input).includes('/login')
+        ? { url: 'https://auth.example/authorize?provider=' + provider } : { signedIn: false }),
+    });
+    assert.equal(await runCli(['login', '--provider', 'google'], d), 1);
+    assert.equal(opened.length, provider === 'google' ? 1 : 0);
+    assert.match(out.join('\n'), provider === 'google' ? /Timed out.*rodeo login --provider google/ : /restart Rodeo/);
+  }
+});
+
+test('Google login works with the original host PKCE flow on the same port', async () => {
+  const base = 'http://127.0.0.1:5441';
+  const url = new URL('/auth/v1/authorize', SUPABASE_URL);
+  url.search = new URLSearchParams({
+    provider: 'github', redirect_to: base + '/auth/callback',
+    code_challenge: 'a'.repeat(43), code_challenge_method: 's256',
+  }).toString();
+  const host = new LocalRodeo(base, async () => Response.json({ url: url.href }));
+  const google = new URL(await host.login('google'));
+  assert.equal(google.searchParams.get('provider'), 'google');
+  assert.equal(google.searchParams.get('scopes'), 'openid');
+  assert.equal(google.searchParams.get('code_challenge'), url.searchParams.get('code_challenge'));
+  assert.equal(google.searchParams.get('redirect_to'), base + '/auth/callback');
+  assert.equal(await host.login(), url.href);
+  url.searchParams.set('redirect_to', 'http://127.0.0.1:5442/auth/callback');
+  await assert.rejects(host.login('google'), /restart Rodeo/);
+  url.searchParams.set('redirect_to', base + '/auth/callback');
+  url.searchParams.delete('code_challenge');
+  await assert.rejects(host.login('google'), /restart Rodeo/);
+});
+
+test('explicit Google login preserves an existing session and explains how to switch', async () => {
+  const { d, out, opened } = deps('http://localhost', {
+    localFetch: async (url, init) => {
+      assert.equal(init?.method ?? 'GET', 'GET');
+      return Response.json(String(url).endsWith('/health') ? { ok: true } : signedIn);
+    },
+  });
+  assert.equal(await runCli(['login', '--provider', 'google'], d), 0);
+  assert.deepEqual(opened, []);
+  assert.match(out.join('\n'), /rodeo logout.*rodeo login --provider google.*disconnects remote access/);
+  assert.match(out.join('\n'), /revoke this Mac/);
+});
+
+test('login reports a pairing conflict instead of success or a timeout, including on older hosts', async () => {
+  for (const result of [{ signedIn: false, loginError: 'Already paired' }, { ...signedIn, device: null }]) {
+    let started = false;
+    const { d, out } = deps('http://localhost', {
+      localFetch: async url => {
+        if (String(url).includes('/login')) {
+          started = true;
+          return Response.json({ url: 'https://auth.example/authorize?provider=google' });
+        }
+        return Response.json(started ? result : { signedIn: false });
+      },
+    });
+    assert.equal(await runCli(['login', '--provider', 'google'], d), 1);
+    assert.match(out.join('\n'), /Already paired|not registered/);
+    assert.doesNotMatch(out.join('\n'), /Signed in as|Timed out/);
+  }
+});
+
 test('login starts Rodeo in the background when it is not running', async (t) => {
   let running = false;
   const url = await fakeRodeo(t, (req, res) => {
@@ -104,6 +208,7 @@ test('status reports the local server and account, and fails when Rodeo is stopp
   assert.equal(await runCli(['status'], up.d), 0);
   assert.match(up.out.join('\n'), new RegExp('Rodeo is running at ' + url + ' for /work'));
   assert.match(up.out.join('\n'), /Not signed in\. Run `rodeo login`/);
+  assert.match(up.out.join('\n'), /rodeo login --provider google/);
 
   const down = deps('http://127.0.0.1:9');
   assert.equal(await runCli(['status'], down.d), 1);

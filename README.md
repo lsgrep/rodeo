@@ -59,12 +59,14 @@ Use `npx rdo.run <command>` or install with `npm install -g rdo.run` to use the 
 | `rodeo start` | Start Rodeo for the current directory |
 | `rodeo setup:apple` | Build the Apple VM image for Goals |
 | `rodeo status` | Show whether Rodeo is running and which account is signed in |
-| `rodeo login` | Sign in with GitHub and register this Mac (starts Rodeo in the background if needed) |
+| `rodeo login` | Register this Mac with GitHub (default) or run `rodeo login --provider google` for Google. Starts Rodeo in the background if needed. |
 | `rodeo connect` | Join your other signed-in devices and let them reach Rodeo on this Mac |
 | `rodeo disconnect` | Leave the device mesh |
 | `rodeo logout` | Sign out of Rodeo cloud on this Mac |
 
 From source, run them as `npm run rodeo -- login`, and build the mesh sidecar once with `npm run build:mesh` (Go 1.26). Signing in is optional. See [Remote access](docs/usage.md#remote-access) for how to connect a device.
+
+Each Mac installation pairs with one Rodeo account at a time. Google and GitHub logins linked to that account reuse the same device. Signing out disconnects remote access and keeps the pairing. To move the Mac to another account, first **Revoke** it on the original account’s [dashboard](https://rdo.run/dashboard). Then run `rodeo logout`, sign in with the new account and run `rodeo connect`.
 
 ### Restarting Rodeo
 

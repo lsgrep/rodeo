@@ -55,7 +55,7 @@ export class Mesh {
 
   async connect(): Promise<MeshStatus> {
     const deviceId = await this.deviceId();
-    if (!deviceId) throw Error('Sign in and register this Mac first with `rodeo login`.');
+    if (!deviceId) throw Error('Register this Mac with `rodeo login` for GitHub or `rodeo login --provider google` for Google.');
     if (!(this.options.binary ?? meshBinary())) {
       throw Error('The mesh helper is missing. Run `npm run build:mesh`.');
     }

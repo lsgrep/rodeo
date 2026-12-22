@@ -40,7 +40,7 @@ export class DeviceKey {
     return sign(null, message, this.privateKey);
   }
 
-  // Used when the old key was revoked or belongs to another account.
+  // Only replace a key after the owner explicitly revoked the pairing.
   rotate(): DeviceKey {
     return DeviceKey.create(this.file);
   }

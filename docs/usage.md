@@ -23,7 +23,7 @@ In **System → Overview**, check which agents are installed and which quotas th
 
 ## Remote access
 
-Local work, including Goals, works without a Rodeo account. For optional remote access, run `rodeo login` on each Mac and complete GitHub sign-in. Run `rodeo connect` to share the local dashboard with devices on your account. Check `rodeo status` to see connected devices.
+Local work, including Goals, works without a Rodeo account. For optional remote access, run `rodeo login` on each Mac to sign in with GitHub, or `rodeo login --provider google` to use Google. Run `rodeo connect` to share the local dashboard with devices on your account. Check `rodeo status` to see connected devices.
 
 **Connected devices can use this Mac’s agents and terminals.** Open a Mac from [Devices](https://rdo.run/dashboard) to enable browser access. The hosted browser gateway can read traffic for that session. Turn off browser access in Devices when you no longer need it.
 

@@ -16,7 +16,7 @@ const commands = [
     ['--version', 'Print the installed version'],
   ]],
   ['Account', [
-    ['login', 'Link this Mac via GitHub'],
+    ['login', 'Use GitHub or --provider google'],
     ['logout', 'Sign out on this Mac'],
   ]],
   ['Remote access', [
@@ -166,15 +166,25 @@ export function createUI({ out, err }: Output, level: ColorSupportLevel = 0, col
       else out('Rodeo isn’t running. Start it with `rodeo start`.');
     },
     signedOut() {
-      if (pretty) row('Account', 'Not signed in' + hint('login'));
-      else out('Not signed in. Run `rodeo login` to connect this Mac.');
+      if (pretty) {
+        row('Account', 'Not signed in');
+        row('Google', accent('rodeo login --provider google'));
+        row('GitHub', accent('rodeo login'));
+      } else out('Not signed in. Run `rodeo login` for GitHub or `rodeo login --provider google` for Google.');
+    },
+    switchAccount(command: string) {
+      const logout = pretty ? accent('rodeo logout') : '`rodeo logout`';
+      const login = pretty ? accent(command) : '`' + command + '`';
+      out('Linked Google and GitHub sign-ins share this pairing.');
+      out('To transfer ownership, revoke this Mac at https://rdo.run/dashboard first.');
+      out(`Then run ${logout} and ${login} locally. Revoking disconnects remote access.`);
     },
     background() {
       out((pretty ? '  ' : '') + c.dim('Starting Rodeo in the background…'));
     },
-    browser(url: string) {
-      out(pretty ? '  ' + accent('↗ ') + 'Sign in with GitHub in your browser. Use this link if needed.' :
-        'Opening your browser to sign in with GitHub. If it doesn’t open, visit:');
+    browser(url: string, provider: string) {
+      out(pretty ? '  ' + accent('↗ ') + `Sign in with ${provider} in your browser. Use this link if needed.` :
+        `Opening your browser to sign in with ${provider}. If it doesn’t open, visit:`);
       out(link(clean(url)));
     },
   };

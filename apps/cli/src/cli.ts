@@ -1,4 +1,4 @@
-import { LocalRodeo, type MeshStatus } from './local.js';
+import { LocalRodeo, type LoginProvider, type MeshStatus } from './local.js';
 import type { createUI } from './ui.js';
 
 export type Deps = {
@@ -54,7 +54,7 @@ async function connect(rodeo: LocalRodeo, deps: Deps): Promise<number> {
   const { ui } = deps;
   if (!(await ensureRunning(rodeo, deps))) return 1;
   if (!(await rodeo.status()).signedIn) {
-    ui.error('Sign in first with `rodeo login`.');
+    ui.error('Sign in first with `rodeo login` for GitHub or `rodeo login --provider google` for Google.');
     return 1;
   }
   const last = await ui.wait('Connecting to Rodeo cloud', async () => {
@@ -83,21 +83,31 @@ async function disconnect(rodeo: LocalRodeo, deps: Deps): Promise<number> {
   return 0;
 }
 
-async function login(rodeo: LocalRodeo, deps: Deps): Promise<number> {
+async function login(rodeo: LocalRodeo, deps: Deps, provider: LoginProvider = 'github'): Promise<number> {
   const { ui } = deps;
   if (!(await ensureRunning(rodeo, deps))) return 1;
+  const retry = provider === 'google' ? 'rodeo login --provider google' : 'rodeo login';
   const current = await rodeo.status();
+  // Older hosts can keep the OAuth session after a rejected registration.
+  const unregistered = 'This Mac was not registered. Run `rodeo logout` locally, then use the original account or revoke the Mac on its dashboard before switching accounts.';
   if (current.signedIn) {
+    if (!current.device) throw Error(unregistered);
     ui.account(current, 'already');
+    ui.switchAccount(retry);
     return 0;
   }
-  const url = await rodeo.login();
-  ui.browser(url);
+  const name = provider === 'google' ? 'Google' : 'GitHub';
+  const url = await rodeo.login(provider);
+  ui.browser(url, name);
   deps.open(url);
-  const account = await ui.wait('Waiting for GitHub sign-in', async () => {
+  const account = await ui.wait(`Waiting for ${name} sign-in`, async () => {
     for (let waited = 0; waited < LOGIN_TIMEOUT_MS; waited += POLL_MS) {
       const cloud = await rodeo.status();
-      if (cloud.signedIn) return cloud;
+      if (cloud.signedIn) {
+        if (!cloud.device) throw Error(unregistered);
+        return cloud;
+      }
+      if (cloud.loginError) throw Error(cloud.loginError);
       await deps.sleep(POLL_MS);
     }
   });
@@ -105,7 +115,7 @@ async function login(rodeo: LocalRodeo, deps: Deps): Promise<number> {
     ui.account(account, 'login');
     return 0;
   }
-  ui.error('Timed out waiting for sign-in. Run `rodeo login` to try again.');
+  ui.error('Timed out waiting for sign-in. Run `' + retry + '` to try again.');
   return 1;
 }
 
@@ -120,7 +130,7 @@ export async function runCli(argv: string[], deps: Deps): Promise<number> {
   const [command, ...rest] = argv;
   const { ui } = deps;
   const rodeo = new LocalRodeo(deps.baseUrl, deps.localFetch);
-  if (rest.length) {
+  if (command !== 'login' && rest.length) {
     ui.help('Expected a single command.');
     return 1;
   }
@@ -140,8 +150,15 @@ export async function runCli(argv: string[], deps: Deps): Promise<number> {
         return 0;
       case 'status':
         return await status(rodeo, deps);
-      case 'login':
-        return await login(rodeo, deps);
+      case 'login': {
+        if (!rest.length) return await login(rodeo, deps);
+        const [flag, provider] = rest;
+        if (rest.length !== 2 || flag !== '--provider' || (provider !== 'github' && provider !== 'google')) {
+          ui.error('Usage: rodeo login [--provider google|github]');
+          return 1;
+        }
+        return await login(rodeo, deps, provider);
+      }
       case 'logout':
         return await logout(rodeo, deps);
       case 'connect':

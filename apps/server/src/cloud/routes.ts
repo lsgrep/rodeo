@@ -22,10 +22,14 @@ function page(title: string, body: string): string {
 }
 
 export function registerCloudRoutes(app: FastifyInstance, account: CloudAccount, mesh: Mesh) {
-  app.post('/api/cloud/login', async (req, reply) => {
+  app.post<{ Querystring: { provider?: string } }>('/api/cloud/login', async (req, reply) => {
     const origin = localOrigin(req);
     if (!origin) return reply.code(403).send({ error: 'Not allowed' });
-    return { url: await account.startLogin(origin + '/auth/callback') };
+    const { provider = 'github' } = req.query;
+    if (provider !== 'google' && provider !== 'github') {
+      return reply.code(400).send({ error: 'Choose google or github.' });
+    }
+    return { url: await account.startLogin(origin + '/auth/callback', provider) };
   });
 
   app.get('/api/cloud/status', async (req, reply) => {
@@ -61,9 +65,9 @@ export function registerCloudRoutes(app: FastifyInstance, account: CloudAccount,
       const html = reply.type('text/html; charset=utf-8');
       if (!localOrigin(req)) return html.code(403).send(page('Not allowed', 'Open this page on the Mac running Rodeo.'));
       const { code, error, error_description } = req.query;
-      const retry = ' Run <code>rodeo login</code> to try again.';
-      if (!code) {
-        const message = error_description ?? error ?? 'GitHub returned no sign-in code.';
+      const retry = ' Try again with <code>rodeo login --provider google</code> or <code>rodeo login</code> for GitHub.';
+      if (typeof code !== 'string' || !code.trim() || error !== undefined || error_description !== undefined) {
+        const message = String(error_description ?? error ?? 'No valid sign-in code was returned.');
         return html.code(400).send(page('Sign-in didn’t finish', escape(message) + retry));
       }
       try {

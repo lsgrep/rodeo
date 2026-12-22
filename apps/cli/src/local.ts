@@ -1,3 +1,6 @@
+import { SUPABASE_URL } from '../../server/src/cloud/config.js';
+
+export type LoginProvider = 'github' | 'google';
 export type Health = { ok: true; repoRoot: string };
 
 export type MeshStatus = {
@@ -9,7 +12,7 @@ export type MeshStatus = {
 };
 
 export type CloudStatus =
-  | { signedIn: false }
+  | { signedIn: false; loginError?: string }
   | {
       signedIn: true;
       account: { name: string; email?: string; handle?: string };
@@ -34,8 +37,25 @@ export class LocalRodeo {
     return this.request('GET', '/api/cloud/status');
   }
 
-  async login(): Promise<string> {
-    return (await this.request<{ url: string }>('POST', '/api/cloud/login')).url;
+  async login(provider: LoginProvider = 'github'): Promise<string> {
+    const path = provider === 'github' ? '/api/cloud/login' : '/api/cloud/login?provider=google';
+    const { url } = await this.request<{ url: string }>('POST', path);
+    if (provider === 'github') return url;
+    const authorize = new URL(url);
+    const params = authorize.searchParams;
+    if (params.get('provider') === provider) return url;
+
+    // A running pre-Google host ignores the query. Its PKCE verifier and
+    // callback work for either provider. Only adapt its exact Supabase request.
+    if (authorize.origin + authorize.pathname !== SUPABASE_URL + '/auth/v1/authorize' ||
+        authorize.username || authorize.password || authorize.hash || params.size !== 4 ||
+        params.get('provider') !== 'github' || params.get('redirect_to') !== this.baseUrl + '/auth/callback' ||
+        params.get('code_challenge_method') !== 's256' || !/^[\w-]{43}$/.test(params.get('code_challenge') ?? '')) {
+      throw Error('This session host does not support Google sign-in. Update and restart Rodeo, then try again.');
+    }
+    params.set('provider', provider);
+    params.set('scopes', 'openid');
+    return authorize.href;
   }
 
   async logout(): Promise<void> {
