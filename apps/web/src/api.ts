@@ -275,6 +275,12 @@ export const api = {
       body: '{}',
     }),
 
+  setSoloSettings: (soloId: string, settings: AgentOptions) =>
+    jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/settings`, {
+      method: 'POST',
+      body: JSON.stringify(settings),
+    }),
+
   sendSoloMessage: (soloId: string, text: string, images?: string[], texts?: string[], mentions?: LaunchMention[]) =>
     jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/messages`, {
       method: 'POST',

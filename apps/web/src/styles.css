@@ -106,23 +106,32 @@ button {
 }
 
 .sidebar-v2 {
+  min-height: 0;
   grid-row: 1 / -1;
   grid-column: 1;
   background: radial-gradient(ellipse 110% 170px at 0 0, var(--accent-soft), transparent), var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 14px 12px;
-  overflow-y: auto;
 }
 
+.sidebar-scroll {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 0 12px 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.sidebar-scroll > * { flex-shrink: 0; }
+
 .brand-v2 {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 2px 2px 14px;
-  margin-bottom: 6px;
+  margin: 14px 12px 6px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .brand-left {
@@ -245,7 +254,7 @@ button {
   border: 1px solid var(--accent-soft);
   border-radius: var(--radius);
   padding: 14px 9px 33px;
-  margin-top: 20px;
+  margin-top: auto;
   font-size: 11px;
   color: var(--text-secondary);
 }

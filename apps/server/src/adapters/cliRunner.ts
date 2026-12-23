@@ -258,9 +258,8 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     if (!opts.isolatedPrototype) ensureWorkspacesTrusted([safeCwd]);
 
     let args: string[] = [];
-    // Resumed native sessions keep the model they were started with.
     if (opts.nativeSessionId?.startsWith('-')) throw Error('Invalid session ID');
-    const flags = modelArgs(opts.provider, opts.nativeSessionId ? undefined : opts.settings, opts.effort);
+    const flags = modelArgs(opts.provider, opts.settings, opts.effort);
 
     const images = opts.isolatedPrototype ? opts.imagePaths?.map((file, index) => '/input/images/' + index + path.extname(file)) : opts.imagePaths;
     if (opts.isolatedPrototype && opts.imagePaths && images) {
@@ -413,7 +412,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     let currentPhase: LiveRunProgress['phase'] = 'starting';
     let currentHeadline = `Starting ${opts.provider.toUpperCase()} CLI in ${path.basename(safeCwd)}…`;
     let currentDetail = '';
-    let liveModel = opts.nativeSessionId ? undefined : opts.settings?.model || undefined;
+    let liveModel = opts.settings?.model || undefined;
     let liveContextTokens: number | undefined;
     let liveOutputTokens: number | undefined;
     let liveCostUsd: number | undefined;

@@ -160,3 +160,14 @@ test('the Inbox composer shows the current model and effort and only keeps choic
   assert.match(antigravity, />gemini-4-carbon-high</);
   assert.match(antigravity, /aria-label="Antigravity model, currently gemini-4-carbon-high"/);
 });
+
+test('the chat menu shows CLI reports until the user overrides them', () => {
+  const render = (model: string, effort: string) => renderToStaticMarkup(
+    React.createElement(LaunchModelMenu, {
+      provider: 'codex', defaults: initialAgents.codex, models: ['first', 'second'],
+      reported: { model: 'first', effort: 'high' }, value: { model, effort }, onChange() {},
+    })
+  );
+  assert.match(render('', ''), /currently first · High/);
+  assert.match(render('second', 'xhigh'), /currently second · Extra high/);
+});

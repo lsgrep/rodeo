@@ -764,6 +764,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     activeDetail?.kind === 'pipeline'
       ? activeDetail.pipeline.id
       : activeDetail?.solo.id || '';
+  const soloProvider = activeDetail?.kind === 'solo' ? activeDetail.solo.provider : undefined;
   const phaseFor = (run: RunRecord, progress = liveProgressMap[run.sessionId || run.id]) =>
     runActivity(run, progress);
   const goalsSignal = leadingSignal(Object.values(snapshot?.workSignals ?? {}));
@@ -828,25 +829,25 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     <div className="app-v2">
       {/* FULL-HEIGHT LEFT SIDEBAR */}
       <aside className="sidebar-v2">
-        <div>
-          <div className="brand-v2">
-            <a
-              href={device ? 'https://rdo.run/dashboard' : '/'}
-              target={device ? '_top' : undefined}
-              className="brand-left brand-home-link"
-              title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
-              onClick={(e) => {
-                if (device || !shouldInterceptNavigation(e)) return;
-                e.preventDefault();
-                navigateSpa('/');
-              }}
-            >
-              <RodeoIcon name="rodeoMark" size={30} />
-              <span>Rodeo</span>
-            </a>
-            <ThemeSwitcher />
-          </div>
+        <div className="brand-v2">
+          <a
+            href={device ? 'https://rdo.run/dashboard' : '/'}
+            target={device ? '_top' : undefined}
+            className="brand-left brand-home-link"
+            title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
+            onClick={(e) => {
+              if (device || !shouldInterceptNavigation(e)) return;
+              e.preventDefault();
+              navigateSpa('/');
+            }}
+          >
+            <RodeoIcon name="rodeoMark" size={30} />
+            <span>Rodeo</span>
+          </a>
+          <ThemeSwitcher />
+        </div>
 
+        <div className="sidebar-scroll">
           <div className="nav-group-label">Workspace</div>
           {(
             [
@@ -963,17 +964,17 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
               ))}
             </div>
           </nav>
-        </div>
 
-        <div className="sidebar-footer">
-          <div className="daemon-row">
-            <span className="live-dot" />
-            <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
-            <span className="version-chip" title={appVersion}>v{appVersion.replace(/\.0$/, "")}</span>
+          <div className="sidebar-footer">
+            <div className="daemon-row">
+              <span className="live-dot" />
+              <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
+              <span className="version-chip" title={appVersion}>v{appVersion.replace(/\.0$/, "")}</span>
+            </div>
+            <a href={`https://github.com/lsgrep/rodeo/tree/v${appVersion}`} target="_blank" rel="noreferrer">
+              Source code · AGPL-3.0
+            </a>
           </div>
-          <a href={`https://github.com/lsgrep/rodeo/tree/v${appVersion}`} target="_blank" rel="noreferrer">
-            Source code · AGPL-3.0
-          </a>
         </div>
       </aside>
 
@@ -1945,6 +1946,12 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         <RunComposer
                           key={activeRunId}
                           targetId={activeSessionTargetId}
+                          solo={activeDetail?.solo}
+                          live={liveProgress}
+                          models={soloProvider ? [...(agentModels[soloProvider] ?? []), snapshot?.agentDefaults?.[soloProvider].model ?? ''] : []}
+                          onSettingsSaved={settings => setActiveDetail(current =>
+                            current?.kind === 'solo' && current.solo.id === activeSessionTargetId
+                              ? { ...current, solo: { ...current.solo, settings } } : current)}
                           projectId={activeRunRecord.projectId}
                           onCancel={activeDetail?.kind === 'solo' && activeDetail.solo.status === 'running'
                             ? async () => {

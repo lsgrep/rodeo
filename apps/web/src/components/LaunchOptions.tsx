@@ -21,10 +21,10 @@ export function launchOptions(provider: ProviderId, defaults: AgentOptions, chos
 
 // The saved default comes first and selects ''. A blank default is the CLI's own choice.
 function items(saved: string, choices: readonly string[], label: (value: string) => string) {
-  return [saved, ...choices.filter((choice) => choice && choice !== saved)].map((choice) => ({
+  return [...new Set([saved, ...choices.filter(Boolean)])].map((choice) => ({
     value: choice === saved ? '' : choice,
     label: choice ? label(choice) : 'CLI default',
-    saved: choice === saved,
+    saved: !!choice && choice === saved,
   }));
 }
 
@@ -57,12 +57,14 @@ function Choices({
   );
 }
 
-// Model and effort for one Quick Launch, shown inside the composer. Defaults follow System → Overview.
+// Blank launch choices use System defaults. In chat, display the CLI's last
+// report for blank fields without turning that report into an override.
 export function LaunchModelMenu({
   provider,
   defaults,
   models,
   value,
+  reported,
   disabled,
   onChange,
 }: {
@@ -70,22 +72,24 @@ export function LaunchModelMenu({
   defaults: AgentOptions;
   models: string[];
   value: AgentOptions;
+  reported?: Partial<AgentOptions>;
   disabled?: boolean;
   onChange: (next: AgentOptions) => void;
 }) {
   const effort = separateEffort(provider);
-  const model = value.model || defaults.model;
-  const level = value.effort || defaults.effort;
-  const summary = [model || 'Default model', effort && level ? effortLabel(level) : ''].filter(Boolean).join(' · ');
+  const model = value.model || reported?.model || defaults.model || (reported ? 'CLI default model' : 'Default model');
+  const level = value.effort || reported?.effort || defaults.effort;
+  const effortText = level ? effortLabel(level) : reported ? 'Default effort' : '';
+  const summary = effort && effortText ? model + ' · ' + effortText : model;
   return (
     <Menu.Root>
       <Menu.Trigger
         className="composer-model-trigger"
         disabled={disabled}
         aria-label={agentNames[provider] + ' model' + (effort ? ' and effort' : '') + ', currently ' + summary}
-        title={'Model' + (effort ? ' and effort' : '') + ' for this run'}
+        title={reported ? summary : 'Model' + (effort ? ' and effort' : '') + ' for this run'}
       >
-        {summary}
+        {reported ? <><span>{model}</span>{effort && ' · ' + effortText}</> : summary}
         <ChevronDown size={12} aria-hidden="true" />
       </Menu.Trigger>
       <Menu.Portal>
@@ -95,7 +99,7 @@ export function LaunchModelMenu({
               title="Model"
               value={value.model}
               options={items(defaults.model, [...models, value.model], (id) => id)}
-              onChange={(next) => onChange({ ...value, model: next })}
+              onChange={(next) => onChange({ model: next, effort: effort ? value.effort : '' })}
             />
             {effort && (
               <Choices

@@ -298,6 +298,8 @@ export class RodeoDb {
       'ALTER TABLE solo_sessions ADD COLUMN last_used_at TEXT;',
       'ALTER TABLE solo_sessions ADD COLUMN project_id TEXT;',
       'ALTER TABLE solo_sessions ADD COLUMN goal_id TEXT;',
+      'ALTER TABLE solo_sessions ADD COLUMN agent_model TEXT;',
+      'ALTER TABLE solo_sessions ADD COLUMN agent_effort TEXT;',
       'ALTER TABLE rsi_loops ADD COLUMN blueprint_json TEXT;',
       'ALTER TABLE runs ADD COLUMN status TEXT DEFAULT "idle";',
     ]) {
@@ -708,6 +710,7 @@ export class RodeoDb {
     return {
       id,
       provider: r.provider as SoloSession['provider'],
+      settings: r.agent_model == null ? undefined : { model: String(r.agent_model), effort: String(r.agent_effort ?? '') },
       nativeId: r.native_id ? String(r.native_id) : undefined,
       title,
       summary: String(r.summary),
@@ -939,8 +942,8 @@ export class RodeoDb {
         `INSERT INTO solo_sessions (
           id, provider, native_id, title, summary, origin, internal_subrun, cwd,
           worktree_path, branch_name, lease_mode, status, diff_stat, transcript_path,
-          created_at, updated_at, last_used_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, last_used_at, agent_model, agent_effort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           native_id = COALESCE(excluded.native_id, solo_sessions.native_id),
           title = excluded.title,
@@ -972,7 +975,9 @@ export class RodeoDb {
         solo.transcriptPath ?? null,
         solo.createdAt ?? solo.updatedAt,
         solo.updatedAt,
-        solo.lastUsedAt ?? null
+        solo.lastUsedAt ?? null,
+        solo.settings?.model ?? null,
+        solo.settings?.effort ?? null
       );
     this.indexSearch('solo', solo.id, solo.provider, solo.title, `${solo.summary} ${solo.cwd}`);
     return solo.id;

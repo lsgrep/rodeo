@@ -21,6 +21,8 @@ Sign in through the agent CLI in a terminal under the same OS account that start
 
 In **System → Overview**, check which agents are installed and which quotas their CLIs report. An unavailable reading means the CLI supplied no usable value. Under **Agent defaults**, select the provider, model, and reasoning effort for new work. Choose **CLI default** to leave an option to the provider. Existing sessions and assigned routines keep their selections.
 
+Open a Solo conversation under **Runs** and use the model menu next to **Run** to switch models or reasoning effort. Changes apply to the next turn in that chat. Antigravity includes effort in its model names. Select **CLI default** to let the agent decide.
+
 ## Token usage and costs
 
 Open [System → Usage](http://127.0.0.1:4310/arena#usage) to see token counts and estimated USD costs for Claude Code, Codex and Antigravity. Select an agent or a date range to filter the chart and daily totals. Select a month to see days or a day to see hours in the host computer's time zone. Hover over a bar or use the arrow keys to inspect the totals.

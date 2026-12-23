@@ -56,6 +56,7 @@ export interface SessionTelemetry {
   shortId?: string;
   sessionName?: string;
   model?: string;
+  effort?: string;
   cliVersion?: string;
   gitBranch?: string;
   projectRootCwd: string;
@@ -75,6 +76,8 @@ export interface SessionTelemetry {
 export interface SoloSession {
   id: string;
   provider: ProviderId;
+  /** Blank fields leave this chat's model or effort to the CLI. */
+  settings?: AgentOptions;
   nativeId?: string;
   title: string;
   summary: string;

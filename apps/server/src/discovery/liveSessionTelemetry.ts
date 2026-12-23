@@ -77,6 +77,7 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
   projectRootCwd?: string;
   lastSubdirCwd?: string;
   model?: string;
+  effort?: string;
   cliVersion?: string;
   gitBranch?: string;
   contextTokens?: number;
@@ -120,6 +121,7 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
 
     let lastSubdirCwd: string | undefined;
     let model: string | undefined;
+    let effort: string | undefined;
     let cliVersion: string | undefined;
     let gitBranch: string | undefined;
     let contextTokens: number | undefined;
@@ -163,7 +165,11 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
             totalDurationSec = Math.round(o.totalDuration / 1000);
           }
         }
-        // Codex session_meta / token_count
+        // Codex records the active model and effort in the turn context.
+        if (o.type === 'turn_context' && !o.isSidechain) {
+          if (typeof o.payload?.model === 'string') model = o.payload.model;
+          effort = typeof o.payload?.effort === 'string' ? o.payload.effort : undefined;
+        }
         if (o.type === 'session_meta' && o.payload?.cwd && !projectRootCwd) {
           projectRootCwd = String(o.payload.cwd);
         }
@@ -176,6 +182,7 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
       projectRootCwd,
       lastSubdirCwd,
       model,
+      effort,
       cliVersion,
       gitBranch,
       contextTokens,
@@ -233,6 +240,7 @@ export function buildSoloTelemetry(params: {
     shortId: solo.nativeId ? solo.nativeId.slice(0, 8) : solo.id.slice(0, 8),
     sessionName: liveClaude?.name,
     model: jsonlMeta.model,
+    effort: jsonlMeta.effort,
     cliVersion: jsonlMeta.cliVersion || liveClaude?.version,
     gitBranch: jsonlMeta.gitBranch || solo.branchName,
     projectRootCwd,

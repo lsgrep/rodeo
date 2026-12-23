@@ -547,6 +547,7 @@ export async function createSessionHost(
       // so Web turns AND Live TUI turns appear together in 100% unified chronological order!
       indexer.refreshSingleSoloFromDisk(solo);
       solo = db.getSolo(id, true) || solo;
+      solo.settings = orchestrator.soloSettings(solo);
 
       const isHeadlessRunning = isSoloActive(solo.id);
       if (solo.status === 'running' && !isHeadlessRunning) {
@@ -1105,6 +1106,18 @@ export async function createSessionHost(
       autonomyMode: req.body.autonomyMode,
     });
     return { solo };
+  });
+
+  app.post<{ Params: { id: string } }>('/api/solos/:id/settings', async (req, reply) => {
+    const solo = db.getSolo(req.params.id, false);
+    if (!solo) return reply.code(404).send({ error: 'Session not found.' });
+    const settings = launchOptionsSchema(solo.provider).safeParse(req.body);
+    if (!settings.success)
+      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentNames[solo.provider] + ' supports.' });
+    db.db.prepare('UPDATE solo_sessions SET agent_model = ?, agent_effort = ? WHERE id = ?')
+      .run(settings.data.model, settings.data.effort, solo.id);
+    broadcast({ type: 'state.updated' });
+    return { ok: true };
   });
 
   app.post<{ Params: { id: string } }>('/api/solos/:id/stop', async (req) => {

@@ -230,11 +230,22 @@
 .studio-composer-actions {
   order: 1;
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-width: 0;
   justify-content: flex-end;
   align-items: center;
   gap: 6px;
 }
+.studio-composer-actions .composer-model-trigger {
+  min-width: 0;
+  max-width: min(310px, 100%);
+  white-space: nowrap;
+}
+.studio-composer-actions .composer-model-trigger span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-composer-actions .composer-model-trigger svg { flex-shrink: 0; }
 .studio-cancel:not([aria-busy="true"]) {
   position: relative;
   width: var(--control-small);

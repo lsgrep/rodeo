@@ -156,6 +156,7 @@ export class SessionOrchestrator {
     this.db.upsertSolo({
       id,
       provider: params.provider,
+      settings: withDefaults(params.provider, this.db.versions.agents()[params.provider], params.settings),
       title,
       summary: params.prompt.slice(0, 140),
       origin: params.origin || 'rodeo',
@@ -212,11 +213,16 @@ export class SessionOrchestrator {
         false,
         params.autonomyMode || 'autonomous',
         params.imagePaths,
-        isolated,
-        params.settings
+        isolated
       )
     );
     return this.db.getSolo(id)!;
+  }
+
+  public soloSettings(solo: SoloSession): AgentOptions {
+    if (solo.settings) return solo.settings;
+    // Existing native sessions keep the CLI's own choices until edited.
+    return solo.nativeId ? { model: '', effort: '' } : this.db.versions.agents()[solo.provider];
   }
 
   public async sendSoloTurn(
@@ -225,8 +231,7 @@ export class SessionOrchestrator {
     recordUserMsg = true,
     autonomy: AutonomyMode = 'autonomous',
     imagePaths?: string[],
-    isolatedPrototype = false,
-    settings?: AgentOptions
+    isolatedPrototype = false
   ) {
     // Serialize concurrent turns on the same solo session to prevent dual worktree writers (DEF-04).
     const existing = this.inFlightSolos.get(soloId);
@@ -239,8 +244,7 @@ export class SessionOrchestrator {
       recordUserMsg,
       autonomy,
       imagePaths,
-      isolatedPrototype,
-      settings
+      isolatedPrototype
     );
     this.inFlightSolos.set(soloId, turn);
     try {
@@ -259,8 +263,7 @@ export class SessionOrchestrator {
     recordUserMsg = true,
     autonomy: AutonomyMode = 'autonomous',
     imagePaths?: string[],
-    isolatedPrototype = false,
-    settings?: AgentOptions
+    isolatedPrototype = false
   ) {
     this.cancelledTargets.delete(soloId);
     const solo = this.db.getSolo(soloId, false);
@@ -328,7 +331,7 @@ export class SessionOrchestrator {
         messageId: placeholder.id,
         slotKey: soloId,
         roleLabel: PROVIDER_LABELS[solo.provider],
-        settings: withDefaults(solo.provider, this.db.versions.agents()[solo.provider], settings),
+        settings: this.soloSettings(solo),
         provider: solo.provider,
         cwd: targetDir,
         prompt: guardedPrompt,
