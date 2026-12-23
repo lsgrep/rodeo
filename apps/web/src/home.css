@@ -516,11 +516,17 @@ body:has(.home-shell),
   display: none;
 }
 
-:is([data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"]) .product-shot-dark {
+:is(
+  [data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"], [data-theme="chalk"],
+  [data-theme="lilac"], [data-theme="blush"], [data-theme="sepia"], [data-theme="newsprint"]
+) .product-shot-dark {
   display: none;
 }
 
-:is([data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"]) .product-shot-light {
+:is(
+  [data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"], [data-theme="chalk"],
+  [data-theme="lilac"], [data-theme="blush"], [data-theme="sepia"], [data-theme="newsprint"]
+) .product-shot-light {
   display: block;
 }
 

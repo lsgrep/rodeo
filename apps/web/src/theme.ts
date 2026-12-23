@@ -10,9 +10,19 @@ export const themes = [
   { id: 'graphite', name: 'Warm Graphite', light: false },
   { id: 'slate', name: 'Natural Slate', light: false },
   { id: 'charcoal', name: 'Neutral Charcoal', light: false },
+  { id: 'navy', name: 'Gilded Navy', light: false },
+  { id: 'orchid', name: 'Neon Orchid', light: false },
+  { id: 'citrus', name: 'Night Citrus', light: false },
+  { id: 'haze', name: 'Twilight Haze', light: false },
+  { id: 'carbon', name: 'Carbon Mono', light: false },
   { id: 'daylight', name: 'Soft Daylight', light: true },
   { id: 'coast', name: 'Coastal Mist', light: true },
   { id: 'meadow', name: 'Sage Paper', light: true },
+  { id: 'chalk', name: 'Clean Chalk', light: true },
+  { id: 'lilac', name: 'Lilac Dawn', light: true },
+  { id: 'blush', name: 'Peony Blush', light: true },
+  { id: 'sepia', name: 'Vintage Sepia', light: true },
+  { id: 'newsprint', name: 'Newsprint Mono', light: true },
 ] as const;
 
 export type ThemeId = (typeof themes)[number]['id'];

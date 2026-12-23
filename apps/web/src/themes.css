@@ -164,6 +164,81 @@
   --action: #f47878;
   --action-text: #2b0909;
 }
+[data-theme="carbon"] {
+  --bg-base: #060606;
+  --bg-panel: #0f0f0f;
+  --bg-sidebar: #000000;
+  --bg-topbar: #0a0a0a;
+  --bg-elevated: #191919;
+  --bg-input: #000000;
+  --text-primary: #f5f5f5;
+  --text-secondary: #bdbdbd;
+  --text-muted: #989898;
+  --accent: #e4e4e4;
+  --accent-bright: #ffffff;
+  --action: #f2f2f2;
+  --action-text: #0a0a0a;
+}
+[data-theme="orchid"] {
+  --bg-base: #130f1f;
+  --bg-panel: #1a152a;
+  --bg-sidebar: #0e0b17;
+  --bg-topbar: #161224;
+  --bg-elevated: #251e3a;
+  --bg-input: #0d0a15;
+  --text-primary: #f6f0fb;
+  --text-secondary: #c7bcd9;
+  --text-muted: #a195b9;
+  --accent: #e45fd3;
+  --accent-bright: #f49be9;
+  --action: #e45fd3;
+  --action-text: #2a0527;
+}
+[data-theme="citrus"] {
+  --bg-base: #11130e;
+  --bg-panel: #181b13;
+  --bg-sidebar: #0d0f0a;
+  --bg-topbar: #141610;
+  --bg-elevated: #22261b;
+  --bg-input: #0c0e09;
+  --text-primary: #f3f6ea;
+  --text-secondary: #c4cab4;
+  --text-muted: #9da48b;
+  --accent: #b5e03c;
+  --accent-bright: #d2f26f;
+  --action: #b5e03c;
+  --action-text: #172003;
+}
+[data-theme="navy"] {
+  --bg-base: #0c1322;
+  --bg-panel: #121b2e;
+  --bg-sidebar: #090e1a;
+  --bg-topbar: #0f1728;
+  --bg-elevated: #1b2640;
+  --bg-input: #080d18;
+  --text-primary: #f0f4fb;
+  --text-secondary: #b9c5db;
+  --text-muted: #93a1bc;
+  --accent: #ecc552;
+  --accent-bright: #f8dc8c;
+  --action: #ecc552;
+  --action-text: #211703;
+}
+[data-theme="haze"] {
+  --bg-base: #20242c;
+  --bg-panel: #282d37;
+  --bg-sidebar: #1b1e25;
+  --bg-topbar: #242831;
+  --bg-elevated: #30353f;
+  --bg-input: #191c23;
+  --text-primary: #eceff5;
+  --text-secondary: #c6cdd9;
+  --text-muted: #a6aebc;
+  --accent: #a9a1f7;
+  --accent-bright: #c9c3ff;
+  --action: #a9a1f7;
+  --action-text: #151033;
+}
 [data-theme="daylight"] {
   --bg-base: #f7f6f2;
   --bg-panel: #fffefa;
@@ -207,6 +282,81 @@
   --accent: #237b57;
   --accent-bright: #155e40;
   --action: #1c6b4a;
+  --action-text: #ffffff;
+}
+[data-theme="chalk"] {
+  --bg-base: #f4f4f6;
+  --bg-panel: #ffffff;
+  --bg-sidebar: #ebebee;
+  --bg-topbar: #fafafb;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --text-primary: #18181b;
+  --text-secondary: #45454d;
+  --text-muted: #62626b;
+  --accent: #2f6fe6;
+  --accent-bright: #1a50c4;
+  --action: #2360db;
+  --action-text: #ffffff;
+}
+[data-theme="lilac"] {
+  --bg-base: #f5f3fb;
+  --bg-panel: #fdfcff;
+  --bg-sidebar: #ece8f6;
+  --bg-topbar: #f9f8fd;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --text-primary: #211c33;
+  --text-secondary: #474060;
+  --text-muted: #5f5878;
+  --accent: #7556e0;
+  --accent-bright: #5334b8;
+  --action: #6040cc;
+  --action-text: #ffffff;
+}
+[data-theme="blush"] {
+  --bg-base: #fbf3f4;
+  --bg-panel: #fffcfc;
+  --bg-sidebar: #f4e8ea;
+  --bg-topbar: #fdf8f8;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --text-primary: #2e1a1f;
+  --text-secondary: #573c43;
+  --text-muted: #71555c;
+  --accent: #cb3d68;
+  --accent-bright: #a32650;
+  --action: #b8305c;
+  --action-text: #ffffff;
+}
+[data-theme="sepia"] {
+  --bg-base: #f4ecd9;
+  --bg-panel: #fbf5e6;
+  --bg-sidebar: #eae0c8;
+  --bg-topbar: #f7f0df;
+  --bg-elevated: #fffaf0;
+  --bg-input: #fffaf0;
+  --text-primary: #2a2213;
+  --text-secondary: #54482f;
+  --text-muted: #6c5f44;
+  --accent: #a45f10;
+  --accent-bright: #824a07;
+  --action: #93540c;
+  --action-text: #ffffff;
+}
+[data-theme="newsprint"] {
+  --bg-base: #f6f6f6;
+  --bg-panel: #ffffff;
+  --bg-sidebar: #ececec;
+  --bg-topbar: #fbfbfb;
+  --bg-elevated: #ffffff;
+  --bg-input: #ffffff;
+  --text-primary: #111111;
+  --text-secondary: #404040;
+  --text-muted: #5e5e5e;
+  --accent: #333333;
+  --accent-bright: #0a0a0a;
+  --action: #171717;
   --action-text: #ffffff;
 }
 
@@ -255,7 +405,10 @@
   --success-soft: color-mix(in srgb, var(--success) 11%, transparent);
   --success-bg: var(--success-soft);
 }
-:is([data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"]) {
+:is(
+  [data-theme="daylight"], [data-theme="coast"], [data-theme="meadow"], [data-theme="chalk"],
+  [data-theme="lilac"], [data-theme="blush"], [data-theme="sepia"], [data-theme="newsprint"]
+) {
   color-scheme: light;
   --highlight-top: inset 0 1px 0 #ffffff66;
   --shadow: #1823320d;
