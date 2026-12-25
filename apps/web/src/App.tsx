@@ -1,3 +1,4 @@
+import { getDesktopBridge } from './desktop';
 import type { GoalViews } from './goalViews';
 import { goalRoute, machineId, navigateSpa, shouldInterceptNavigation, workspacePage } from './routing';
 import { version as appVersion } from '../package.json';
@@ -85,6 +86,8 @@ function pipelineIdFromHash(hash: string) {
 export function App({ goalViews }: { goalViews?: GoalViews }) {
   const hasGoals = !!goalViews;
   const device = machineId(location.hostname);
+  const desktop = getDesktopBridge();
+  const sourceRef = desktop?.sourceRef ?? `v${appVersion}`;
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   useEffect(() => {
     document.title = hasGoals ? 'Rodeo — Projects, Goals, Routines & Runs' : 'Rodeo — Projects, Routines & Runs';
@@ -120,8 +123,14 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       setView(next);
     };
     window.addEventListener('hashchange', navigate);
-    return () => window.removeEventListener('hashchange', navigate);
-  }, [hasGoals]);
+    const unsubscribe = desktop?.onNavigate((view) => {
+      location.hash = view;
+    });
+    return () => {
+      window.removeEventListener('hashchange', navigate);
+      unsubscribe?.();
+    };
+  }, [hasGoals, desktop]);
   useEffect(() => {
     const hash = view === 'results' ? '#results/'+problemId
       : view === 'problems' ? (actionRoute ? '#actions' : '#problems') + (problemId ? '/' + problemId : '')
@@ -410,6 +419,20 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     [snapshot?.runs]
   );
   const inbox = snapshot?.inbox || [];
+  const seenInbox = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!desktop || !snapshot?.inbox) return;
+    const items = snapshot.inbox;
+    void desktop.setBadgeCount(items.length);
+    const previous = seenInbox.current;
+    seenInbox.current = new Set(items.map(item => item.id));
+    if (!previous || (document.hasFocus() && !document.hidden)) return;
+    const added = items.filter(item => !previous.has(item.id));
+    if (added.length) {
+      const body = added.length === 1 ? added[0].title : `${added.length} new items in Inbox`;
+      void desktop.notify('Rodeo', body, 'inbox');
+    }
+  }, [desktop, snapshot?.inbox]);
   const savedChecks = snapshot?.savedChecks || [];
   const rules = snapshot?.rules || [];
 
@@ -830,20 +853,26 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       {/* FULL-HEIGHT LEFT SIDEBAR */}
       <aside className="sidebar-v2">
         <div className="brand-v2">
-          <a
-            href={device ? 'https://rdo.run/dashboard' : '/'}
-            target={device ? '_top' : undefined}
-            className="brand-left brand-home-link"
-            title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
-            onClick={(e) => {
-              if (device || !shouldInterceptNavigation(e)) return;
-              e.preventDefault();
-              navigateSpa('/');
-            }}
-          >
-            <RodeoIcon name="rodeoMark" size={30} />
-            <span>Rodeo</span>
-          </a>
+          {desktop ? (
+            <div className="brand-left" aria-label="Rodeo">
+              <RodeoIcon name="rodeoMark" size={24} />
+            </div>
+          ) : (
+            <a
+              href={device ? 'https://rdo.run/dashboard' : '/'}
+              target={device ? '_top' : undefined}
+              className="brand-left brand-home-link"
+              title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
+              onClick={(e) => {
+                if (device || !shouldInterceptNavigation(e)) return;
+                e.preventDefault();
+                navigateSpa('/');
+              }}
+            >
+              <RodeoIcon name="rodeoMark" size={30} />
+              <span>Rodeo</span>
+            </a>
+          )}
           <ThemeSwitcher />
         </div>
 
@@ -971,7 +1000,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
               <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
               <span className="version-chip" title={appVersion}>v{appVersion.replace(/\.0$/, "")}</span>
             </div>
-            <a href={`https://github.com/lsgrep/rodeo/tree/v${appVersion}`} target="_blank" rel="noreferrer">
+            <a href={`https://github.com/lsgrep/rodeo/tree/${sourceRef}`} target="_blank" rel="noreferrer">
               Source code · AGPL-3.0
             </a>
           </div>

@@ -1,0 +1,46 @@
+appId: run.rdo.desktop
+# Releases are published explicitly by the workflow.
+publish: null
+productName: Rodeo
+directories:
+  output: release
+files:
+  - dist/**/*
+  - assets/**/*
+  - package.json
+asarUnpack:
+  - dist/backend-runner.js
+extraResources:
+  - from: ../../dist/desktop-backend
+    to: backend
+    filter:
+      - "**/*"
+      - "!node_modules/**"
+  - from: ../../dist/desktop-backend/node_modules
+    to: backend/node_modules
+    filter:
+      - "**/*"
+mac:
+  icon: assets/icon.png
+  category: public.app-category.developer-tools
+  darkModeSupport: true
+  target:
+    - dmg
+    - zip
+dmg:
+  title: Rodeo
+  iconSize: 96
+  window:
+    width: 540
+    height: 360
+  contents:
+    - x: 150
+      y: 170
+    - x: 390
+      y: 170
+      type: link
+      path: /Applications
+protocols:
+  - name: Rodeo
+    schemes:
+      - rodeo

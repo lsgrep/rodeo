@@ -1,0 +1,22 @@
+{
+  "name": "@rodeo/desktop",
+  "version": "2.6.0",
+  "description": "Rodeo desktop app",
+  "author": "Rodeo",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc --noEmit && node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "npm run build && electron .",
+    "test": "node --import tsx --test test/*.test.ts",
+    "dist:dir": "electron-builder --dir --publish never",
+    "dist:mac": "electron-builder --mac --arm64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0"
+  },
+  "license": "AGPL-3.0-only"
+}

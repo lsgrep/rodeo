@@ -1,3 +1,5 @@
+import { getDesktopBridge } from './desktop';
+
 export const themes = [
   { id: 'midnight', name: 'Midnight Violet', light: false },
   { id: 'obsidian', name: 'Obsidian Pitch', light: false },
@@ -44,7 +46,13 @@ export function storedTheme(fallback: ThemeId = defaultTheme): ThemeId {
 export function applyTheme(id: ThemeId) {
   const root = document.documentElement;
   if (root.dataset.theme !== id) root.dataset.theme = id;
-  root.classList.toggle('dark', !themeById(id)?.light);
+  const isDark = !themeById(id)?.light;
+  root.classList.toggle('dark', isDark);
+  const desktop = getDesktopBridge();
+  if (desktop) {
+    const backgroundColor = getComputedStyle(root).getPropertyValue('--bg-base').trim();
+    void desktop.setTheme({ isDark, backgroundColor });
+  }
 }
 
 export const fonts = [

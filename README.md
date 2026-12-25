@@ -50,6 +50,12 @@ npm start
 
 Use `npm run dev` for live development. For the optional Goal VM, run `npm run setup:apple` from the repository root. With Go 1.26 installed, `npm run test:cli` builds, packs, installs and tests the full package in a temporary directory. Run `node dist/cli/rodeo.mjs start` to try the build. See [release instructions](docs/releasing.md).
 
+### macOS desktop app
+
+On Apple Silicon, [build the app or download a test build](docs/releasing.md#desktop-for-apple-silicon). For development, run `npm ci` and `npm run dev:desktop`. Run `npm run build:mesh` first if you want to pair devices from a source checkout.
+
+On first launch, the packaged app asks for a trusted project folder and opens the workspace automatically. It shares `~/.rodeo-core` with the installed CLI unless you set `RODEO_DATA_DIR`. It uses its own local listener and chooses a free port if the requested port is busy. Closing the window keeps Rodeo in the menu bar. **Quit Rodeo** stops its listener. Active agent sessions and a separate CLI listener can keep running.
+
 ### CLI commands
 
 Use `npx rdo.run <command>` or install with `npm install -g rdo.run` to use the `rodeo` executable. Run `rodeo --help` for the command list or `rodeo --version` for the version. Set `NO_COLOR=1` for plain text.

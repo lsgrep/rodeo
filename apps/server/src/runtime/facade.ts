@@ -25,7 +25,7 @@ function launch(entry: URL, repoRoot: string, webDist: string) {
 
 // Hold a separate connection for the lifetime of this listener, even with no
 // browser tabs open. Losing a tab or a streaming HTTP response never stops work.
-async function attach(control: string, entry: URL, repoRoot: string, webDist: string, quiet: boolean) {
+async function attach(control: string, entry: URL, repoRoot: string, webDist: string, quiet: boolean, reuseWorkspace: boolean) {
   const deadline = Date.now() + 30_000;
   do {
     const socket = createConnection(control);
@@ -37,12 +37,12 @@ async function attach(control: string, entry: URL, repoRoot: string, webDist: st
       for await (const line of lines) {
         const host = JSON.parse(line);
         if (!host.authenticated) throw Error('Restart the older session host before using this version of Rodeo.');
-        if (host.repoRoot !== repoRoot) {
+        if (!reuseWorkspace && host.repoRoot !== repoRoot) {
           throw Error('Rodeo is already running for ' + host.repoRoot +
             '. Start there or use a separate RODEO_DATA_DIR.');
         }
         if (!quiet) console.log('[Rodeo Server] Session host PID ' + host.pid);
-        return socket;
+        return { socket, repoRoot: host.repoRoot as string };
       }
       socket.destroy();
     } catch (err) {
@@ -67,7 +67,9 @@ function forward(client: Socket, path: string) {
   client.pipe(upstream).pipe(client);
 }
 
-export async function startFacade(repoRoot: string, webDist: string, entry: URL, quiet = false) {
+// A desktop listener can join the CLI's active workspace via its private control
+// socket. Explicit CLI launches still require the original working directory.
+export async function startFacade(repoRoot: string, webDist: string, entry: URL, quiet = false, reuseWorkspace = false) {
   const paths = sessionPaths();
   // Reserve the public port before starting the database owner. Forward raw
   // streams so WebSocket upgrades, streaming responses and backpressure survive.
@@ -76,7 +78,7 @@ export async function startFacade(repoRoot: string, webDist: string, entry: URL,
   await once(listener, 'listening');
   const address = listener.address();
   if (!address || typeof address === 'string') throw Error('Missing listener address');
-  const lease = attach(paths.control, entry, repoRoot, webDist, quiet).catch(error => {
+  const lease = attach(paths.control, entry, repoRoot, webDist, quiet, reuseWorkspace).catch(error => {
     listener.close();
     throw error;
   });
@@ -86,7 +88,7 @@ export async function startFacade(repoRoot: string, webDist: string, entry: URL,
       if (!client.destroyed) forward(client, paths.api);
     }, () => client.destroy());
   });
-  const owner = await lease;
+  const { socket: owner, repoRoot: activeRoot } = await lease;
   owner.resume();
   owner.on('error', () => owner.destroy());
   owner.on('close', () => {
@@ -98,5 +100,5 @@ export async function startFacade(repoRoot: string, webDist: string, entry: URL,
   process.once('SIGTERM', () => process.exit(0));
   const url = `http://127.0.0.1:${address.port}`;
   if (!quiet) console.log(`[Rodeo Server] Listening on ${url}`);
-  return { url, repoRoot };
+  return { url, repoRoot: activeRoot };
 }

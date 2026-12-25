@@ -3197,3 +3197,16 @@ details[open]:is(.scope-picker,.report-setup,.project-review,.quota-extra) > sum
   .agent-defaults .quota-card { display: grid; grid-row: span 4; grid-template-rows: subgrid; align-items: start; }
   .agent-defaults .vm-connection { align-content: start; }
 }
+
+/* Keep the window draggable around the Mac title bar controls. */
+html[data-desktop="true"][data-platform="darwin"] :is(.brand-v2, .topbar-v2) {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+html[data-desktop="true"][data-platform="darwin"] :is(.brand-v2, .topbar-v2)
+  :is(button, a, input, [role="button"], .workspace-search, .machine-status) {
+  -webkit-app-region: no-drag;
+}
+html[data-desktop="true"][data-platform="darwin"]:not([data-fullscreen="true"]) .brand-v2 {
+  padding-left: 68px;
+}

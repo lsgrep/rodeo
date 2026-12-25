@@ -11,3 +11,10 @@ __pycache__/
 *.db
 *.db-*
 *.sqlite*
+
+# Desktop packaging
+apps/desktop/release/
+apps/desktop/assets/
+*.p12
+*.p8
+*.keychain-db

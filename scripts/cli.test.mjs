@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -17,7 +17,11 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
     type: 'token_usage_record', timestamp: '2026-01-02T10:00:00',
     payload: { response_id: 'r', model: 'gpt-5.4', usage: { input_tokens: 10000, cached_input_tokens: 4000, output_tokens: 1000 } },
   }));
-  const env = { PATH: process.env.PATH, HOME: home, PORT: '0' };
+  // Agent discovery must not invoke a developer's installed CLIs. Some create
+  // their own configuration files even when asked only for their version.
+  mkdirSync(join(home, 'bin'));
+  symlinkSync(process.execPath, join(home, 'bin/node'));
+  const env = { PATH: join(home, 'bin') + ':/usr/bin:/bin', HOME: home, PORT: '0' };
   let server;
   t.after(async () => {
     if (server && server.exitCode === null && server.signalCode === null) {

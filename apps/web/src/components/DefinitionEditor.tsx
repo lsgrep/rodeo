@@ -1,5 +1,6 @@
 import { agentNames, metricTargets } from '@rodeo/protocol';
-import { Button } from './ui/button';
+import { getDesktopBridge } from '../desktop';
+import { ActionButton, Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { Picker, projectOptions } from './Controls';
@@ -11,7 +12,7 @@ import {
   type GoalFields,
   type RoutineFields,
 } from './CreationSettings';
-import { ChevronDown, SlidersHorizontal } from 'lucide-react';
+import { ChevronDown, FolderOpen, SlidersHorizontal } from 'lucide-react';
 import { UpgradeMentions, mentionChoices, resolveMentions } from './UpgradeMentions';
 import type { Goal, ProviderId, Project, ShipCommand } from '@rodeo/protocol';
 import { api } from '../api';
@@ -202,6 +203,20 @@ export function DefinitionEditor(props: EditorProps) {
 }
 
 function ProjectEditor(props: EditorProps) {
+  const desktop = getDesktopBridge();
+  const name = useRef<HTMLInputElement>(null);
+  const repos = useRef<HTMLTextAreaElement>(null);
+  const [folderError, setFolderError] = useState('');
+  async function chooseFolder() {
+    setFolderError('');
+    const folder = await desktop?.pickFolder();
+    if (!folder || !repos.current || !name.current) return;
+    const paths = repos.current.value.split('\n').map(s => s.trim()).filter(Boolean);
+    if (!paths.includes(folder)) repos.current.value = [...paths, folder].join('\n');
+    if (!name.current.value.trim()) name.current.value = folder.split('/').filter(Boolean).at(-1) || '';
+    repos.current.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
   return (
     <EditorForm
       {...props}
@@ -250,12 +265,19 @@ function ProjectEditor(props: EditorProps) {
     >
       <label>
         Project Name
-        <Input name="name" required />
+        <Input ref={name} name="name" required />
       </label>
       <label>
         Repository Paths · primary first, one per line
-        <Textarea className="mono" rows={3} name="repos" required />
+        <Textarea ref={repos} className="mono" rows={3} name="repos" required />
       </label>
+      {desktop && (
+        <ActionButton type="button" variant="outline" size="sm" action={chooseFolder}
+          busyLabel="Choosing folder…" onFailure={setFolderError}>
+          <FolderOpen size={13} /> Choose folder…
+        </ActionButton>
+      )}
+      {folderError && <p role="alert">{folderError}</p>}
       <label>
         GitHub Remote
         <Input name="github" placeholder="owner/repo" />
