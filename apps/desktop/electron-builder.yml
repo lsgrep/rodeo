@@ -41,6 +41,8 @@ dmg:
       type: link
       path: /Applications
 linux:
+  executableName: rodeo
+  maintainer: Rodeo <noreply@rdo.run>
   icon: assets/icon.png
   category: Development
   target:
