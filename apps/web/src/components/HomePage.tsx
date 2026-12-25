@@ -16,22 +16,39 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 export const homeTitle = 'Rodeo — Run coding agents side by side';
 
 const repo = 'https://github.com/lsgrep/rodeo';
+const latestVersion = '2.6.2';
 const releaseUrl = `${repo}/releases/latest`;
+const downloads = {
+  mac: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-arm64.dmg`,
+  linuxAppImage: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-x86_64.AppImage`,
+  linuxDeb: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-amd64.deb`,
+  windows: `${repo}/releases/download/v${latestVersion}/Rodeo.Setup.${latestVersion}.exe`,
+  cli: `${repo}/releases/latest/download/rdo.run.tgz`,
+};
 
 function QuickStart() {
   return (
     <div className="quickstart-block" id="download">
       <div className="quickstart-actions">
-        <a className="closing-primary" href={releaseUrl}>
+        <a className="closing-primary" href={downloads.mac}>
           <Download size={15} aria-hidden="true" />
           <span>Download Rodeo</span>
-          <ArrowUpRight size={15} aria-hidden="true" />
+          <span className="download-meta">macOS · v{latestVersion}</span>
         </a>
         <a className="closing-secondary" href={repo + '#install'}>
           <span>Setup guide</span>
           <ArrowRight size={15} aria-hidden="true" />
         </a>
       </div>
+      <nav className="download-platforms" aria-label="Downloads">
+        <a href={downloads.linuxAppImage}>Linux (.AppImage)</a>
+        <a href={downloads.linuxDeb}>Linux (.deb)</a>
+        <a href={downloads.windows}>Windows (.exe)</a>
+        <a href={downloads.cli}>CLI (.tgz)</a>
+        <a href={releaseUrl}>
+          All releases <ArrowUpRight size={12} aria-hidden="true" />
+        </a>
+      </nav>
       <p className="home-hint">
         Desktop app (macOS, Linux, Windows) &amp; CLI package · Open source · No Rodeo account needed
       </p>
@@ -214,9 +231,13 @@ export function HomePage({ appearance, account }: { appearance?: React.ReactNode
               <p>Use the CLIs you already have. Your provider’s usage limits apply.</p>
             </div>
             <div className="closing-actions">
-              <a className="closing-primary" href={releaseUrl}>
+              <a className="closing-primary" href={downloads.mac}>
                 <Download size={15} aria-hidden="true" />
                 <span>Download Rodeo</span>
+                <span className="download-meta">v{latestVersion}</span>
+              </a>
+              <a className="closing-secondary" href={releaseUrl}>
+                <span>Linux · Windows · CLI</span>
                 <ArrowUpRight size={15} aria-hidden="true" />
               </a>
               <a className="closing-secondary" href={repo}>
