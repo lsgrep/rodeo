@@ -43,6 +43,7 @@ dmg:
 linux:
   executableName: rodeo
   maintainer: Rodeo <noreply@rdo.run>
+  artifactName: Rodeo-${version}-${arch}.${ext}
   icon: assets/icon.png
   category: Development
   target:
