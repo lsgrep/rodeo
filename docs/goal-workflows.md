@@ -148,7 +148,7 @@ Goal discovery, investigation, proposals, review and implementation use a fresh 
 
 ### Setup
 
-On Apple Silicon, install [Apple Container](https://github.com/apple/container/releases) and run `npx rdo.run setup:apple` (or `npm run setup:apple` from a source checkout). Rodeo checks `~/.local/share/rodeo/apple-container/bin/container`, `/usr/local/bin/container` and `/opt/homebrew/bin/container`. Setup starts the service, builds `rodeo-agent:v1` from the dedicated [build directory](../apps/server/apple) and checks the CLI versions. Rebuild after changing the Dockerfile. If the builder cannot resolve registry names, set `RODEO_BUILD_DNS` to a reachable DNS resolver for setup. Runtime guests have no network interface beyond loopback.
+On Apple Silicon, install [Apple Container](https://github.com/apple/container/releases) and run `rodeo setup:apple` (or `npm run setup:apple` from a source checkout). Rodeo checks `~/.local/share/rodeo/apple-container/bin/container`, `/usr/local/bin/container` and `/opt/homebrew/bin/container`. Setup starts the service, builds `rodeo-agent:v1` from the dedicated [build directory](../apps/server/apple) and checks the CLI versions. Rebuild after changing the Dockerfile. If the builder cannot resolve registry names, set `RODEO_BUILD_DNS` to a reachable DNS resolver for setup. Runtime guests have no network interface beyond loopback.
 
 ### Sign in for goal runs
 

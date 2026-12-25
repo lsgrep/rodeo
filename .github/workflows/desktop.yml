@@ -1,9 +1,11 @@
-name: Desktop App
+name: Release Packages
 
 on:
   push:
     branches: [main]
-    tags: ['desktop-v*']
+    tags:
+      - 'v*'
+      - 'desktop-v*'
   pull_request:
     paths:
       - 'apps/**'
@@ -16,20 +18,24 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Create a GitHub release for this build from main'
+        description: 'Publish macOS and CLI packages to a GitHub Release'
         type: boolean
         default: false
+      release_tag:
+        description: 'Optional tag name for manual release (e.g. v2.6.1)'
+        type: string
+        default: ''
 
 concurrency:
-  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
-  macos:
-    name: macOS (arm64)
+  build:
+    name: macOS & CLI packages
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -57,13 +63,18 @@ jobs:
         run: npm run build:desktop
       - name: Test the standalone CLI tarball
         run: node --test scripts/cli.test.mjs
+      - name: Pack standalone CLI release tarball
+        run: |
+          mkdir -p dist/release
+          tarball=$(npm pack ./dist/cli --pack-destination dist/release | tail -n 1)
+          cp "dist/release/${tarball}" dist/release/rdo.run.tgz
       - name: Package test builds
-        if: "!(startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release))"
+        if: "!(startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release))"
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: npm run dist:mac -w @rodeo/desktop
       - name: Package a release
-        if: startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release)
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release)
         env:
           CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
@@ -81,35 +92,75 @@ jobs:
           npm run dist:mac -w @rodeo/desktop
       - name: Verify disk image and launch the packaged backend
         run: npm run test:mac
+      - name: Stage release artifacts and checksums
+        run: |
+          cp apps/desktop/release/*.dmg dist/release/
+          cp apps/desktop/release/*.zip dist/release/
+          if ls apps/desktop/release/*.blockmap >/dev/null 2>&1; then
+            cp apps/desktop/release/*.blockmap dist/release/
+          fi
+          (cd dist/release && shasum -a 256 *.dmg *.zip *.tgz > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rodeo-desktop-macos-arm64
-          path: |
-            apps/desktop/release/*.dmg
-            apps/desktop/release/*.zip
-            apps/desktop/release/*.blockmap
+          name: rodeo-release-packages
+          path: dist/release/*
           if-no-files-found: error
           compression-level: 0
 
   release:
-    needs: macos
-    if: startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release)
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: rodeo-desktop-macos-arm64
+          name: rodeo-release-packages
           path: artifacts
-      - name: Publish desktop downloads
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           tag="$GITHUB_REF_NAME"
+          latest_flag="--latest"
           if [[ "$GITHUB_REF_TYPE" != tag ]]; then
-            tag="desktop-manual-$GITHUB_RUN_NUMBER"
+            tag="${{ inputs.release_tag }}"
+            if [[ -z "$tag" ]]; then
+              tag="release-manual-$GITHUB_RUN_NUMBER"
+              latest_flag="--latest=false"
+            fi
+          elif [[ "$tag" == desktop-v* ]]; then
+            latest_flag="--latest=false"
           fi
-          gh release create "$tag" artifacts/*.dmg artifacts/*.zip \
-            --target "$GITHUB_SHA" --title "Rodeo Desktop $tag" --generate-notes --latest=false
+
+          title="Rodeo ${tag#v}"
+          notes=$(cat <<EOF
+          ### Install
+
+          - **macOS Desktop App (Apple Silicon):** Download the \`.dmg\` below, drag **Rodeo** to **Applications**, and open it.
+          - **CLI Package (macOS & Linux, Node.js 24+):**
+            \`\`\`sh
+            npx --package=https://github.com/${GH_REPO}/releases/download/${tag}/rdo.run.tgz -- rodeo start
+            \`\`\`
+            Or install globally:
+            \`\`\`sh
+            npm install -g https://github.com/${GH_REPO}/releases/download/${tag}/rdo.run.tgz
+            \`\`\`
+
+          Verify downloads with the attached \`SHA256SUMS\`.
+          EOF
+          )
+
+          files=(artifacts/*.dmg artifacts/*.zip artifacts/*.tgz artifacts/SHA256SUMS)
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            gh release create "$tag" "${files[@]}" \
+              --target "$GITHUB_SHA" \
+              --title "$title" \
+              --notes "$notes" \
+              --generate-notes \
+              "$latest_flag"
+          fi

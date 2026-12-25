@@ -6,9 +6,9 @@ import { fonts, themes } from '../apps/web/src/theme.ts';
 const read = (file) => readFileSync('dist/site/' + file, 'utf8');
 const html = read('index.html');
 
-test('the public homepage offers the documented npm command without linking to local workspace routes', () => {
-  const command = 'npx rdo.run start';
-  assert.ok(html.includes(`<code id="commands">${command}</code>`));
+test('the public homepage links directly to GitHub Releases without npm or local workspace routes', () => {
+  assert.ok(html.includes('href="https://github.com/lsgrep/rodeo/releases/latest"'));
+  assert.doesNotMatch(html, /npmjs\.com\/package\/rdo\.run|npx rdo\.run/);
   assert.doesNotMatch(html, /href="(?:\/arena|\/api\/|http:\/\/127\.0\.0\.1)/);
 });
 

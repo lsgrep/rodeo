@@ -2,12 +2,11 @@ import React, { useEffect } from 'react';
 import {
   ArrowRight,
   ArrowUpRight,
-  Copy,
+  Download,
   Github,
   Globe,
   Laptop,
   Radio,
-  Terminal,
 } from 'lucide-react';
 import { ComparisonMatrix } from './HomeComparison';
 import { Features, GoalApproaches } from './HomeFeatures';
@@ -17,44 +16,24 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 export const homeTitle = 'Rodeo — Run coding agents side by side';
 
 const repo = 'https://github.com/lsgrep/rodeo';
-const startCommand = 'npx rdo.run start';
+const releaseUrl = `${repo}/releases/latest`;
 
 function QuickStart() {
-  const [label, setLabel] = React.useState('Copy');
-  const [enabled, setEnabled] = React.useState(false);
-
-  useEffect(() => setEnabled(Boolean(navigator.clipboard?.writeText)), []);
-  useEffect(() => {
-    if (label === 'Copy') return;
-    const timer = setTimeout(() => setLabel('Copy'), 2400);
-    return () => clearTimeout(timer);
-  }, [label]);
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(startCommand);
-      setLabel('Copied');
-    } catch {
-      window.getSelection()?.selectAllChildren(document.getElementById('commands')!);
-      setLabel('Copy manually');
-    }
-  }
-
   return (
-    <div className="quickstart-block">
-      <div className="home-command">
-        <span className="command-prompt" aria-hidden="true">
-          <Terminal size={16} />
-        </span>
-        <code id="commands">{startCommand}</code>
-        <button id="copy" hidden={!enabled} onClick={copy} type="button" aria-label="Copy start command">
-          <Copy size={14} aria-hidden="true" />
-          <span role="status">{label}</span>
-        </button>
+    <div className="quickstart-block" id="download">
+      <div className="quickstart-actions">
+        <a className="closing-primary" href={releaseUrl}>
+          <Download size={15} aria-hidden="true" />
+          <span>Download Rodeo</span>
+          <ArrowUpRight size={15} aria-hidden="true" />
+        </a>
+        <a className="closing-secondary" href={repo + '#install'}>
+          <span>Setup guide</span>
+          <ArrowRight size={15} aria-hidden="true" />
+        </a>
       </div>
       <p className="home-hint">
-        Run in your project folder with Git and Node.js 24+ · No Rodeo account needed ·{' '}
-        <a href={repo + '#quick-start'}>Setup guide</a>
+        macOS desktop app &amp; CLI package · Open source · No Rodeo account needed
       </p>
     </div>
   );
@@ -235,9 +214,10 @@ export function HomePage({ appearance, account }: { appearance?: React.ReactNode
               <p>Use the CLIs you already have. Your provider’s usage limits apply.</p>
             </div>
             <div className="closing-actions">
-              <a className="closing-primary" href="#commands">
-                <Terminal size={15} aria-hidden="true" />
-                <span>{startCommand}</span>
+              <a className="closing-primary" href={releaseUrl}>
+                <Download size={15} aria-hidden="true" />
+                <span>Download Rodeo</span>
+                <ArrowUpRight size={15} aria-hidden="true" />
               </a>
               <a className="closing-secondary" href={repo}>
                 <span>Explore on GitHub</span>
@@ -255,9 +235,9 @@ export function HomePage({ appearance, account }: { appearance?: React.ReactNode
         </div>
         <nav className="home-links" aria-label="Resources">
           <a href="#comparison">Comparison matrix</a>
-          <a href={repo + '#quick-start'}>Quick start</a>
+          <a href={repo + '#install'}>Install</a>
           <a href={repo + '/blob/main/docs/usage.md'}>User guide</a>
-          <a href="https://www.npmjs.com/package/rdo.run">npm</a>
+          <a href={repo + '/releases'}>Releases</a>
           <a href={repo + '/issues'}>Issues</a>
         </nav>
       </footer>
