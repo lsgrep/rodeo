@@ -18,11 +18,11 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Publish macOS and CLI packages to a GitHub Release'
+        description: 'Publish macOS, Linux, Windows, and CLI packages to a GitHub Release'
         type: boolean
         default: false
       release_tag:
-        description: 'Optional tag name for manual release (e.g. v2.6.1)'
+        description: 'Optional tag name for manual release (e.g. v2.6.2)'
         type: string
         default: ''
 
@@ -34,9 +34,9 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: macOS & CLI packages
-    runs-on: macos-15
+  cli:
+    name: CLI package & tests
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,15 +59,104 @@ jobs:
           npm run test:modules
           npm run test:restart
           (cd mesh && go test ./...)
-      - name: Build the dashboard, CLI and desktop shell
-        run: npm run build:desktop
-      - name: Test the standalone CLI tarball
-        run: node --test scripts/cli.test.mjs
+      - name: Build and test standalone CLI tarball
+        run: |
+          npm run build:cli
+          node --test scripts/cli.test.mjs
       - name: Pack standalone CLI release tarball
         run: |
           mkdir -p dist/release
           tarball=$(npm pack ./dist/cli --pack-destination dist/release | tail -n 1)
           cp "dist/release/${tarball}" dist/release/rdo.run.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rodeo-cli-package
+          path: dist/release/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+
+  linux:
+    name: Linux Desktop (x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mesh/go.mod
+          cache-dependency-path: mesh/go.sum
+      - run: npm ci
+      - name: Build desktop app
+        run: npm run build:desktop
+      - name: Package Linux (.AppImage & .deb)
+        run: npm run dist:linux -w @rodeo/desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rodeo-desktop-linux-x64
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    name: Windows Desktop (x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mesh/go.mod
+          cache-dependency-path: mesh/go.sum
+      - run: npm ci
+      - name: Build desktop app
+        run: npm run build:desktop
+      - name: Package Windows (.exe & .zip)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run dist:win -w @rodeo/desktop
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rodeo-desktop-windows-x64
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*-win.zip
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  macos:
+    name: macOS Desktop (arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: mesh/go.mod
+          cache-dependency-path: mesh/go.sum
+      - run: npm ci
+      - name: Build desktop app
+        run: npm run build:desktop
       - name: Package test builds
         if: "!(startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release))"
         env:
@@ -82,7 +171,6 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          # An empty CSC_LINK is interpreted as the current directory.
           if [[ -z "$CSC_LINK" ]]; then
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
             export CSC_IDENTITY_AUTO_DISCOVERY=false
@@ -92,23 +180,17 @@ jobs:
           npm run dist:mac -w @rodeo/desktop
       - name: Verify disk image and launch the packaged backend
         run: npm run test:mac
-      - name: Stage release artifacts and checksums
-        run: |
-          cp apps/desktop/release/*.dmg dist/release/
-          cp apps/desktop/release/*.zip dist/release/
-          if ls apps/desktop/release/*.blockmap >/dev/null 2>&1; then
-            cp apps/desktop/release/*.blockmap dist/release/
-          fi
-          (cd dist/release && shasum -a 256 *.dmg *.zip *.tgz > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rodeo-release-packages
-          path: dist/release/*
+          name: rodeo-desktop-macos-arm64
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
           if-no-files-found: error
           compression-level: 0
 
   release:
-    needs: build
+    needs: [cli, linux, windows, macos]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || (github.ref == 'refs/heads/main' && inputs.publish_release)
     runs-on: ubuntu-latest
     permissions:
@@ -116,13 +198,19 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: rodeo-release-packages
           path: artifacts
-      - name: Publish GitHub Release
+          merge-multiple: true
+      - name: Generate checksums and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          shopt -s nullglob
+          cd artifacts
+          files=(*.dmg *.AppImage *.deb *.exe *.zip *.tgz)
+          sha256sum "${files[@]}" > SHA256SUMS
+          files+=(SHA256SUMS)
+
           tag="$GITHUB_REF_NAME"
           latest_flag="--latest"
           if [[ "$GITHUB_REF_TYPE" != tag ]]; then
@@ -139,8 +227,10 @@ jobs:
           notes=$(cat <<EOF
           ### Install
 
-          - **macOS Desktop App (Apple Silicon):** Download the \`.dmg\` below, drag **Rodeo** to **Applications**, and open it.
-          - **CLI Package (macOS & Linux, Node.js 24+):**
+          - **macOS (Apple Silicon):** Download the \`.dmg\`, drag **Rodeo** to **Applications**, and open it.
+          - **Linux (x64):** Download the \`.AppImage\` or \`.deb\` package below.
+          - **Windows (x64):** Download the \`.exe\` installer or \`.zip\` archive below.
+          - **CLI Package (macOS, Linux & Windows, Node.js 24+):**
             \`\`\`sh
             npx --package=https://github.com/${GH_REPO}/releases/download/${tag}/rdo.run.tgz -- rodeo start
             \`\`\`
@@ -153,7 +243,6 @@ jobs:
           EOF
           )
 
-          files=(artifacts/*.dmg artifacts/*.zip artifacts/*.tgz artifacts/SHA256SUMS)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${files[@]}" --clobber
           else

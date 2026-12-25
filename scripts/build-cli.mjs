@@ -38,15 +38,17 @@ for (const file of ['Dockerfile', 'setup.sh']) {
   await copyFile('apps/server/apple/' + file, out + '/apple/' + file);
 }
 
-// One npm tarball serves both architectures on macOS and Linux.
-const os = ['darwin', 'linux'];
+// One tarball serves both architectures on macOS, Linux, and Windows.
+const os = ['darwin', 'linux', 'win32'];
 const cpu = ['arm64', 'x64'];
 for (const platform of os) {
+  const goos = platform === 'win32' ? 'windows' : platform;
+  const binName = platform === 'win32' ? 'rodeo-mesh.exe' : 'rodeo-mesh';
   for (const arch of cpu) {
-    const binary = resolve(out, 'mesh', platform + '-' + arch, 'rodeo-mesh');
+    const binary = resolve(out, 'mesh', platform + '-' + arch, binName);
     execFileSync('go', ['build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', binary, './cmd/rodeo-mesh'], {
       cwd: 'mesh', stdio: 'inherit',
-      env: { ...process.env, GOOS: platform, GOARCH: arch === 'x64' ? 'amd64' : arch, CGO_ENABLED: '0' },
+      env: { ...process.env, GOOS: goos, GOARCH: arch === 'x64' ? 'amd64' : arch, CGO_ENABLED: '0' },
     });
   }
 }

@@ -10,18 +10,19 @@
 - **Orchestrate pipelines** — Compare multiple agent approaches on the same task, review proposals, and promote the winning diff.
 - **Goals & investigations** — Define a product or engineering outcome, investigate with real evidence, compare designs, run checks, and track results over time.
 - **Memory, routines & integrations** — Capture project memory across runs, schedule recurring checks, connect GitHub, GitLab, or Jira, and plug in ACP agents.
-- **Access from anywhere** — Pair your Mac to reach your local workspace from the web or iOS while keeping code and execution on your machine.
+- **Access from anywhere** — Pair your computer to reach your local workspace from the web or iOS while keeping code and execution on your machine.
 
 ## Install
 
 Download the latest packages directly from [GitHub Releases](https://github.com/lsgrep/rodeo/releases/latest).
 
-### macOS Desktop App (Apple Silicon)
+### Desktop App (macOS, Linux & Windows)
 
-1. Download the `.dmg` from the [latest release](https://github.com/lsgrep/rodeo/releases/latest).
-2. Drag **Rodeo** to **Applications** and open it.
+- **macOS (Apple Silicon):** Download the `.dmg`, drag **Rodeo** to **Applications**, and open it.
+- **Linux (x64):** Download the `.AppImage` or `.deb` package.
+- **Windows (x64):** Download the `.exe` installer or `.zip` archive.
 
-### CLI Package (macOS & Linux)
+### CLI Package (macOS, Linux & Windows)
 
 Requires **Node.js 24+**, **Git**, and at least one agent CLI (`claude`, `codex`, or `agy`) installed and signed in.
 

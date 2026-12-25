@@ -42,10 +42,11 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
   const pack = execFileSync('npm', ['pack', './dist/cli', '--json', '--pack-destination', cwd]);
   const [pkg] = JSON.parse(pack);
   assert.ok(!pkg.files.some(entry => /(^|\/)(node_modules|\.env)|\.(db|map)$/.test(entry.path)));
-  for (const platform of ['darwin', 'linux']) {
+  for (const platform of ['darwin', 'linux', 'win32']) {
+    const binName = platform === 'win32' ? 'rodeo-mesh.exe' : 'rodeo-mesh';
     for (const arch of ['arm64', 'x64']) {
-      const path = 'mesh/' + platform + '-' + arch + '/rodeo-mesh';
-      assert.ok(pkg.files.some(entry => entry.path === path && (entry.mode & 0o111)), path);
+      const path = 'mesh/' + platform + '-' + arch + '/' + binName;
+      assert.ok(pkg.files.some(entry => entry.path === path && (platform === 'win32' || (entry.mode & 0o111))), path);
     }
   }
   for (const file of ['README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.txt', 'rodeo.mjs', 'cli.js', 'sessionHost.js', 'web/index.html',

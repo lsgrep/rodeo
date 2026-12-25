@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -165,7 +164,7 @@ func (c cloud) refresh(ctx context.Context) {
 	id := sha256.Sum256([]byte(home))
 	dir := fmt.Sprintf("/tmp/rodeo-%d-%x", os.Getuid(), id[:16])
 	stat, err := os.Lstat(dir)
-	if err != nil || !stat.IsDir() || stat.Mode().Perm()&0077 != 0 || int(stat.Sys().(*syscall.Stat_t).Uid) != os.Getuid() {
+	if err != nil || !isOwnedPrivateDir(stat) {
 		return
 	}
 	token, err := os.ReadFile(filepath.Join(home, "auth.token"))

@@ -23,10 +23,11 @@ type Options = { binary?: string; relay?: string; socket: string; restartDelayMs
 
 // Select the packaged sidecar for this machine or the local build from source.
 export function meshBinary(): string | undefined {
+  const name = process.platform === 'win32' ? 'rodeo-mesh.exe' : 'rodeo-mesh';
   return [
     process.env.RODEO_MESH_BIN,
-    path.join(import.meta.dirname, 'mesh', process.platform + '-' + process.arch, 'rodeo-mesh'),
-    path.resolve(import.meta.dirname, '../../../../dist/mesh/rodeo-mesh'),
+    path.join(import.meta.dirname, 'mesh', process.platform + '-' + process.arch, name),
+    path.resolve(import.meta.dirname, '../../../../dist/mesh/' + name),
   ].find((candidate) => candidate && existsSync(candidate));
 }
 

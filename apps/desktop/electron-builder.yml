@@ -40,6 +40,20 @@ dmg:
       y: 170
       type: link
       path: /Applications
+linux:
+  icon: assets/icon.png
+  category: Development
+  target:
+    - AppImage
+    - deb
+win:
+  icon: assets/icon.png
+  target:
+    - nsis
+    - zip
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
 protocols:
   - name: Rodeo
     schemes:

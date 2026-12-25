@@ -1,6 +1,6 @@
 {
   "name": "@rodeo/desktop",
-  "version": "2.6.1",
+  "version": "2.6.2",
   "description": "Rodeo desktop app",
   "author": "Rodeo",
   "private": true,
@@ -12,7 +12,9 @@
     "dev": "npm run build && electron .",
     "test": "node --import tsx --test test/*.test.ts",
     "dist:dir": "electron-builder --dir --publish never",
-    "dist:mac": "electron-builder --mac --arm64 --publish never"
+    "dist:mac": "electron-builder --mac --arm64 --publish never",
+    "dist:linux": "electron-builder --linux --x64 --publish never",
+    "dist:win": "electron-builder --win --x64 --publish never"
   },
   "devDependencies": {
     "electron": "45.8.2",

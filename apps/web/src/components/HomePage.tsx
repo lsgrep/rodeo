@@ -33,7 +33,7 @@ function QuickStart() {
         </a>
       </div>
       <p className="home-hint">
-        macOS desktop app &amp; CLI package · Open source · No Rodeo account needed
+        Desktop app (macOS, Linux, Windows) &amp; CLI package · Open source · No Rodeo account needed
       </p>
     </div>
   );
