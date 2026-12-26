@@ -83,6 +83,8 @@ test('HomePage links to desktop releases and the npm CLI and shows demos without
   const html = renderToStaticMarkup(React.createElement(HomePage));
   assert.match(html, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
   assert.ok(html.includes('href="https://www.npmjs.com/package/rdo.run"'));
+  assert.ok(html.includes('npm install -g rdo.run'));
+  assert.ok(html.includes('href="https://github.com/lsgrep/rodeo#install-from-source"'));
   assert.doesNotMatch(html, /rdo\.run\.tgz/);
   assert.doesNotMatch(html, /Enter Arena|href="\/arena|googletagmanager/);
   assert.match(html, /Workspace demos/);

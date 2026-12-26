@@ -44,13 +44,16 @@ function QuickStart() {
         <a href={downloads.linuxAppImage}>Linux (.AppImage)</a>
         <a href={downloads.linuxDeb}>Linux (.deb)</a>
         <a href={downloads.windows}>Windows (.exe)</a>
-        <a href={downloads.cli}>CLI (npm)</a>
         <a href={releaseUrl}>
           All releases <ArrowUpRight size={12} aria-hidden="true" />
         </a>
       </nav>
       <p className="home-hint">
-        Desktop app (macOS, Linux, Windows) &amp; CLI package · Open source · No Rodeo account needed
+        Install the CLI <a href={downloads.cli}>from npm</a> with <code>npm install -g rdo.run</code>
+        {' '}or <a href={repo + '#install-from-source'}>build from source</a>.
+      </p>
+      <p className="home-hint">
+        Open source · No Rodeo account needed
       </p>
     </div>
   );
@@ -236,7 +239,7 @@ export function HomePage({ appearance, account }: { appearance?: React.ReactNode
                 <span>Download Rodeo</span>
                 <span className="download-meta">v{latestVersion}</span>
               </a>
-              <a className="closing-secondary" href={releaseUrl}>
+              <a className="closing-secondary" href="https://rdo.run/downloads/">
                 <span>Linux · Windows · CLI</span>
                 <ArrowUpRight size={15} aria-hidden="true" />
               </a>

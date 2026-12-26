@@ -9,6 +9,8 @@ const html = read('index.html');
 test('the public homepage links to desktop releases and the npm CLI without local workspace routes', () => {
   assert.ok(html.includes('href="https://github.com/lsgrep/rodeo/releases/latest"'));
   assert.ok(html.includes('href="https://www.npmjs.com/package/rdo.run"'));
+  assert.ok(html.includes('npm install -g rdo.run'));
+  assert.ok(html.includes('href="https://github.com/lsgrep/rodeo#install-from-source"'));
   assert.doesNotMatch(html, /rdo\.run\.tgz/);
   assert.doesNotMatch(html, /href="(?:\/arena|\/api\/|http:\/\/127\.0\.0\.1)/);
 });

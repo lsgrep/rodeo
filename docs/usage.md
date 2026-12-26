@@ -2,6 +2,10 @@
 
 [Back to the README](../README.md)
 
+## Start Rodeo
+
+Open the desktop app or install the CLI [from npm](../README.md#install-from-npm) or [from source](../README.md#install-from-source). Both CLI installs provide the same `rodeo` command. Run `rodeo start` in a trusted project directory, then open the local URL it prints. See [Unlock the dashboard](https://rdo.run/docs/cli/#unlock) for the token location.
+
 ## Start a session
 
 Open [Inbox](http://127.0.0.1:4310/arena#inbox). Choose the project, agent, and workspace mode. A Git worktree keeps changes on a separate checkout. In-place work edits the selected directory directly. Both modes allow commands to run with your account’s permissions.
@@ -63,7 +67,7 @@ Under **Projects & Rules**, review shared rules before syncing them to agent ins
 
 | Variable | Behavior |
 | --- | --- |
-| `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core` for npm installs and `~/.rodeo` for source checkouts. Use an absolute path. |
+| `RODEO_DATA_DIR` | Stores SQLite, worktrees, attachments, and local configuration. Defaults to `~/.rodeo-core` for both CLI installs and npx, or `~/.rodeo` for `npm start` in a development checkout. Use an absolute path. |
 | `PORT` | Sets the loopback listener port. Defaults to `4310`. |
 | `RODEO_AUTO_TRUST` | Trust settings stay unchanged unless set to `1`. Enabling auto-trust can trust discovered workspaces in Claude Code, Codex, and Antigravity and disable Claude Code auto-updates. |
 | `RODEO_WORKSPACE_ROOTS` | Adds directories for repository discovery alongside `~/code`. Separate paths with commas or colons. |

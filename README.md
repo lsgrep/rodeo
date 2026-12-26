@@ -16,18 +16,37 @@
 
 ### CLI (macOS, Linux & Windows)
 
-Install **Node.js 24+** and **Git**, then sign in to at least one agent CLI (`claude`, `codex`, or `agy`). From a trusted project directory, run
+Install **Node.js 24+** with npm and **Git**. Sign in to at least one agent CLI (`claude`, `codex`, or `agy`). Choose one of the two ways to install `rodeo`.
 
-```sh
-npx rdo.run@latest start
-```
+#### Install from npm
 
-To keep the `rodeo` command available, install [rdo.run](https://www.npmjs.com/package/rdo.run) globally with npm.
+Install the [rdo.run package](https://www.npmjs.com/package/rdo.run) globally.
 
 ```sh
 npm install -g rdo.run
+```
+
+#### Install from source
+
+Install [Go 1.26 or later](https://go.dev/dl/), then build the CLI from the public repository. Start outside your project directory.
+
+```sh
+git clone https://github.com/lsgrep/rodeo.git
+cd rodeo
+npm ci
+npm run build:cli
+npm install -g --install-links ./dist/cli
+```
+
+#### Start Rodeo
+
+After either install, open a terminal in a trusted project directory.
+
+```sh
 rodeo start
 ```
+
+For a one-off run without a global install, use `npx rdo.run@latest start`. See the [CLI reference](https://rdo.run/docs/cli/) for dashboard access and configuration.
 
 ### CLI Commands
 
@@ -48,7 +67,9 @@ Choose your installer from [GitHub Releases](https://github.com/lsgrep/rodeo/rel
 - **Linux (x64):** Download the `.AppImage` or `.deb` package.
 - **Windows (x64):** Download the `.exe` installer or `.zip` archive.
 
-## Run from Source
+## Develop Rodeo
+
+To run the dashboard directly from a Rodeo checkout, run these commands at the repository root.
 
 ```sh
 npm ci

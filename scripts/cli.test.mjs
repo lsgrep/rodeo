@@ -42,6 +42,8 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
   assert.match(readme, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
   assert.ok(readme.includes('npx rdo.run@latest start'));
   assert.ok(readme.includes('npm install -g rdo.run'));
+  assert.ok(readme.includes('#### Install from source'));
+  assert.ok(readme.includes('npm run build:cli\nnpm install -g --install-links ./dist/cli'));
   assert.doesNotMatch(readme, /rdo\.run\.tgz/);
   const pack = execFileSync('npm', ['pack', './dist/cli', '--json', '--pack-destination', cwd]);
   const [pkg] = JSON.parse(pack);
