@@ -14,28 +14,18 @@
 
 ## Install
 
-Download the latest packages directly from [GitHub Releases](https://github.com/lsgrep/rodeo/releases/latest).
+### CLI (macOS, Linux & Windows)
 
-### Desktop App (macOS, Linux & Windows)
-
-- **macOS (Apple Silicon):** Download the `.dmg`, drag **Rodeo** to **Applications**, and open it.
-- **Linux (x64):** Download the `.AppImage` or `.deb` package.
-- **Windows (x64):** Download the `.exe` installer or `.zip` archive.
-
-### CLI Package (macOS, Linux & Windows)
-
-Requires **Node.js 24+**, **Git**, and at least one agent CLI (`claude`, `codex`, or `agy`) installed and signed in.
-
-Run directly from a trusted project directory:
+Install **Node.js 24+** and **Git**, then sign in to at least one agent CLI (`claude`, `codex`, or `agy`). From a trusted project directory, run
 
 ```sh
-npx --package=https://github.com/lsgrep/rodeo/releases/latest/download/rdo.run.tgz -- rodeo start
+npx rdo.run@latest start
 ```
 
-Or install the `rodeo` command globally from the release package:
+To keep the `rodeo` command available, install [rdo.run](https://www.npmjs.com/package/rdo.run) globally with npm.
 
 ```sh
-npm install -g https://github.com/lsgrep/rodeo/releases/latest/download/rdo.run.tgz
+npm install -g rdo.run
 rodeo start
 ```
 
@@ -49,6 +39,14 @@ rodeo start
 | `rodeo connect` | Connect this machine for remote access |
 | `rodeo disconnect` | Disconnect this machine from remote access |
 | `rodeo logout` | Sign out on this machine |
+
+### Desktop App (macOS, Linux & Windows)
+
+Choose your installer from [GitHub Releases](https://github.com/lsgrep/rodeo/releases/latest).
+
+- **macOS (Apple Silicon):** Download the `.dmg`, drag **Rodeo** to **Applications**, and open it.
+- **Linux (x64):** Download the `.AppImage` or `.deb` package.
+- **Windows (x64):** Download the `.exe` installer or `.zip` archive.
 
 ## Run from Source
 

@@ -23,7 +23,7 @@ const downloads = {
   linuxAppImage: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-x86_64.AppImage`,
   linuxDeb: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-amd64.deb`,
   windows: `${repo}/releases/download/v${latestVersion}/Rodeo.Setup.${latestVersion}.exe`,
-  cli: `${repo}/releases/latest/download/rdo.run.tgz`,
+  cli: 'https://www.npmjs.com/package/rdo.run',
 };
 
 function QuickStart() {
@@ -44,7 +44,7 @@ function QuickStart() {
         <a href={downloads.linuxAppImage}>Linux (.AppImage)</a>
         <a href={downloads.linuxDeb}>Linux (.deb)</a>
         <a href={downloads.windows}>Windows (.exe)</a>
-        <a href={downloads.cli}>CLI (.tgz)</a>
+        <a href={downloads.cli}>CLI (npm)</a>
         <a href={releaseUrl}>
           All releases <ArrowUpRight size={12} aria-hidden="true" />
         </a>

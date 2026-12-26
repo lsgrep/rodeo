@@ -230,13 +230,14 @@ jobs:
           - **macOS (Apple Silicon):** Download the \`.dmg\`, drag **Rodeo** to **Applications**, and open it.
           - **Linux (x64):** Download the \`.AppImage\` or \`.deb\` package below.
           - **Windows (x64):** Download the \`.exe\` installer or \`.zip\` archive below.
-          - **CLI Package (macOS, Linux & Windows, Node.js 24+):**
+          - **Latest npm CLI (macOS, Linux & Windows, Node.js 24+):**
             \`\`\`sh
-            npx --package=https://github.com/${GH_REPO}/releases/download/${tag}/rdo.run.tgz -- rodeo start
+            npx rdo.run@latest start
             \`\`\`
-            Or install globally:
+            Or install globally with npm.
             \`\`\`sh
-            npm install -g https://github.com/${GH_REPO}/releases/download/${tag}/rdo.run.tgz
+            npm install -g rdo.run
+            rodeo start
             \`\`\`
 
           Verify downloads with the attached \`SHA256SUMS\`.

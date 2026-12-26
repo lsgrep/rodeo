@@ -38,7 +38,11 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
   assert.equal(manifest.publishConfig.access, 'public');
   assert.ok(!manifest.private);
   assert.equal(manifest.dependencies['@rodeo/protocol'], undefined);
-  assert.match(readFileSync('dist/cli/README.md', 'utf8'), /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
+  const readme = readFileSync('dist/cli/README.md', 'utf8');
+  assert.match(readme, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
+  assert.ok(readme.includes('npx rdo.run@latest start'));
+  assert.ok(readme.includes('npm install -g rdo.run'));
+  assert.doesNotMatch(readme, /rdo\.run\.tgz/);
   const pack = execFileSync('npm', ['pack', './dist/cli', '--json', '--pack-destination', cwd]);
   const [pkg] = JSON.parse(pack);
   assert.ok(!pkg.files.some(entry => /(^|\/)(node_modules|\.env)|\.(db|map)$/.test(entry.path)));

@@ -79,10 +79,11 @@ test('SPA click interception respects modifier keys and non-primary mouse button
   assert.equal(shouldInterceptNavigation({ button: 0, defaultPrevented: true }), false);
 });
 
-test('HomePage renders the release download link and demos without npm or monetization surfaces', () => {
+test('HomePage links to desktop releases and the npm CLI and shows demos without monetization surfaces', () => {
   const html = renderToStaticMarkup(React.createElement(HomePage));
   assert.match(html, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
-  assert.doesNotMatch(html, /npmjs\.com\/package\/rdo\.run|npx rdo\.run/);
+  assert.ok(html.includes('href="https://www.npmjs.com/package/rdo.run"'));
+  assert.doesNotMatch(html, /rdo\.run\.tgz/);
   assert.doesNotMatch(html, /Enter Arena|href="\/arena|googletagmanager/);
   assert.match(html, /Workspace demos/);
   assert.equal(html.match(/<details>/g)?.length, 6);
