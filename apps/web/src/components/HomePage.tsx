@@ -16,7 +16,7 @@ import { ThemeSwitcher } from './ThemeSwitcher';
 export const homeTitle = 'Rodeo — Run coding agents side by side';
 
 const repo = 'https://github.com/lsgrep/rodeo';
-const latestVersion = '2.6.2';
+const latestVersion = '2.6.3';
 const releaseUrl = `${repo}/releases/latest`;
 const downloads = {
   mac: `${repo}/releases/download/v${latestVersion}/Rodeo-${latestVersion}-arm64.dmg`,

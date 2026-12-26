@@ -1,6 +1,6 @@
 {
   "name": "@rodeo/web",
-  "version": "2.6.2",
+  "version": "2.6.3",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
