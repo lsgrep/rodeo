@@ -998,7 +998,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             <div className="daemon-row">
               <span className="live-dot" />
               <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
-              <span className="version-chip" title={appVersion}>v{appVersion.replace(/\.0$/, "")}</span>
+              <span className="version-chip" title={`Rodeo v${appVersion} · Built ${import.meta.env.VITE_BUILD_UTC}`}>v{appVersion}</span>
             </div>
             <a href={`https://github.com/lsgrep/rodeo/tree/${sourceRef}`} target="_blank" rel="noreferrer">
               Source code · AGPL-3.0

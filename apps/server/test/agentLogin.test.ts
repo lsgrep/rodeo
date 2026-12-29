@@ -34,10 +34,14 @@ exit 1
   assert.equal(resolveCliBinary('claude'), join(bin, 'claude'));
   assert.equal(pretrustLocalWorkspaces([repo]).trustedFoldersCount, 0);
   let terminal = '';
+  const timers = t.mock.method(globalThis, 'setTimeout');
   const turn = await runHeadlessAgentTurn({
     provider: 'claude', cwd: repo, prompt: 'hi', slotKey: 'test',
     onAnsiStream: (_, text) => { terminal += text; },
   });
+  const delays = timers.mock.calls.map(call => call.arguments[1]);
+  assert.ok(delays.includes(20 * 60_000), 'stop silent agents after 20 minutes');
+  assert.ok(delays.includes(24 * 60 * 60_000), 'allow active agents to run for a day');
   assert.equal(turn.exitCode, 1);
   assert.match(turn.text, /claude auth status/);
   assert.doesNotMatch(turn.text, /checkpoint|Continue Run/i);

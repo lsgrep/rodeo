@@ -738,10 +738,10 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       }
     };
 
-    // Activity-resetting watchdog (default: 20m of ZERO output = stalled; 90m max wall-clock cap)
+    // Activity-resetting watchdog (default: 20m of ZERO output = stalled; 24h max wall-clock cap)
     // Never kill a long RSI / backtest / SQL investigation at 6 minutes while it's actively progressing!
     const INACTIVITY_MS = opts.inactivityTimeoutMs ?? 20 * 60_000;
-    const MAX_WALL_MS = opts.maxWallClockMs ?? 90 * 60_000;
+    const MAX_WALL_MS = opts.maxWallClockMs ?? 24 * 60 * 60_000;
 
     let inactivityTimer: NodeJS.Timeout | undefined;
     const armInactivityWatchdog = () => {
