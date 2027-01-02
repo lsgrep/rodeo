@@ -8,8 +8,6 @@ import { safeLine, safeSourceContents } from '../services/upgradeContext.js';
 
 const field = z.string().trim().min(1).max(32000);
 const draft = z.object({
-  tag: field,
-  description: field,
   blueprint: z.object({
     objective: field,
     groundTruthHarvest: field,
@@ -29,8 +27,8 @@ export async function draftStructuredRsiBlueprint(params: {
   settings: AgentDefaults;
   title: string;
   targetRepo: string;
-  goalHint: string;
-}): Promise<{ tag: string; description: string; blueprint: RsiBlueprint; warning?: string }> {
+  goalHint?: string;
+}): Promise<{ blueprint: RsiBlueprint; warning?: string }> {
   const repoDir = fs.existsSync(params.targetRepo) ? path.resolve(params.targetRepo) : process.cwd();
   let topEntries: string[] = [];
   try {
@@ -54,14 +52,12 @@ export async function draftStructuredRsiBlueprint(params: {
   const prompt = [
     `You are the Rodeo Goal & Routine Architect. Design a concrete, GitHub-native 6-pillar Recursive Self-Improvement (RSI) Blueprint for the following repository.`,
     `Title: ${params.title}`,
+    `Goal: ${params.goalHint || params.title}`,
     `Target Repository: ${repoDir}`,
-    `User Goal / Metric Hint: ${params.goalHint || params.title}`,
     `Repository Top-Level Entries: ${topEntries.join(', ')}`,
     docSnippet ? `Repository Excerpts:\n${docSnippet}` : '',
     `Output strictly ONE JSON object (no markdown fences) matching this exact schema:`,
     `{`,
-    `  "tag": "Short 3-6 word badge summarizing metric + harvest + gate",`,
-    `  "description": "1-sentence summary of what this routine measures, diagnoses, mutates, verifies, and proposes.",`,
     `  "blueprint": {`,
     `    "objective": "Concrete primary metric, target direction, and non-regression constraints.",`,
     `    "groundTruthHarvest": "Exact CLI commands, analytics/GSC/GA queries, or test fixtures to measure current baseline and rank the top gap.",`,
@@ -95,8 +91,6 @@ export async function draftStructuredRsiBlueprint(params: {
 
   return {
     warning: warning + ' Showing the built-in template.',
-    tag: 'Closed-Loop Metric · GitHub Draft PR Gate',
-    description: params.goalHint || `Closed-loop improvement cycle on ${path.basename(repoDir)}`,
     blueprint: {
       objective: `Improve ${params.goalHint || params.title} in ${repoDir} with measurable gain on the target metric and zero regressions on existing tests.`,
       groundTruthHarvest:

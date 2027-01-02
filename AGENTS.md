@@ -1,3 +1,3 @@
-# Rodeo website
+# Rodeo
 
-Read [Static website](docs/static-site.md) before changing the homepage. Use the static site build only. Website changes do not require an npm release.
+Read [Using Rodeo](docs/usage.md) for behavior and [Releasing Rodeo](docs/releasing.md) before publishing. Set a throwaway `RODEO_DATA_DIR` when you run tests or a second copy.

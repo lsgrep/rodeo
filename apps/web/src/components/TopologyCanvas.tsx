@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { useMemo, useState } from 'react';
 import {
   BaseEdge,
@@ -24,13 +25,16 @@ import {
   Zap,
 } from 'lucide-react';
 import { TopologyFlow } from './TopologyFlow';
-import type {
-  PipelineStage,
-  PipelineStageKind,
-  PipelineTask,
-  StageWorkspacePolicy,
+import {
+  initialAgents,
+  type AgentDefaults,
+  type PipelineStage,
+  type PipelineStageKind,
+  type PipelineTask,
+  type StageWorkspacePolicy,
 } from '@rodeo/protocol';
-import { ProviderGlyph } from './Icons';
+import { EffortGauge, ProviderGlyph } from './Icons';
+import { isBuiltInProvider, modelOptionSummary } from './LaunchOptions';
 import {
   TopologyInspector,
   type TopologyEditor,
@@ -39,11 +43,11 @@ import {
 import { HANDLE_Y, layoutTopology, linkCues, stageLocked, stageNumberless } from './topologyLayout';
 
 const KIND = {
-  work: { label: 'Solve', Icon: Hammer },
-  judge: { label: 'Judge', Icon: Scale },
-  integrate: { label: 'Integrate', Icon: GitMerge },
-  synthesize: { label: 'Synthesize', Icon: Combine },
-  verify: { label: 'Verify', Icon: Scale },
+  work: { get label() { return uiText('Solve'); }, Icon: Hammer },
+  judge: { get label() { return uiText('Judge'); }, Icon: Scale },
+  integrate: { get label() { return uiText('Integrate'); }, Icon: GitMerge },
+  synthesize: { get label() { return uiText('Synthesize'); }, Icon: Combine },
+  verify: { get label() { return uiText('Verify'); }, Icon: Scale },
 } satisfies Record<PipelineStageKind, { label: string; Icon: typeof Hammer }>;
 
 const WORKSPACE: Record<StageWorkspacePolicy, string> = {
@@ -58,6 +62,7 @@ type BriefData = { objective: string; criteria: number; checks: number; selected
 type StageData = {
   stage: PipelineStage;
   index: number;
+  agentDefaults?: AgentDefaults;
   selection: TopologySelection;
   select: Select;
   addTask: (sIdx: number) => string;
@@ -81,20 +86,34 @@ function BriefNode({ data }: NodeProps<Node<BriefData, 'brief'>>) {
         onClick={() => data.select({ type: 'brief' })}
       >
         <span className="topology-node-eyebrow">
-          <FileText size={13} /> Brief
-        </span>
-        <span className="topology-brief-text">{data.objective || 'Describe the problem…'}</span>
+          <FileText size={13} /> {uiText('Brief')}</span>
+        <span className="topology-brief-text">{data.objective || uiText('Describe the problem…')}</span>
         <span className="topology-brief-meta">
-          {data.criteria} criteria · {data.checks} checks
-        </span>
+          {data.criteria} {uiText('criteria ·')} {data.checks} {uiText('checks')}</span>
       </button>
       <Handle type="source" position={Position.Right} style={handleStyle} isConnectable={false} />
     </>
   );
 }
 
-function TaskChip({ task, selected, onClick }: { task: PipelineTask; selected: boolean; onClick: () => void }) {
+function TaskChip({
+  task,
+  agentDefaults,
+  selected,
+  onClick,
+}: {
+  task: PipelineTask;
+  agentDefaults?: AgentDefaults;
+  selected: boolean;
+  onClick: () => void;
+}) {
   const provider = task.provider && task.provider !== 'deferred' ? task.provider : undefined;
+  const builtIn = isBuiltInProvider(provider) ? provider : undefined;
+  const saved = builtIn ? agentDefaults?.[builtIn] ?? initialAgents[builtIn] : undefined;
+  const modelMeta =
+    builtIn && saved && (task.agentOptions?.model || task.agentOptions?.effort)
+      ? modelOptionSummary(builtIn, saved, task.agentOptions)
+      : undefined;
   return (
     <button
       type="button"
@@ -107,11 +126,17 @@ function TaskChip({ task, selected, onClick }: { task: PipelineTask; selected: b
         {provider ? (
           <ProviderGlyph provider={provider} size={13} tinted />
         ) : (
-          <CircleDashed size={13} aria-label="Chosen later" />
+          <CircleDashed size={13} aria-label={uiText('Chosen later')} />
         )}
         <b>{task.label}</b>
         <i className="topology-dot" aria-hidden="true" />
       </span>
+      {modelMeta && (
+        <span className="topology-task-model mono">
+          <span>{modelMeta.summary}</span>
+          {task.agentOptions?.effort && <EffortGauge level={task.agentOptions.effort} size={10.5} />}
+        </span>
+      )}
       <span className="topology-task-text">{task.instruction}</span>
     </button>
   );
@@ -146,13 +171,12 @@ function StageNode({ data }: NodeProps<Node<StageData, 'stage'>>) {
           <span>{WORKSPACE[stage.workspacePolicy]}</span>
           {stage.gate !== 'auto' && (
             <span data-tone="warn">
-              <Pause size={11} /> {stage.gate === 'pause_before' ? 'Before' : 'After'}
+              <Pause size={11} /> {stage.gate === 'pause_before' ? uiText('Before') : uiText('After')}
             </span>
           )}
           {stage.dynamicExpand && (
             <span data-tone="accent">
-              <Zap size={11} /> Adapts
-            </span>
+              <Zap size={11} /> {uiText('Adapts')}</span>
           )}
         </span>
       </button>
@@ -161,6 +185,7 @@ function StageNode({ data }: NodeProps<Node<StageData, 'stage'>>) {
           <TaskChip
             key={task.id}
             task={task}
+            agentDefaults={data.agentDefaults}
             selected={selection.type === 'task' && selection.taskId === task.id}
             onClick={() => select({ type: 'task', stageId: stage.id, taskId: task.id })}
           />
@@ -172,8 +197,7 @@ function StageNode({ data }: NodeProps<Node<StageData, 'stage'>>) {
           className="topology-add-agent"
           onClick={() => select({ type: 'task', stageId: stage.id, taskId: data.addTask(index) })}
         >
-          <Plus size={12} /> Agent
-        </button>
+          <Plus size={12} /> {uiText('Agent')}</button>
       )}
       <Handle type="source" position={Position.Right} style={handleStyle} isConnectable={false} />
     </div>
@@ -186,17 +210,13 @@ function AddNode({ data }: NodeProps<Node<AddData, 'add'>>) {
     <div className="topology-add">
       <Handle type="target" position={Position.Left} style={handleStyle} isConnectable={false} />
       <span className="topology-node-eyebrow">
-        <Plus size={13} /> Add stage
-      </span>
+        <Plus size={13} /> {uiText('Add stage')}</span>
       <button type="button" onClick={() => add('work')}>
-        <Hammer size={12} /> Work
-      </button>
+        <Hammer size={12} /> {uiText('Work')}</button>
       <button type="button" onClick={() => add('judge')}>
-        <Scale size={12} /> Judge
-      </button>
+        <Scale size={12} /> {uiText('Judge')}</button>
       <button type="button" onClick={() => add('synthesize')}>
-        <Combine size={12} /> Synthesis
-      </button>
+        <Combine size={12} /> {uiText('Synthesis')}</button>
     </div>
   );
 }
@@ -287,7 +307,14 @@ function TopologyMap({
     return {
       ...base,
       type: 'stage',
-      data: { stage: stages[box.stageIndex], index: box.stageIndex, selection, select, addTask: editor.addTask },
+      data: {
+        stage: stages[box.stageIndex],
+        index: box.stageIndex,
+        agentDefaults: editor.agentDefaults,
+        selection,
+        select,
+        addTask: editor.addTask,
+      },
     };
   });
   const edges: TopoEdge[] = graph.links.map((link) => ({

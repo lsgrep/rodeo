@@ -1,4 +1,4 @@
-import { launchPromptBlocks, referenceNames, type ReferenceInspection, type ReferenceKind } from '@rodeo/protocol';
+import { launchPromptBlocks, memoryFileLine, referenceNames, type MemoryRevision, type ReferenceInspection, type ReferenceKind } from '@rodeo/protocol';
 
 export interface PromptReference {
   token: string;
@@ -17,6 +17,7 @@ export interface PromptParts {
   references: PromptReference[];
   texts: string[];
   images: string[];
+  memories?: Pick<MemoryRevision, 'scope' | 'version' | 'text' | 'author'>[];
 }
 
 const kinds = new Map(Object.entries(referenceNames).map(([kind, name]) => [name as string, kind as ReferenceKind]));
@@ -29,9 +30,11 @@ export function parseMentionToken(token: string) {
 }
 
 function splitImages(text: string) {
-  const at = text.lastIndexOf('\n\n' + launchPromptBlocks.images);
+  const block = text.lastIndexOf(launchPromptBlocks.media) > text.lastIndexOf(launchPromptBlocks.images)
+    ? launchPromptBlocks.media : launchPromptBlocks.images;
+  const at = text.lastIndexOf('\n\n' + block);
   if (at < 0) return;
-  const images = text.slice(at + 2 + launchPromptBlocks.images.length).split('\n');
+  const images = text.slice(at + 2 + block.length).split('\n');
   if (images.every((line) => line.startsWith('/'))) return { rest: text.slice(0, at), images };
 }
 
@@ -51,6 +54,7 @@ function splitTexts(text: string) {
 function parseReference(line: string): PromptReference | undefined {
   let record: {
     reference?: unknown;
+    kind?: unknown;
     id?: unknown;
     context?: unknown;
     details?: unknown;
@@ -69,7 +73,7 @@ function parseReference(line: string): PromptReference | undefined {
   const inspect = record?.inspect;
   return {
     token, ...mention, context,
-    id: typeof record?.id === 'string' ? record.id : undefined,
+    id: typeof record?.id === 'string' && (!record.kind || record.kind === mention.kind) ? record.id : undefined,
     inspect: typeof inspect?.path === 'string' && typeof inspect.contents === 'string' ? inspect : undefined,
     truncated: record ? record.truncated === true : line.endsWith('…'),
     details: record ? record.details : line,
@@ -88,8 +92,30 @@ function splitReferences(text: string) {
     return { rest: text.slice(0, at) + (end < 0 ? '' : block.slice(end)), references };
 }
 
-// Blocks are appended as references, pasted texts, then images, so they are removed in reverse order.
+function splitMemories(text: string) {
+  const start = '\n\n' + launchPromptBlocks.memory + '\n<rodeo-memory>\n';
+  const end = '\n</rodeo-memory>';
+  const at = text.lastIndexOf(start);
+  if (at < 0 || !text.endsWith(end)) return;
+  try {
+    const rows = JSON.parse(text.slice(at + start.length, -end.length));
+    if (Array.isArray(rows) && rows.length && rows.every(row => typeof row?.text === 'string'
+      && typeof row.id === 'string' && Number.isInteger(row.version)
+      && (row.scope === 'personal' || row.scope === 'project')
+      && (row.author === 'agent' || row.author === 'owner')))
+      return { rest: text.slice(0, at), rows };
+  } catch { /* Leave malformed lookalikes visible in the request. */ }
+}
+
+// Native Codex history includes the tooling rule after the attachments. Unpack in reverse order.
 export function promptParts(text: string): PromptParts {
+  const { codexToolingSuffix } = launchPromptBlocks;
+  if (text.endsWith(codexToolingSuffix)) text = text.slice(0, -codexToolingSuffix.length);
+  const hint = '\n\n' + launchPromptBlocks.memoryHint;
+  if (text.endsWith(hint)) text = text.slice(0, -hint.length);
+  const memories = splitMemories(text);
+  if (memories) text = memories.rest;
+  text = text.replace(memoryFileLine, '');
   const images = splitImages(text);
   const texts = splitTexts(images?.rest ?? text);
   const references = splitReferences(texts?.rest ?? images?.rest ?? text);
@@ -98,6 +124,7 @@ export function promptParts(text: string): PromptParts {
     references: references?.references ?? [],
     texts: texts?.texts ?? [],
     images: images?.images ?? [],
+    ...(memories && { memories: memories.rows }),
   };
 }
 
@@ -127,7 +154,7 @@ function mentionNodes(value: string): MdNode[] {
 }
 
 function splitMentions(node: MdNode) {
-  if (!node.children) return;
+  if (!node.children || node.type === 'link' || node.type === 'linkReference') return;
   node.children = node.children.flatMap((child) => {
     if (child.type === 'text') return mentionNodes(child.value ?? '');
     splitMentions(child);

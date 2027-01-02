@@ -1,36 +1,56 @@
-import { Square } from 'lucide-react';
+import { Dictation } from './Dictation';
+import { uiText } from '../workspaceText';
 import { useState } from 'react';
-import { initialAgents, type AgentOptions, type LiveRunProgress, type SoloSession } from '@rodeo/protocol';
-import { LaunchModelMenu } from './LaunchOptions';
+import { ListOrdered, Square, X } from 'lucide-react';
+import { RunContext } from './RunContext';
+import { initialAgents, isAcp, type AgentOptions, type LiveRunProgress, type SoloSession } from '@rodeo/protocol';
 import { api } from '../api';
 import { RunWord } from './Icons';
-import { usePastedAttachments } from './LaunchImages';
+import { messageAttachments } from './LaunchImages';
+import { LaunchModelMenu } from './LaunchOptions';
+import { type MessageDrafts, useMessageDraft } from './messageDrafts';
 import { UpgradeMentions } from './UpgradeMentions';
 import { useLaunchMentions } from './useLaunchMentions';
+import { shortcutKey } from './WorkspaceSearch';
 import { ActionButton, Button } from './ui/button';
 
-export function RunComposer({ targetId, solo, live, models, onSettingsSaved, projectId, onCancel, notify }: {
+export function RunComposer({ drafts, targetId, solo, live, models, onSettingsSaved, projectId, changingAutonomy, onCancel, notify }: {
+  drafts: MessageDrafts;
   targetId: string;
   solo?: SoloSession;
   live?: LiveRunProgress;
-  models: string[];
-  onSettingsSaved: (settings: AgentOptions) => void;
+  models?: string[];
+  onSettingsSaved?: (settings: AgentOptions) => void;
   projectId: string;
+  changingAutonomy?: boolean;
   onCancel?: () => Promise<void>;
   notify: (message: string) => void;
 }) {
-  const [text, setText] = useState('');
+  const draft = useMessageDraft(drafts, `solo:${targetId}`);
+  const [dictating, setDictating] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
-  const [sending, setSending] = useState(false);
+  const { text, sending } = draft;
   const mentions = useLaunchMentions(text, projectId);
-  const images = usePastedAttachments(sending, notify);
-  const canSend = !!targetId && !savingSettings && !sending && !mentions.unresolved && (mentions.hasRequest || images.attached);
+  const attachments = messageAttachments(draft, notify);
+  const queue = solo?.queuedMessages ?? [];
+  const interrupted = queue[0]?.interrupted;
+  const running = solo?.status === 'running';
+  const waiting = solo?.status === 'awaiting_approval';
+  // Session detail from a queue-capable host always includes an array, even
+  // when empty. A listener restart can leave an older host serving this tab.
+  const queueUnavailable = (running || waiting) && !Array.isArray(solo?.queuedMessages);
+  const queueing = !queueUnavailable && (running || waiting || queue.length > 0);
+  const setup = solo?.worktreeSetup?.status;
+  const blocked = setup && setup !== 'ready' && !(running && setup === 'running');
+  const canSend = !dictating && !!solo && !changingAutonomy && !savingSettings && !queueUnavailable && !blocked && !sending && !mentions.unresolved &&
+    (mentions.hasRequest || attachments.attached);
+  const action = queueing ? uiText('Queue') : uiText('Run');
 
   async function changeSettings(settings: AgentOptions) {
     setSavingSettings(true);
     try {
       await api.setSoloSettings(targetId, settings);
-      onSettingsSaved(settings);
+      onSettingsSaved?.(settings);
     } catch (error) {
       notify((error as Error).message);
     } finally {
@@ -40,60 +60,88 @@ export function RunComposer({ targetId, solo, live, models, onSettingsSaved, pro
 
   async function send() {
     if (!canSend) return;
-    setSending(true);
     try {
-      const message = text.trim();
-      const attachments = await images.encode();
-      const texts = images.texts();
       const refs = mentions.selected.length
         ? mentions.selected.map(({ kind, id, token }) => ({ kind, id, token }))
         : undefined;
-      await api.sendSoloMessage(targetId, message, attachments, texts, refs);
-      setText('');
-      images.clear();
+      const result = await draft.submit(async () =>
+        api.sendSoloMessage(targetId, text.trim(), await attachments.encode(), attachments.texts(), refs)
+      );
+      if (result?.queued) notify(uiText('Message queued'));
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Could not send the follow-up.');
-    } finally {
-      setSending(false);
+      notify(error instanceof Error ? error.message : uiText('Could not send the follow-up.'));
     }
   }
 
+  const pending = queue.length > 0 && (
+    <section className="solo-queue" aria-label={uiText('Queued messages')}>
+      <div role="status">
+        <ListOrdered size={14} aria-hidden="true" />
+        {queue.length} {uiText('queued')}{waiting ? (' ' + uiText('· Waiting for approval')) : !running && (' ' + uiText('· Paused'))}
+        {!running && !waiting && !blocked && (
+          <ActionButton variant="outline" size="sm" busyLabel="Resuming…" onFailure={notify}
+            action={async () => { await api.updateSoloQueue(targetId, queue[0].id, interrupted ? 'retry' : 'resume'); }}>
+            {interrupted ? uiText('Retry & resume') : uiText('Resume queue')}
+          </ActionButton>
+        )}
+      </div>
+      {interrupted && (
+        <p role="alert">{uiText('The host stopped during the first message. The agent may still be working. Check the session and files before retrying, or remove that message to skip it.')}</p>
+      )}
+      <ol>
+        {queue.map((message, index) => (
+          <li key={message.id}>
+            <span>{index + 1}</span>
+            <span title={message.text}>{message.text}</span>
+            <ActionButton variant="ghost" size="icon-sm" title={uiText('Remove from queue')}
+              aria-label={uiText('Remove queued message %@').replace('%@', String(index + 1))} busyLabel={uiText('Removing…')} onFailure={notify}
+              action={async () => { await api.updateSoloQueue(targetId, message.id, 'remove'); }}>
+              <X aria-hidden="true" />
+            </ActionButton>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+  if (blocked) return pending && <div className="studio-composer">{pending}</div>;
   return (
     <div className="studio-composer">
-      {images.previews}
+      {solo?.provider === 'agy' && !running && !waiting && (solo.telemetry?.contextTokens ?? 0) >= 20_000 &&
+        Date.now() - Date.parse(solo.updatedAt) >= 2 * 60 * 60_000 && (
+          <p className="section-hint" role="status">
+            {uiText('After two hours idle, Antigravity may need to process all')} {solo.telemetry?.contextTokens?.toLocaleString()} {uiText('tokens again. Start a new run with a short summary to save quota if you no longer need this history.')}</p>
+        )}
+      {pending}
+      {queueUnavailable && (
+        <p className="section-hint" role="status">
+          {uiText('This session host needs an update to queue messages. You can send your draft when the session is idle.')}</p>
+      )}
+      {attachments.previews}
       <UpgradeMentions
         inputId="run-follow-up"
         choices={mentions.choices}
         selected={mentions.selected}
         value={text}
         disabled={sending}
-        placeholder={images.attached ? 'Add instructions for the attachments…' : 'Follow up, @ to mention, paste an image or text…'}
-        onChange={setText}
+        placeholder={attachments.attached ? uiText('Add instructions for the attachments…') :
+          (queueing ? uiText('Queue a follow-up, @ to mention, paste or drop files…') : uiText('Follow up, @ to mention, paste or drop files…')) +
+          ` (/ · ${shortcutKey('I')})`}
+        onChange={text => draft.edit({ text })}
         onPreview={() => void send()}
-        composer={{ onPaste: images.onPaste, message: mentions.message, label: 'Follow up', chat: true }}
+        composer={{ onPaste: attachments.onPaste, message: mentions.message, label: uiText('Follow up'), chat: true }}
       />
       {mentions.unresolved && !mentions.message && (
-        <p className="section-hint" role="alert">Remove the incomplete reference and select it again with @.</p>
+        <p className="section-hint" role="alert">{uiText('Remove the incomplete reference and select it again with @.')}</p>
       )}
       <div className="studio-composer-actions">
-        {solo?.settings && (
-          <LaunchModelMenu
-            provider={solo.provider}
-            defaults={initialAgents[solo.provider]}
-            models={models}
-            value={solo.settings}
-            reported={{ model: live?.model || solo.telemetry?.model, effort: solo.telemetry?.effort }}
-            disabled={savingSettings || sending}
-            onChange={changeSettings}
-          />
-        )}
+        {solo && <RunContext session={solo} live={live} />}
         {onCancel && (
           <ActionButton
             variant="ghost"
             size="sm"
             className="studio-cancel"
-            title="Cancel run"
-            aria-label="Cancel run"
+            title={uiText('Cancel run')}
+            aria-label={uiText('Cancel run')}
             busyLabel="Cancelling…"
             action={onCancel}
             onFailure={notify}
@@ -101,16 +149,30 @@ export function RunComposer({ targetId, solo, live, models, onSettingsSaved, pro
             <Square fill="currentColor" aria-hidden="true" />
           </ActionButton>
         )}
+        {solo?.settings && !isAcp(solo.provider) && (
+          <LaunchModelMenu
+            provider={solo.provider}
+            defaults={initialAgents[solo.provider]}
+            models={models ?? []}
+            value={solo.settings}
+            reported={{ model: live?.model || solo.telemetry?.model, effort: solo.telemetry?.effort }}
+            disabled={savingSettings || sending}
+            onChange={changeSettings}
+          />
+        )}
+        <Dictation inputId="run-follow-up" value={text} disabled={sending}
+          busy={setDictating} notify={notify} edit={text => draft.edit({ text })} />
         <Button
           size="sm"
           className="studio-send"
-          title="Run (Enter)"
-          aria-label="Run"
+          title={`${action} (Enter)`}
+          aria-label={action}
           disabled={!canSend}
-          busyLabel={sending && 'Running…'}
+          busyLabel={sending && (queueing ? uiText('Queuing…') : uiText('Sending…'))}
           onClick={() => void send()}
         >
-          <RunWord />
+          {queueing ? uiText('Queue') : <RunWord />}
+          <span className="send-kbd" aria-hidden="true">↵</span>
         </Button>
       </div>
     </div>

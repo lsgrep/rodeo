@@ -1,7 +1,8 @@
+import { uiText } from '../workspaceText';
 import { agentNames, initialAgents } from '@rodeo/protocol';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
-import { CheckReport } from './CheckReport';
+import { MetricsReport } from './MetricsReport';
 import { UpgradeTimeline } from './UpgradeTimeline';
 import { useEffect, useRef, useState } from 'react';
 import type {
@@ -31,7 +32,6 @@ const examples: Record<DefinitionKind, string> = {
   goal: 'Raise the target to 2,500 and add a weekly activity metric.',
   routine: 'Move this routine to 9 AM on weekdays and catch up after sleep.',
   rule: 'Require regression tests for fixes and keep the rule under three sentences.',
-  check: 'Include the last five commits in the check output.',
 };
 const display = (v: unknown, kind?: DefinitionKind, fieldName?: string) => {
   if (v === undefined) return 'Unset';
@@ -42,6 +42,27 @@ const display = (v: unknown, kind?: DefinitionKind, fieldName?: string) => {
           `[${c.enabled === false ? 'off' : 'on'}] ${c.title ?? 'Check'}: ${c.criteria ?? ''}`
       )
       .join('\n\n');
+  }
+  if (kind === 'routine' && fieldName === 'steps' && Array.isArray(v)) {
+    return v
+      .map(
+        (s: { provider?: string; role?: string; instruction?: string }, i) =>
+          `[${i + 1}] ${s.role ?? 'Step'} (${s.provider ?? 'agent'}): ${s.instruction ?? ''}`
+      )
+      .join('\n\n');
+  }
+  if (kind === 'goal' && fieldName === 'additionalMetrics' && Array.isArray(v)) {
+    return v
+      .map(
+        (m: {
+          metricLabel?: string;
+          baselineValue?: string;
+          targetValue?: string;
+          direction?: string;
+        }) =>
+          `${m.metricLabel ?? 'Metric'}: ${m.baselineValue || '—'} → ${m.targetValue ?? ''} (${m.direction ?? 'higher'})`
+      )
+      .join('\n');
   }
   return typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 };
@@ -61,7 +82,11 @@ function ChangeDiff({
           <div className="upgrade-line">
             <strong>
               <span className="tag-soft">
-                {change.action === 'added' ? 'New ' : ''}
+                {change.action === 'added'
+                  ? uiText('New') + ' '
+                  : change.action === 'removed'
+                    ? 'Removed '
+                    : ''}
                 {names[change.kind]}
               </span>{' '}
               {change.label}
@@ -72,8 +97,10 @@ function ChangeDiff({
                 onClick={() => onRestore({ kind: change.kind, id: change.id })}
               >
                 {change.action === 'added'
-                  ? 'Undo creation'
-                  : 'Restore previous ' + names[change.kind].toLowerCase()}
+                  ? uiText('Undo creation')
+                  : change.action === 'removed'
+                    ? 'Restore ' + names[change.kind].toLowerCase()
+                    : 'Restore previous ' + names[change.kind].toLowerCase()}
               </Button>
             )}
           </div>
@@ -102,10 +129,10 @@ function ChangeDiff({
 
 function UpgradeReview({
   preview,
-  checks,
+  routines,
 }: {
   preview: UpgradePreview;
-  checks: DashboardSnapshot['savedChecks'];
+  routines: DashboardSnapshot['routines'];
 }) {
   const projects = preview.projects ?? [];
   const included = new Set(projects.flatMap((p) => p.targets.map(refKey)));
@@ -121,41 +148,40 @@ function UpgradeReview({
               <strong>{p.name}</strong>
               <span className="tag-soft">
                 {changes.length === 0
-                  ? 'Unchanged'
+                  ? uiText('Unchanged')
                   : changes.length === 1
-                    ? '1 change'
+                    ? uiText('1 change')
                     : changes.length + ' changes'}
               </span>
             </div>
             {p.matchReason && (
-              <p className="upgrade-match">Matched automatically · {p.matchReason}</p>
+              <p className="upgrade-match">{uiText('Matched automatically ·')} {p.matchReason}</p>
             )}
             {p.summary && <p className="page-sub">{p.summary}</p>}
             <details>
               <summary>
-                {p.repos.length} {p.repos.length === 1 ? 'repository' : 'repositories'} ·{' '}
-                {p.repos.reduce((n, r) => n + r.files.length, 0)} file excerpts
-              </summary>
+                {p.repos.length} {p.repos.length === 1 ? uiText('repository') : uiText('repositories')} ·{' '}
+                {p.repos.reduce((n, r) => n + r.files.length, 0)} {uiText('file excerpts')}</summary>
               {p.repos.map((repo) => (
                 <div key={repo.root}>
                   <code>{repo.root}</code>
                   <p>
                     {repo.available
-                      ? repo.files.join(' · ') || 'No matching files'
-                      : 'Repository unavailable'}
+                      ? repo.files.join(' · ') || uiText('No matching files')
+                      : uiText('Repository unavailable')}
                   </p>
                 </div>
               ))}
             </details>
             {changes.map((change) => {
               if (
-                change.kind !== 'check' ||
+                change.kind !== 'routine' ||
                 change.fields.some((f) => f.name === 'reportSources' || f.name === 'reportPeriod')
               )
                 return null;
               const field = change.fields.find((f) => f.name === 'reportView');
-              const series = checks.find((c) => c.id === change.id);
-              if (!field || !series?.entries[0]?.report) return null;
+              const routine = routines.find((r) => r.id === change.id);
+              if (!field || !routine?.readings[0]?.report) return null;
               const view = field.after;
               if (
                 view !== undefined &&
@@ -167,8 +193,8 @@ function UpgradeReview({
                 return null;
               return (
                 <div className="report-preview" key={change.id}>
-                  <h3>Layout preview · {series.title}</h3>
-                  <CheckReport series={{ ...series, reportView: view }} />
+                  <h3>{uiText('Layout preview ·')} {routine.title}</h3>
+                  <MetricsReport routine={{ ...routine, reportView: view }} />
                 </div>
               );
             })}
@@ -266,7 +292,7 @@ export function SystemUpgrades({
     setActivity([
       {
         kind: 'step',
-        title: restoreVersion ? 'Preparing restore preview' : 'Starting upgrade preview',
+        title: restoreVersion ? uiText('Preparing restore preview') : uiText('Starting upgrade preview'),
         elapsedMs: 0,
       },
     ]);
@@ -325,25 +351,22 @@ export function SystemUpgrades({
   }
 
   const example = scope
-    ? scope.kind === 'check' &&
-      snapshot.savedChecks.some((c) => c.id === scope.id && c.reportSources)
-      ? 'Show daily traffic as a line chart with a table of the underlying numbers.'
+    ? scope.kind === 'routine' && snapshot.routines.some((r) => r.id === scope.id && r.shape === 'metrics')
+      ? 'Show daily traffic as a line chart, every Monday at 9 AM.'
       : examples[scope.kind]
-    : 'Add a product status check for Supabase users, GA4 visitors and sessions with chat.';
+    : 'Add separate code review routines for each service, create a release goal, or schedule weekly metrics.';
   return (
     <div className="view-container upgrades" ref={top}>
       <div className="page-head">
         <div>
           <h2 className="page-title">
-            <RodeoIcon name="spark" size={19} /> System Upgrades
-          </h2>
+            <RodeoIcon name="spark" size={19} /> {uiText('System Upgrades')}</h2>
           <p className="page-sub">
-            Add a project or saved check, or update your projects, goals, routines, checks, MR reviews and shared rules.
-          </p>
+            {uiText('Add a project or routine, or update your projects, goals, routines, code reviews and shared rules.')}</p>
         </div>
         {current && (
           <span className="current-version">
-            <span className="live-dot" /> Current version <b>v{current}</b>
+            <span className="live-dot" /> {uiText('Current version')} <b>v{current}</b>
           </span>
         )}
       </div>
@@ -351,8 +374,7 @@ export function SystemUpgrades({
         <div role="alert">
           {loadError}{' '}
           <Button variant="outline" size="sm" onClick={() => setReload((n) => n + 1)}>
-            Retry
-          </Button>
+            {uiText('Retry')}</Button>
         </div>
       )}
       <div className="card upgrade-compose">
@@ -381,17 +403,17 @@ export function SystemUpgrades({
                   .map((p) => p.name)
                   .join(', ')
               : selected.length
-                ? 'Mentioned items + automatic project matching'
-                : 'Projects · Detect automatically'}
+                ? uiText('Mentioned items + automatic project matching')
+                : uiText('Projects · Detect automatically')}
           </summary>
-          <div className="upgrade-projects" role="group" aria-label="Project scope">
+          <div className="upgrade-projects" role="group" aria-label={uiText('Project scope')}>
             <div className="upgrade-line">
-              <b>Limit to projects</b>
+              <b>{uiText('Limit to projects')}</b>
               {snapshot.projects.length > 7 && (
                 <Input
                   type="search"
-                  placeholder="Find a project"
-                  aria-label="Find a project"
+                  placeholder={uiText('Find a project')}
+                  aria-label={uiText('Find a project')}
                   value={filter}
                   onChange={(e) => setFilter(e.target.value)}
                 />
@@ -403,7 +425,7 @@ export function SystemUpgrades({
                   selectProjects(projectIds.length ? [] : snapshot.projects.map((p) => p.id))
                 }
               >
-                {projectIds.length ? 'Use automatic matching' : 'Select all'}
+                {projectIds.length ? uiText('Use automatic matching') : uiText('Select all')}
               </Button>
             </div>
             <div className="project-options">
@@ -430,22 +452,21 @@ export function SystemUpgrades({
             <p className="page-sub">
               {projectIds.length
                 ? projectIds.length +
-                  ' selected · Includes their goals, routines, checks and rules. @ mentions add individual items.'
-                : 'Optional. Pick projects to override automatic matching. Mentioned items are always included.'}
+                  ' selected · Includes their goals, routines and rules. @ mentions add individual items.'
+                : uiText('Optional. Pick projects to override automatic matching. Mentioned items are always included.')}
             </p>
           </div>
         </details>
         <div className="upgrade-line">
           <span className="upgrade-note">
             {unresolved
-              ? 'Select a matching item for each @ mention or remove the unfinished mention.'
+              ? uiText('Select a matching item for each @ mention or remove the unfinished mention.')
               : projectIds.length
                 ? agent + ' reviews the selected items and relevant repository excerpts. Only Apply saves changes.'
                 : agent + ' includes mentions and finds related projects from your request. Only Apply saves changes.'}
           </span>
           <Button variant="default" busyLabel={busy === 'planning' && 'Reviewing projects…'} disabled={!canPreview} onClick={() => void plan()}>
-            <RodeoIcon name="spark" size={14} /> Preview changes
-          </Button>
+            <RodeoIcon name="spark" size={14} /> {uiText('Preview changes')}</Button>
         </div>
       </div>
       <div ref={review}>
@@ -461,7 +482,7 @@ export function SystemUpgrades({
         {preview && (
           <div className="card upgrade-review">
             <div className="upgrade-line">
-              <strong>Review changes</strong>
+              <strong>{uiText('Review changes')}</strong>
               <span className="mono">
                 v{preview.baseVersion} → v{preview.baseVersion + 1}
               </span>
@@ -472,14 +493,13 @@ export function SystemUpgrades({
                 {notice}
               </p>
             ))}
-            <UpgradeReview key={preview.token} preview={preview} checks={snapshot.savedChecks} />
+            <UpgradeReview key={preview.token} preview={preview} routines={snapshot.routines} />
             {stale && (
-              <div role="alert">A newer version exists. Preview again before applying.</div>
+              <div role="alert">{uiText('A newer version exists. Preview again before applying.')}</div>
             )}
             <div className="upgrade-line">
               <span className="upgrade-note">
-                Schedules and commands can run on future triggers. Rule files sync separately.
-              </span>
+                {uiText('Schedules and commands can run on future triggers. Rule files sync separately.')}</span>
               <div className="upgrade-buttons">
                 <Button
                   variant="outline"
@@ -490,26 +510,23 @@ export function SystemUpgrades({
                     setError('');
                   }}
                 >
-                  Discard
-                </Button>
+                  {uiText('Discard')}</Button>
                 <Button
                   variant="default"
                   disabled={!!busy || stale}
                   busyLabel={busy === 'applying' && 'Applying…'}
                   onClick={() => void apply()}
                 >
-                  Apply as v{preview.baseVersion + 1}
+                  {uiText('Apply as v')}{preview.baseVersion + 1}
                 </Button>
               </div>
             </div>
           </div>
         )}
       </div>
-      <h3>Version history</h3>
+      <h3>{uiText('Version history')}</h3>
       <p className="page-sub">
-        Restore creates a new version. Runs, metrics, repository files and earlier versions stay
-        intact.
-      </p>
+        {uiText('Restore creates a new version. Runs, metrics, repository files and earlier versions stay intact.')}</p>
       <div className="version-list">
         {versions.map((v) => (
           <div className="version-row" key={v.version}>
@@ -523,13 +540,13 @@ export function SystemUpgrades({
                     disabled={!!busy}
                     onClick={() => void plan(v.version)}
                   >
-                    Restore v{v.version}
+                    {uiText('Restore v')}{v.version}
                   </Button>
                 )}
               </div>
               <div className="version-meta">
                 <time dateTime={v.createdAt}>{new Date(v.createdAt).toLocaleString()}</time>
-                {v.version === current && <span>Current</span>}
+                {v.version === current && <span>{uiText('Current')}</span>}
               </div>
               {!!v.changes.length && (
                 <details>

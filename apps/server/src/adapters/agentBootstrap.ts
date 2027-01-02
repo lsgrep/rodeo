@@ -3,8 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { BootstrapStatus } from '@rodeo/protocol';
-import { WORKTREES_ROOT } from '../db/database.js';
-import { discoverLocalGitRepos } from '../db/defaultSeeds.js';
 
 const HOME = os.homedir();
 const CLAUDE_JSON_PATH = path.join(HOME, '.claude.json');
@@ -120,32 +118,16 @@ export function ensureWorkspacesTrusted(dirs: string[]): number {
 }
 
 /**
- * Pre-trusts discovered local Git workspaces (~/code/* and configured roots) plus ~/.rodeo/worktrees/* in bulk.
+ * Pre-trusts only explicitly registered workspace directories (never parent directories
+ * like ~/code or WORKTREES_ROOT, and never unscoped discovered repositories).
  */
 export function pretrustLocalWorkspaces(extraDirs: string[] = []): BootstrapStatus {
-  if (!autoTrust) return getBootstrapStatus();
-  const dirsToTrust: string[] = [...extraDirs, WORKTREES_ROOT];
-  for (const repo of discoverLocalGitRepos()) {
-    dirsToTrust.push(repo.fullPath);
-    dirsToTrust.push(path.dirname(repo.fullPath));
-  }
-  if (fs.existsSync(WORKTREES_ROOT)) {
-    try {
-      for (const repoEntry of fs.readdirSync(WORKTREES_ROOT, { withFileTypes: true })) {
-        if (!repoEntry.isDirectory()) continue;
-        const repoWtDir = path.join(WORKTREES_ROOT, repoEntry.name);
-        dirsToTrust.push(repoWtDir);
-        for (const wt of fs.readdirSync(repoWtDir, { withFileTypes: true })) {
-          if (wt.isDirectory()) dirsToTrust.push(path.join(repoWtDir, wt.name));
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  ensureWorkspacesTrusted(dirsToTrust);
-  return getBootstrapStatus();
+  const count = ensureWorkspacesTrusted(extraDirs);
+  return {
+    trustedFoldersCount: count,
+    autoUpdaterDisabled: autoTrust,
+    defaultAutonomy: 'autonomous',
+  };
 }
 
 export function getBootstrapStatus(): BootstrapStatus {
@@ -158,12 +140,12 @@ export function getBootstrapStatus(): BootstrapStatus {
 
 /**
  * Builds a clean environment for child agent CLIs that suppresses auto-updater prompts,
- * survey/banner interruptions, and parent-agent nesting locks while preserving all
- * user credentials (gcloud, Databricks, VictoriaLogs cookies, SSH, PATH).
+ * survey/banner interruptions, and parent-agent nesting locks. Configured
+ * worktrees supply a minimal environment plus the selected project variables.
  */
-export function buildUnattendedAgentEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+export function buildUnattendedAgentEnv(extra: Record<string, string> = {}, base = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...base,
     DISABLE_AUTOUPDATER: '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',

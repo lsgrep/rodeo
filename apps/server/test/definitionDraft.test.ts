@@ -75,7 +75,28 @@ test('previewing a new goal or routine only uses the submitted description', asy
     draft = { ...routine, ...change };
     await preview('routine', 'Review builds.', 422);
   }
-  draft = { ...routine, shape: 'saved_check', checkCommand: 'npm test' };
+  const { promptTemplate: _agent, provider: _codex, ...timed } = routine;
+  draft = { ...timed, shape: 'command', checkCommand: 'npm test' };
   await preview('routine', 'Check the build.', 422);
-  assert.equal((await preview('routine', 'Save the output of npm test.')).checkCommand, 'npm test');
+  assert.deepEqual(await preview('routine', 'Run npm test on weekdays at 9.'), {
+    kind: 'routine', catchUpOnWake: true, provider: 'claude', promptTemplate: '', onFail: 'inbox', ...(draft as object),
+  });
+  draft = { ...timed, shape: 'command', checkCommand: 'npm test', onFail: 'agent', provider: 'codex', promptTemplate: 'Fix it.' };
+  const fixed = await preview('routine', 'Run npm test and let Codex fix failures.');
+  assert.deepEqual([fixed.onFail, fixed.provider, fixed.promptTemplate], ['agent', 'codex', 'Fix it.']);
+  draft = { ...timed, shape: 'metrics', reportSources: ['ga4'], onFail: null, promptTemplate: 'Unused.' };
+  const metrics = await preview('routine', 'Read visitors on weekdays at 9.');
+  assert.deepEqual([metrics.reportSources, metrics.onFail, metrics.promptTemplate], [['ga4'], 'inbox', '']);
+  for (const change of [
+    { shape: 'metrics' },
+    { shape: 'metrics', reportSources: ['weather'] },
+    { shape: 'metrics', reportSources: ['ga4'], checkCommand: 'npm test' },
+    { shape: 'prompt', promptTemplate: 'Read them.', reportSources: ['ga4'] },
+    { shape: 'command', checkCommand: 'npm test', triggerKind: 'event', cronExpr: null },
+    { shape: 'script', checkCommand: 'npm test' },
+    { triggerKind: 'hourly', checkCommand: 'npm test' },
+  ]) {
+    draft = { ...timed, ...change };
+    await preview('routine', 'Run npm test.', 422);
+  }
 });

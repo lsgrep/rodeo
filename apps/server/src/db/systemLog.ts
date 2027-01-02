@@ -15,14 +15,16 @@ export class SystemLog {
       CREATE TRIGGER IF NOT EXISTS trim_system_log AFTER INSERT ON system_log BEGIN
         DELETE FROM system_log WHERE id <= NEW.id - 500;
       END;
-      CREATE TRIGGER IF NOT EXISTS log_run_started AFTER INSERT ON runs
-      WHEN NEW.session_kind != 'check' BEGIN
+      -- Earlier Live builds appended exception text to these warnings.
+      UPDATE system_log SET message = 'Live lookup failed'
+        WHERE source = 'Server' AND level = 'warning' AND message GLOB 'Live lookup failed · *';
+      CREATE TRIGGER IF NOT EXISTS log_run_started AFTER INSERT ON runs BEGIN
         INSERT INTO system_log(source,level,message,project_id)
         VALUES('Runs', CASE WHEN NEW.status='error' THEN 'error' ELSE 'info' END,
           NEW.provider || CASE WHEN NEW.origin='discovered_cli' THEN ' session discovered' ELSE ' run created' END || ' · ' || NEW.status, NEW.project_id);
       END;
       CREATE TRIGGER IF NOT EXISTS log_run_status AFTER UPDATE OF status ON runs
-      WHEN OLD.status != NEW.status AND NEW.session_kind != 'check' BEGIN
+      WHEN OLD.status != NEW.status BEGIN
         INSERT INTO system_log(source,level,message,project_id)
         VALUES('Runs', CASE WHEN NEW.status='error' THEN 'error' WHEN NEW.status='awaiting_approval' THEN 'warning' ELSE 'info' END,
           NEW.provider || ' · ' || OLD.status || ' → ' || NEW.status, NEW.project_id);
@@ -75,7 +77,7 @@ export function registerSystemLog(app: FastifyInstance, log: SystemLog) {
       '/api/upgrades/preview': 'Upgrade preview',
       '/api/upgrades/apply': 'Apply upgrade',
       '/api/definitions/draft': 'Definition draft',
-      '/api/checks/run': 'Run saved checks',
+      '/api/routines/run': 'Run all routines',
       '/api/discovery/rescan': 'Rescan sessions',
       '/api/ship/commit-push': 'Commit and push',
       '/api/ship/command': 'Ship command',
@@ -83,8 +85,8 @@ export function registerSystemLog(app: FastifyInstance, log: SystemLog) {
     if (!failed && !action[path]) return;
     const source = path.startsWith('/api/upgrades/')
       ? 'Upgrades'
-      : path === '/api/checks/run'
-        ? 'Checks'
+      : path === '/api/routines/run'
+        ? 'Scheduler'
         : 'Server';
     const result = failed ? 'failed · HTTP ' + reply.statusCode : 'completed';
     log.record(

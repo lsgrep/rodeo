@@ -33,6 +33,6 @@ console.log(JSON.stringify({type:'turn.completed'}));
   assert.equal((await runHeadlessAgentTurn({ ...params, nativeSessionId: 'old' })).exitCode, 1);
   const result = await runHeadlessAgentTurn(params);
   assert.notEqual(result.exitCode, 0);
-  assert.match(result.text, /Apple isolation|Git|git/);
+  assert.match(result.text, /Apple isolation|Docker|Git|git/);
   assert.equal(existsSync(join(cwd, 'argv')), false);
 });

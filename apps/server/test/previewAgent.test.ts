@@ -26,7 +26,7 @@ const blueprint = prompt.startsWith('You are the Rodeo Goal');
 const stage = blueprint ? 'blueprint' : scope ? 'scope' : audit ? 'audit' : routine ? 'routine' : goal ? 'goal' : 'plan';
 fs.appendFileSync(process.env.HOME + '/calls', JSON.stringify({provider,args,stage})+'\\n');
 if (prompt.includes('simulate-failure')) process.exit(1);
-const answer = blueprint ? {tag:'Sample',description:'Test',blueprint:{objective:'Test',groundTruthHarvest:'Check',traceForensics:'Trace',mutationRules:'Edit',fitnessGates:'Verify',promotionGate:'Review'}} : scope ? {matches:[]} : audit ? {issues:[]} :
+const answer = blueprint ? {blueprint:{objective:'Test',groundTruthHarvest:'Check',traceForensics:'Trace',mutationRules:'Edit',fitnessGates:'Verify',promotionGate:'Review'}} : scope ? {matches:[]} : audit ? {issues:[]} :
  routine ? {title:'Verify',triggerKind:'manual',promptTemplate:'Verify the result'} :
  goal ? {title:'Growth',brief:'Grow the product',metrics:[]} :
  {edits:[{kind:'agent',id:'defaults',patch:{provider:provider==='claude'?'codex':'claude'}}]};
@@ -64,8 +64,8 @@ else console.log(text);
     assert.equal((await draft('goal', 'Reach 1500 users and 50 DAU')).statusCode, 200);
     assert.equal((await draft('goal', 'Grow the product')).json().title, 'Growth');
     assert.equal((await draft('routine', 'Verify the result')).json().provider, provider);
-    const blueprint = { title: 'Test', targetRepo: home, goalHint: 'Test', settings };
-    assert.equal((await draftStructuredRsiBlueprint(blueprint)).tag, 'Sample');
+    const blueprint = { title: 'Test', targetRepo: home, settings };
+    assert.equal((await draftStructuredRsiBlueprint(blueprint)).blueprint.objective, 'Test');
     const fallback = await draftStructuredRsiBlueprint({ ...blueprint, title: 'simulate-failure' });
     assert.match(fallback.warning!, /built-in template/);
     const response = await app.inject({

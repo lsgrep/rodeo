@@ -6,6 +6,7 @@ declare const SOURCE_REF: string;
 const bridge: RodeoDesktopBridge = {
   isDesktop: true,
   sourceRef: SOURCE_REF,
+  beep: () => ipcRenderer.invoke('rodeo:beep'),
   platform: process.platform,
   getVersion: () => ipcRenderer.invoke('rodeo:get-version'),
   notify: (title, body, view) => ipcRenderer.invoke('rodeo:notify', { title, body, view }),

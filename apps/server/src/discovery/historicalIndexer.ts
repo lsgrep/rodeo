@@ -1,3 +1,4 @@
+import { claudeMessageText } from './claudeTranscript.js';
 import { antigravityLogs, agyTurns } from './antigravity.js';
 import { StringDecoder } from 'node:string_decoder';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +18,11 @@ import type { RodeoDb } from '../db/database.js';
 
 const HOME = os.homedir();
 const INDEXER_VERSION = 'v4';
+const CLAUDE_SOURCE = 'claude-v4';
+const CODEX_SQLITE_SOURCE = 'codex-sqlite-v2';
+const CODEX_THREAD_SOURCE = 'codex-thread-v2';
+const CODEX_LIVE_SOURCE = 'codex-live-v2';
+const AGY_SOURCE = 'agy-full-v2';
 
 interface TurnRecord {
   role: 'user' | 'assistant' | 'tool';
@@ -66,15 +72,19 @@ function forEachJsonlLine(filePath: string, onObj: (obj: Record<string, any>, li
         leftover = leftover.slice(nl + 1);
         if (!line) continue;
         lineIdx++;
+        let raw = line;
         if (
-          line.length > 350_000 &&
+          raw.length > 350_000 &&
           !filePath.endsWith('transcript_full.jsonl') &&
-          (line.includes('"base64"') || line.includes('data:image'))
+          (raw.includes('"base64"') || raw.includes('data:image'))
         ) {
-          continue;
+          raw = raw
+            .replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{1024,}"/g, '"data":"[base64 omitted]"')
+            .replace(/data:image\/[^";\s]+;base64,[A-Za-z0-9+/=]{1024,}/g, '[image base64 omitted]');
+          if (raw.length > 2_000_000) continue;
         }
         try {
-          const parsed = JSON.parse(line);
+          const parsed = JSON.parse(raw);
           if (parsed && typeof parsed === 'object') {
             onObj(parsed, lineIdx);
           }
@@ -84,12 +94,24 @@ function forEachJsonlLine(filePath: string, onObj: (obj: Record<string, any>, li
       }
     }
     leftover += decoder.end();
-    if (leftover.trim() && (leftover.length < 350_000 || filePath.endsWith('transcript_full.jsonl'))) {
-      try {
-        const parsed = JSON.parse(leftover.trim());
-        if (parsed && typeof parsed === 'object') onObj(parsed, ++lineIdx);
-      } catch {
-        // ignore
+    if (leftover.trim()) {
+      let raw = leftover.trim();
+      if (
+        raw.length > 350_000 &&
+        !filePath.endsWith('transcript_full.jsonl') &&
+        (raw.includes('"base64"') || raw.includes('data:image'))
+      ) {
+        raw = raw
+          .replace(/"data"\s*:\s*"[A-Za-z0-9+/=]{1024,}"/g, '"data":"[base64 omitted]"')
+          .replace(/data:image\/[^";\s]+;base64,[A-Za-z0-9+/=]{1024,}/g, '[image base64 omitted]');
+      }
+      if (raw.length <= 2_000_000 || filePath.endsWith('transcript_full.jsonl')) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') onObj(parsed, ++lineIdx);
+        } catch {
+          // ignore
+        }
       }
     }
   } catch {
@@ -148,9 +170,24 @@ function codexItems(histDb: DatabaseSync) {
     `SELECT item_type, item_json, created_at_ms
      FROM thread_items
      WHERE thread_id = ?
-       AND item_type IN ('userMessage', 'agentMessage', 'commandExecution', 'fileChange')
+       AND item_type IN (
+         'userMessage', 'agentMessage', 'commandExecution', 'fileChange',
+         'reasoning', 'webSearch', 'imageView', 'subAgentActivity',
+         'contextCompaction', 'sleep', 'mcpToolCall', 'imageGeneration',
+         'plan', 'collabAgentToolCall'
+       )
      ORDER BY rollout_ordinal ASC`
   );
+}
+
+function formatCodexFileChange(changes: unknown): string {
+  const list = Array.isArray(changes) ? changes : [];
+  const compact = list.map((c: any) => ({
+    path: c?.path,
+    kind: typeof c?.kind === 'string' ? c.kind : c?.kind?.type,
+    diff: typeof c?.diff === 'string' ? c.diff.slice(0, 6000) : undefined,
+  }));
+  return `fileChange ${JSON.stringify({ changes: compact }).slice(0, 16_000)}`;
 }
 
 function readCodexTurns(itemsStmt: ReturnType<typeof codexItems>, nativeId: string, updatedMs: number) {
@@ -172,11 +209,16 @@ function readCodexTurns(itemsStmt: ReturnType<typeof codexItems>, nativeId: stri
       if (r.item_type === 'userMessage') {
         finalAnswer = '';
         const parts = Array.isArray(item.content) ? item.content : [];
-        const txt = parts
-          .map((p: any) => p?.text || '')
-          .filter(Boolean)
-          .join('\n')
-          .trim();
+        const textParts = parts.map((p: any) => p?.text || '').filter(Boolean);
+        let txt = textParts.join('\n').trim();
+        const images = parts
+          .filter((p: any) => p?.type === 'localImage' || p?.type === 'image')
+          .map((p: any) => String(p?.path || p?.url || '').trim())
+          .filter((img: string) => img && !txt.includes(img) && !txt.includes(path.basename(img)));
+        if (images.length > 0) {
+          const markers = images.map((img: string) => `[Image: ${path.basename(img)}]`).join('\n');
+          txt = txt ? `${txt}\n${markers}` : markers;
+        }
         if (txt) {
           turns.push({ role: 'user', turnIndex: ++idx, createdAt: tsIso, content: txt });
         }
@@ -193,16 +235,130 @@ function readCodexTurns(itemsStmt: ReturnType<typeof codexItems>, nativeId: stri
           });
         }
       } else if (r.item_type === 'commandExecution' && item.command) {
-        const cmdStr =
-          `$ ${item.command}\n${String(item.aggregatedOutput || '').slice(0, 4000)}`.trim();
+        const out = String(item.aggregatedOutput || '').slice(0, 16_000).trim();
+        const exitLine =
+          typeof item.exitCode === 'number' &&
+          item.exitCode !== 0 &&
+          !/^Exit code \d+/i.test(out)
+            ? `Exit code ${item.exitCode}`
+            : '';
+        const cmdStr = [`$ ${item.command}`, exitLine, out].filter(Boolean).join('\n');
         turns.push({ role: 'tool', turnIndex: ++idx, createdAt: tsIso, content: cmdStr });
       } else if (r.item_type === 'fileChange' && item.changes) {
-        const chStr = JSON.stringify(item.changes).slice(0, 4000);
         turns.push({
           role: 'tool',
           turnIndex: ++idx,
           createdAt: tsIso,
-          content: `fileChange: ${chStr}`,
+          content: formatCodexFileChange(item.changes),
+        });
+      } else if (r.item_type === 'reasoning') {
+        const summary = Array.isArray(item.summary) ? item.summary.filter(Boolean).join('\n') : '';
+        const content = Array.isArray(item.content)
+          ? item.content
+              .map((c: any) => (typeof c === 'string' ? c : c?.text || ''))
+              .filter(Boolean)
+              .join('\n')
+          : '';
+        const thought = (summary || content).trim();
+        if (thought) {
+          turns.push({
+            role: 'tool',
+            turnIndex: ++idx,
+            createdAt: tsIso,
+            content: `✻ Thinking: ${thought.slice(0, 8000)}`,
+          });
+        }
+      } else if (r.item_type === 'webSearch') {
+        const query = String(item.query || item.action?.query || '').trim();
+        if (query) {
+          turns.push({
+            role: 'tool',
+            turnIndex: ++idx,
+            createdAt: tsIso,
+            content: `web_search ${JSON.stringify({ query })}`,
+          });
+        }
+      } else if (r.item_type === 'imageView' && item.path) {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `image_view ${JSON.stringify({ path: String(item.path) })}`,
+        });
+      } else if (r.item_type === 'mcpToolCall' && item.tool) {
+        const name = item.server ? `mcp__${item.server}__${item.tool}` : String(item.tool);
+        const args = item.arguments != null ? JSON.stringify(item.arguments).slice(0, 8000) : '{}';
+        turns.push({ role: 'tool', turnIndex: ++idx, createdAt: tsIso, content: `${name} ${args}` });
+        if (item.error) {
+          const errMsg = typeof item.error === 'string' ? item.error : JSON.stringify(item.error);
+          turns.push({
+            role: 'tool',
+            turnIndex: ++idx,
+            createdAt: tsIso,
+            content: `error: ${errMsg.replace(/^error:\s*/i, '').slice(0, 8000)}`,
+          });
+        } else if (item.result != null) {
+          const resStr = typeof item.result === 'string' ? item.result : JSON.stringify(item.result);
+          if (resStr.trim()) {
+            turns.push({
+              role: 'tool',
+              turnIndex: ++idx,
+              createdAt: tsIso,
+              content: resStr.slice(0, 12_000),
+            });
+          }
+        }
+      } else if (r.item_type === 'subAgentActivity') {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `sub_agent ${JSON.stringify({
+            kind: item.kind,
+            path: item.agentPath || item.agentThreadId || '',
+          })}`,
+        });
+      } else if (r.item_type === 'collabAgentToolCall') {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `collab_agent ${JSON.stringify({
+            tool: item.tool,
+            description: typeof item.prompt === 'string' ? item.prompt.slice(0, 300) : undefined,
+          })}`,
+        });
+      } else if (r.item_type === 'contextCompaction') {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: 'System: Context compacted',
+        });
+      } else if (r.item_type === 'plan' && item.text) {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `System: Plan\n${String(item.text).slice(0, 8000)}`,
+        });
+      } else if (r.item_type === 'sleep' && item.durationMs != null) {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `sleep ${JSON.stringify({ durationMs: item.durationMs })}`,
+        });
+      } else if (r.item_type === 'imageGeneration') {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++idx,
+          createdAt: tsIso,
+          content: `image_generation ${JSON.stringify({
+            status: item.status,
+            path: item.savedPath,
+            description: item.revisedPrompt,
+          })}`,
         });
       }
     } catch {
@@ -216,6 +372,10 @@ function readCodexTurns(itemsStmt: ReturnType<typeof codexItems>, nativeId: stri
 export class HistoricalSearchIndexer {
   public indexingInProgress = false;
   public lastIndexedAt?: string;
+  private liveThrottle = false;
+  private deferredDirty = false;
+  private deferredTimer?: NodeJS.Timeout;
+  private recentIndexedMs = new Map<string, number>();
 
   constructor(private rodeoDb: RodeoDb) {}
 
@@ -223,9 +383,25 @@ export class HistoricalSearchIndexer {
     return this.rodeoDb.db;
   }
 
-  public indexAllIncremental(): SearchStats {
+  public stop() {
+    if (this.deferredTimer) {
+      clearTimeout(this.deferredTimer);
+      this.deferredTimer = undefined;
+    }
+  }
+
+  public indexAllIncremental(options?: { liveThrottle?: boolean }): SearchStats {
     if (this.indexingInProgress) return this.getStats();
     this.indexingInProgress = true;
+    const prevThrottle = this.liveThrottle;
+    this.liveThrottle = Boolean(options?.liveThrottle);
+    if (!this.liveThrottle) {
+      this.deferredDirty = false;
+      if (this.deferredTimer) {
+        clearTimeout(this.deferredTimer);
+        this.deferredTimer = undefined;
+      }
+    }
     try {
       this.indexClaudeProjects();
       this.indexClaudeHistoryFallback();
@@ -234,7 +410,19 @@ export class HistoricalSearchIndexer {
       this.indexRodeoEntities();
       this.lastIndexedAt = new Date().toISOString();
     } finally {
+      this.liveThrottle = prevThrottle;
       this.indexingInProgress = false;
+    }
+    if (this.deferredDirty && !this.deferredTimer) {
+      this.deferredTimer = setTimeout(() => {
+        this.deferredTimer = undefined;
+        try {
+          this.indexAllIncremental({ liveThrottle: false });
+        } catch {
+          // DB may already be closed during test teardown.
+        }
+      }, 15_000);
+      this.deferredTimer.unref?.();
     }
     return this.getStats();
   }
@@ -245,11 +433,21 @@ export class HistoricalSearchIndexer {
       .prepare('SELECT mtime_ms, size_bytes FROM indexed_sources WHERE source_key = ?')
       .get(sourceKey) as { mtime_ms: number; size_bytes: number } | undefined;
     if (!row) return false;
-    return Math.abs(row.mtime_ms - mtimeMs) < 1 && row.size_bytes === sizeBytes;
+    if (Math.abs(row.mtime_ms - mtimeMs) < 1 && row.size_bytes === sizeBytes) return true;
+    // Avoid blocking the event loop every ~1.3s re-parsing multi-MB transcripts from byte 0 while streaming.
+    if (this.liveThrottle && sizeBytes > 128 * 1024) {
+      const lastMs = this.recentIndexedMs.get(sourceKey) ?? 0;
+      if (Date.now() - lastMs < 15_000) {
+        this.deferredDirty = true;
+        return true;
+      }
+    }
+    return false;
   }
 
   private markSourceIndexed(rawKey: string, mtimeMs: number, sizeBytes: number, sessionId: string) {
     const sourceKey = `${INDEXER_VERSION}:${rawKey}`;
+    this.recentIndexedMs.set(sourceKey, Date.now());
     this.db
       .prepare(
         `INSERT INTO indexed_sources (source_key, mtime_ms, size_bytes, session_id)
@@ -408,180 +606,205 @@ export class HistoricalSearchIndexer {
     walk(projectsRoot, 0);
 
     for (const item of jsonlFiles) {
-      let stat: fs.Stats;
-      try {
-        stat = fs.statSync(item.fullPath);
-      } catch {
-        continue;
+      this.indexSingleClaudeJsonl(item, historyMeta);
+    }
+  }
+
+  private indexSingleClaudeJsonl(
+    item: { fullPath: string; isSubagent: boolean; parentSessionId?: string },
+    historyMeta?: Map<string, { project?: string; latestTopic?: string }>
+  ) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(item.fullPath);
+    } catch {
+      return;
+    }
+    const sourceKey = `${CLAUDE_SOURCE}:${item.fullPath}`;
+    if (this.isSourceUnchanged(sourceKey, stat.mtimeMs, stat.size)) return;
+
+    const baseName = path.basename(item.fullPath, '.jsonl');
+    const nativeId =
+      item.isSubagent && item.parentSessionId ? `${item.parentSessionId}:${baseName}` : baseName;
+    const resumeId = item.isSubagent && item.parentSessionId ? item.parentSessionId : baseName;
+    const hist = historyMeta?.get(resumeId);
+
+    let rootCwd = '';
+    let lastSeenCwd = hist?.project || HOME;
+    let gitBranch = '';
+    let customTitle = '';
+    let lastPromptRecord = '';
+    let firstUserText = '';
+    let latestMeaningfulUserText = '';
+    let lastAssistantText = '';
+    let lastTimestamp = new Date(stat.mtimeMs).toISOString();
+    const turns: TurnRecord[] = [];
+    let turnCounter = 0;
+
+    forEachJsonlLine(item.fullPath, (obj) => {
+      if (obj.cwd && typeof obj.cwd === 'string') {
+        if (!rootCwd) rootCwd = obj.cwd;
+        lastSeenCwd = obj.cwd;
       }
-      const sourceKey = `claude:${item.fullPath}`;
-      if (this.isSourceUnchanged(sourceKey, stat.mtimeMs, stat.size)) continue;
+      if (obj.gitBranch && typeof obj.gitBranch === 'string') gitBranch = obj.gitBranch;
+      if (obj.timestamp && typeof obj.timestamp === 'string') lastTimestamp = obj.timestamp;
 
-      const baseName = path.basename(item.fullPath, '.jsonl');
-      const nativeId =
-        item.isSubagent && item.parentSessionId ? `${item.parentSessionId}:${baseName}` : baseName;
-      const resumeId = item.isSubagent && item.parentSessionId ? item.parentSessionId : baseName;
-      const hist = historyMeta.get(resumeId);
-
-      let rootCwd = '';
-      let lastSeenCwd = hist?.project || HOME;
-      let gitBranch = '';
-      let customTitle = '';
-      let lastPromptRecord = '';
-      let firstUserText = '';
-      let latestMeaningfulUserText = '';
-      let lastAssistantText = '';
-      let lastTimestamp = new Date(stat.mtimeMs).toISOString();
-      const turns: TurnRecord[] = [];
-      let turnCounter = 0;
-
-      forEachJsonlLine(item.fullPath, (obj) => {
-        if (obj.cwd && typeof obj.cwd === 'string') {
-          if (!rootCwd) rootCwd = obj.cwd;
-          lastSeenCwd = obj.cwd;
+      if (obj.type === 'custom-title' && obj.customTitle) {
+        customTitle = String(obj.customTitle).trim();
+        return;
+      }
+      if (obj.type === 'last-prompt' && obj.lastPrompt) {
+        const lp = String(obj.lastPrompt).trim();
+        if (isMeaningfulTopicPrompt(lp)) {
+          lastPromptRecord = lp;
         }
-        if (obj.gitBranch && typeof obj.gitBranch === 'string') gitBranch = obj.gitBranch;
-        if (obj.timestamp && typeof obj.timestamp === 'string') lastTimestamp = obj.timestamp;
+        return;
+      }
+      if (obj.type === 'system' && obj.content && typeof obj.content === 'string') {
+        turns.push({
+          role: 'tool',
+          turnIndex: ++turnCounter,
+          createdAt: obj.timestamp || lastTimestamp,
+          content: `System: ${obj.content}`,
+        });
+        return;
+      }
 
-        if (obj.type === 'custom-title' && obj.customTitle) {
-          customTitle = String(obj.customTitle).trim();
-          return;
-        }
-        if (obj.type === 'last-prompt' && obj.lastPrompt) {
-          const lp = String(obj.lastPrompt).trim();
-          if (isMeaningfulTopicPrompt(lp)) {
-            lastPromptRecord = lp;
-          }
-          return;
-        }
-        if (obj.type === 'system' && obj.content && typeof obj.content === 'string') {
-          turns.push({
-            role: 'assistant',
-            turnIndex: ++turnCounter,
-            createdAt: obj.timestamp || lastTimestamp,
-            content: obj.content,
-          });
-          return;
-        }
+      if ((obj.type === 'user' || obj.type === 'assistant') && obj.message) {
+        const content = obj.message.content;
+        const textParts: string[] = [];
+        const toolParts: string[] = [];
 
-        if ((obj.type === 'user' || obj.type === 'assistant') && obj.message) {
-          const content = obj.message.content;
-          const textParts: string[] = [];
-          const toolParts: string[] = [];
-
-          if (typeof content === 'string') {
-            textParts.push(content);
-          } else if (Array.isArray(content)) {
-            for (const block of content) {
-              if (!block || typeof block !== 'object') continue;
-              if (block.type === 'text' && block.text) {
-                textParts.push(String(block.text));
-              } else if (block.type === 'thinking' && block.thinking) {
-                toolParts.push(`✻ Thinking: ${String(block.thinking).slice(0, 1800)}`);
-              } else if (block.type === 'tool_use' && block.name) {
-                const inp = block.input ? JSON.stringify(block.input).slice(0, 8000) : '';
-                toolParts.push(`${block.name} ${inp}`);
-              } else if (block.type === 'tool_result') {
-                let resStr = '';
-                if (typeof block.content === 'string') {
-                  resStr = block.content;
-                } else if (Array.isArray(block.content)) {
-                  resStr = block.content
-                    .map((c: any) => (typeof c?.text === 'string' ? c.text : ''))
-                    .filter(Boolean)
-                    .join('\n');
-                }
-                if (resStr) {
-                  toolParts.push(resStr.slice(0, 8000));
-                }
+        if (typeof content === 'string') {
+          textParts.push(content);
+        } else if (Array.isArray(content)) {
+          for (const block of content) {
+            if (!block || typeof block !== 'object') continue;
+            if (block.type === 'text' && block.text) {
+              textParts.push(String(block.text));
+            } else if (block.type === 'image') {
+              textParts.push('[Image attachment]');
+            } else if (block.type === 'thinking' && block.thinking) {
+              toolParts.push(`✻ Thinking: ${String(block.thinking).slice(0, 8000)}`);
+            } else if (block.type === 'tool_use' && block.name) {
+              const inp = block.input ? JSON.stringify(block.input).slice(0, 16_000) : '';
+              toolParts.push(`${block.name} ${inp}`);
+            } else if (block.type === 'tool_result') {
+              let resStr = '';
+              if (typeof block.content === 'string') {
+                resStr = block.content;
+              } else if (Array.isArray(block.content)) {
+                resStr = block.content
+                  .map((c: any) =>
+                    typeof c?.text === 'string'
+                      ? c.text
+                      : c?.type === 'image'
+                        ? '[Image output]'
+                        : ''
+                  )
+                  .filter(Boolean)
+                  .join('\n');
+              }
+              if (block.is_error === true) {
+                const trimmed = resStr.trim();
+                const alreadyMarked = /^(?:Exit code [1-9]\d*|error:|\[error\]|\{\s*"error")/i.test(
+                  trimmed
+                );
+                resStr = trimmed
+                  ? alreadyMarked
+                    ? trimmed
+                    : `error: ${trimmed}`
+                  : 'error: Tool failed';
+              }
+              if (resStr) {
+                toolParts.push(resStr.slice(0, 16_000));
               }
             }
           }
+        }
 
-          const combinedText = textParts
-            .join('\n')
-            .replace(/<\/?pasted_content[^>]*>/g, '')
-            .trim();
+        const combinedText = claudeMessageText(obj.type, textParts.join('\n'), obj.isMeta)
+          .replace(/<\/?pasted_content[^>]*>/g, '')
+          .trim();
 
-          if (obj.type === 'user' && combinedText) {
-            const cleanUser = combinedText.replace(/^\/\w+\s*/, '').trim();
-            if (!firstUserText) firstUserText = cleanUser;
-            if (isMeaningfulTopicPrompt(cleanUser)) {
-              latestMeaningfulUserText = cleanUser;
-            }
-          }
-          if (obj.type === 'assistant' && combinedText) {
-            lastAssistantText = combinedText;
-          }
-
-          if (combinedText) {
-            turns.push({
-              role: obj.type === 'user' ? 'user' : 'assistant',
-              turnIndex: ++turnCounter,
-              createdAt: obj.timestamp || lastTimestamp,
-              content: combinedText,
-            });
-          }
-          if (toolParts.length > 0) {
-            turns.push({
-              role: 'tool',
-              turnIndex: ++turnCounter,
-              createdAt: obj.timestamp || lastTimestamp,
-              content: toolParts.join('\n'),
-            });
+        if (obj.type === 'user' && combinedText) {
+          const cleanUser = combinedText.replace(/^\/\w+\s*/, '').trim();
+          if (!firstUserText) firstUserText = cleanUser;
+          if (isMeaningfulTopicPrompt(cleanUser)) {
+            latestMeaningfulUserText = cleanUser;
           }
         }
-      });
+        if (obj.type === 'assistant' && combinedText) {
+          lastAssistantText = combinedText;
+        }
 
-      // Always preserve project root CWD (first cwd in JSONL or history project) so `claude --resume <id>` locates the right project hash!
-      const cwd = rootCwd || hist?.project || lastSeenCwd || HOME;
+        if (combinedText) {
+          turns.push({
+            role: obj.type === 'user' ? 'user' : 'assistant',
+            turnIndex: ++turnCounter,
+            createdAt: obj.timestamp || lastTimestamp,
+            content: combinedText,
+          });
+        }
+        if (toolParts.length > 0) {
+          turns.push({
+            role: 'tool',
+            turnIndex: ++turnCounter,
+            createdAt: obj.timestamp || lastTimestamp,
+            content: toolParts.join('\n'),
+          });
+        }
+      }
+    });
 
-      // Prefer customTitle -> lastPrompt / latest meaningful topic (so multi-topic sessions show current topic!)
-      const bestTopic =
-        customTitle ||
-        lastPromptRecord ||
-        (hist?.latestTopic && isMeaningfulTopicPrompt(hist.latestTopic) ? hist.latestTopic : '') ||
-        latestMeaningfulUserText ||
-        firstUserText ||
-        `Claude Session ${baseName.slice(0, 8)}`;
+    // Always preserve project root CWD (first cwd in JSONL or history project) so `claude --resume <id>` locates the right project hash!
+    const cwd = rootCwd || hist?.project || lastSeenCwd || HOME;
 
-      const prefix = item.isSubagent ? '[Subagent] ' : '';
-      const title = truncate(`${prefix}${bestTopic}`, 80);
-      const summary = truncate(
-        lastAssistantText ||
-          (firstUserText && firstUserText !== bestTopic ? `Started with: ${firstUserText}` : bestTopic),
-        145
-      );
+    // Prefer customTitle -> lastPrompt / latest meaningful topic (so multi-topic sessions show current topic!)
+    const bestTopic =
+      customTitle ||
+      lastPromptRecord ||
+      (hist?.latestTopic && isMeaningfulTopicPrompt(hist.latestTopic) ? hist.latestTopic : '') ||
+      latestMeaningfulUserText ||
+      firstUserText ||
+      `Claude Session ${baseName.slice(0, 8)}`;
 
-      const soloId = this.rodeoDb.upsertSolo({
-        id: `disc-claude-${nativeId}`,
-        provider: 'claude',
-        nativeId: resumeId,
-        title,
-        summary,
-        origin: 'discovered',
-        cwd,
-        branchName: gitBranch || undefined,
-        leaseMode: 'idle',
-        status: 'idle',
-        diffStat: `${turns.length} turns`,
-        transcriptPath: item.fullPath,
-        updatedAt: lastTimestamp,
-      });
+    const prefix = item.isSubagent ? '[Subagent] ' : '';
+    const title = truncate(`${prefix}${bestTopic}`, 80);
+    const summary = truncate(
+      lastAssistantText ||
+        (firstUserText && firstUserText !== bestTopic ? `Started with: ${firstUserText}` : bestTopic),
+      145
+    );
 
-      this.replaceSessionTurns({
-        entityKind: 'solo',
-        sessionId: soloId,
-        nativeId: resumeId,
-        provider: 'claude',
-        cwd,
-        gitBranch,
-        title,
-        turns,
-      });
+    const soloId = this.rodeoDb.upsertSolo({
+      id: `disc-claude-${nativeId}`,
+      provider: 'claude',
+      nativeId: resumeId,
+      title,
+      summary,
+      origin: 'discovered',
+      cwd,
+      branchName: gitBranch || undefined,
+      leaseMode: 'idle',
+      status: 'idle',
+      diffStat: `${turns.length} turns`,
+      transcriptPath: item.fullPath,
+      updatedAt: lastTimestamp,
+    });
 
-      this.markSourceIndexed(sourceKey, stat.mtimeMs, stat.size, soloId);
-    }
+    this.replaceSessionTurns({
+      entityKind: 'solo',
+      sessionId: soloId,
+      nativeId: resumeId,
+      provider: 'claude',
+      cwd,
+      gitBranch,
+      title,
+      turns,
+    });
+
+    this.markSourceIndexed(sourceKey, stat.mtimeMs, stat.size, soloId);
   }
 
   // ---- 1b. CLAUDE HISTORY.JSONL FALLBACK ----
@@ -677,7 +900,7 @@ export class HistoricalSearchIndexer {
           fs.statSync(histDbPath + '-wal', {throwIfNoEntry:false})];
         const combinedMtime = Math.max(...stats.map(stat => stat?.mtimeMs ?? 0));
         const combinedSize = stats.reduce((n, stat) => n + (stat?.size ?? 0), 0);
-        const sourceKey = `codex-sqlite:${stateDbPath}`;
+        const sourceKey = `${CODEX_SQLITE_SOURCE}:${stateDbPath}`;
 
         if (!this.isSourceUnchanged(sourceKey, combinedMtime, combinedSize)) {
           const stateDb = new DatabaseSync(stateDbPath, { readOnly: true });
@@ -697,7 +920,7 @@ export class HistoricalSearchIndexer {
 
             for (const th of threads) {
               const nativeId = String(th.id);
-              const threadSourceKey = `codex-thread:${nativeId}`;
+              const threadSourceKey = `${CODEX_THREAD_SOURCE}:${nativeId}`;
               const updatedMs = Number(th.updated_at_ms || th.created_at_ms || Date.now());
               if (this.isSourceUnchanged(threadSourceKey, updatedMs, 1)) continue;
 
@@ -764,7 +987,7 @@ export class HistoricalSearchIndexer {
   private indexAntigravity() {
     for (const item of antigravityLogs(this.rodeoDb)) {
       const { id: nativeId, transcript: tf, mtime: mtimeMs, size } = item;
-      const sourceKey = 'agy-full-v1:' + tf;
+      const sourceKey = `${AGY_SOURCE}:${tf}`;
       if (this.isSourceUnchanged(sourceKey, mtimeMs, size)) continue;
       const turns: TurnRecord[] = [];
       let firstUser = '',
@@ -812,28 +1035,8 @@ export class HistoricalSearchIndexer {
     }
   }
 
-  // ---- 4. RODEO PLAYBOOKS & LEARNED RULES ----
+  // ---- 4. RODEO LEARNED RULES ----
   public indexRodeoEntities() {
-    for (const pb of this.rodeoDb.listPlaybooks()) {
-      this.replaceSessionTurns({
-        entityKind: 'playbook',
-        sessionId: pb.id,
-        nativeId: pb.id,
-        provider: 'playbook',
-        cwd: pb.defaultRepoPath || this.rodeoDb.defaultRepoPath,
-        gitBranch: '',
-        title: pb.title,
-        turns: [
-          {
-            role: 'assistant',
-            turnIndex: 1,
-            createdAt: pb.createdAt,
-            content: `${pb.tag}\n${pb.description}\n${pb.steps.map((s) => `${s.role}: ${s.instruction}`).join('\n')}`,
-          },
-        ],
-      });
-    }
-
     for (const r of this.rodeoDb.listRules()) {
       this.replaceSessionTurns({
         entityKind: 'rule',
@@ -862,7 +1065,7 @@ export class HistoricalSearchIndexer {
     if (!fs.existsSync(file)) return false;
     const history = new DatabaseSync(file, { readOnly: true });
     try {
-      const key = 'codex-live:' + solo.id + ':' + nativeId;
+      const key = `${CODEX_LIVE_SOURCE}:${solo.id}:${nativeId}`;
       const stamp = history.prepare(`SELECT MAX(updated_at_ordinal) AS revision,
         MAX(rollout_ordinal) AS ordinal FROM thread_items WHERE thread_id = ?`).get(nativeId);
       if (stamp?.ordinal == null) return false;
@@ -906,12 +1109,21 @@ export class HistoricalSearchIndexer {
     try {
       const stat = fs.statSync(solo.transcriptPath);
       const prefix =
-        solo.provider === 'claude' ? 'claude' : solo.provider === 'agy' ? 'agy-full-v1' : 'codex';
+        solo.provider === 'claude' ? CLAUDE_SOURCE : solo.provider === 'agy' ? AGY_SOURCE : 'codex';
       const sourceKey = `${prefix}:${solo.transcriptPath}`;
       if (this.isSourceUnchanged(sourceKey, stat.mtimeMs, stat.size)) return;
 
       if (solo.provider === 'claude') {
-        this.indexClaudeProjects();
+        const parts = solo.transcriptPath.split(path.sep);
+        const parentDir = parts.length >= 2 ? parts[parts.length - 2] : '';
+        const isSubagent =
+          /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(parentDir) &&
+          path.basename(solo.transcriptPath, '.jsonl') !== parentDir;
+        this.indexSingleClaudeJsonl({
+          fullPath: solo.transcriptPath,
+          isSubagent,
+          parentSessionId: isSubagent ? parentDir : undefined,
+        });
       } else if (solo.provider === 'agy') {
         this.indexAntigravity();
       } else {
@@ -939,9 +1151,65 @@ export class HistoricalSearchIndexer {
     soloId: string,
     provider: ProviderId,
     highlightQuery?: string,
-    limit = 220,
+    limit = 1000,
     includeTools = true
   ): SwarmMessage[] {
+    const needle = highlightQuery?.trim().toLowerCase() || '';
+    const agentLabel = provider === 'claude' ? 'Claude Code' : provider === 'codex' ? 'Codex' : 'Antigravity';
+
+    const toMessage = (r: {
+      role: string;
+      turn_index: number | string;
+      created_at: string;
+      content: string;
+    }): SwarmMessage => ({
+      id: `${soloId}-t-${r.turn_index}`,
+      targetId: soloId,
+      author: r.role === 'user' ? 'You' : r.role === 'tool' ? `${agentLabel} • Tool / Thinking` : agentLabel,
+      provider: r.role === 'user' ? 'user' : provider,
+      roleKind: (['user', 'assistant', 'tool'].includes(r.role)
+        ? r.role
+        : 'assistant') as SwarmMessage['roleKind'],
+      turnNumber: Number(r.turn_index),
+      text: provider !== 'agy' && r.content.length > 24000 ? r.content.slice(0, 24000) + '\n…' : r.content,
+      toolSummary: `Step #${r.turn_index}`,
+      createdAt: r.created_at || new Date().toISOString(),
+    });
+
+    // Fast path: when there is no search highlight query and a finite limit, filter and slice directly in SQLite
+    // instead of materializing all historical 16 KB tool rows in V8 memory on every session fetch.
+    if (!needle && Number.isFinite(limit) && limit > 0) {
+      const fastRows = (
+        includeTools
+          ? this.db
+              .prepare(
+                `SELECT role, turn_index, created_at, content
+                 FROM historical_turns_fts
+                 WHERE entity_kind = 'solo' AND session_id = ?
+                 ORDER BY CAST(turn_index AS INTEGER) DESC
+                 LIMIT ?`
+              )
+              .all(soloId, limit)
+          : this.db
+              .prepare(
+                `SELECT role, turn_index, created_at, content
+                 FROM historical_turns_fts
+                 WHERE entity_kind = 'solo' AND session_id = ? AND role IN ('user', 'assistant')
+                 ORDER BY CAST(turn_index AS INTEGER) DESC
+                 LIMIT ?`
+              )
+              .all(soloId, limit)
+      ) as {
+        role: string;
+        turn_index: number | string;
+        created_at: string;
+        content: string;
+      }[];
+      if (fastRows.length === 0) return [];
+      fastRows.reverse();
+      return fastRows.map(toMessage);
+    }
+
     const rows = this.db
       .prepare(
         `SELECT role, turn_index, created_at, content
@@ -957,9 +1225,6 @@ export class HistoricalSearchIndexer {
     }[];
 
     if (rows.length === 0) return [];
-
-    const needle = highlightQuery?.trim().toLowerCase() || '';
-    const agentLabel = provider === 'claude' ? 'Claude Code' : provider === 'codex' ? 'Codex' : 'Antigravity';
 
     // Include user/assistant turns, plus tool/thinking steps when includeTools is enabled or matches search!
     const filtered = rows.filter((r) => {
@@ -985,19 +1250,7 @@ export class HistoricalSearchIndexer {
       }
     }
 
-    return selected.map((r) => ({
-      id: `${soloId}-t-${r.turn_index}`,
-      targetId: soloId,
-      author: r.role === 'user' ? 'You' : r.role === 'tool' ? `${agentLabel} • Tool / Thinking` : agentLabel,
-      provider: r.role === 'user' ? 'user' : provider,
-      roleKind: (['user', 'assistant', 'tool'].includes(r.role)
-        ? r.role
-        : 'assistant') as SwarmMessage['roleKind'],
-      turnNumber: Number(r.turn_index),
-      text: provider !== 'agy' && r.content.length > 24000 ? r.content.slice(0, 24000) + '\n…' : r.content,
-      toolSummary: `Step #${r.turn_index}`,
-      createdAt: r.created_at || new Date().toISOString(),
-    }));
+    return selected.map(toMessage);
   }
 
   public getStats(): SearchStats {
@@ -1107,6 +1360,9 @@ export class HistoricalSearchIndexer {
     }
 
     const executeFts = (mode: 'and' | 'or') => {
+      if (this.deferredDirty) {
+        this.indexAllIncremental({ liveThrottle: false });
+      }
       const ftsExpr = buildFtsQuery(params.query, mode);
       if (!ftsExpr) return [];
 

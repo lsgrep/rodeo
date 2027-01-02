@@ -1,6 +1,9 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { CloudAccount } from './account.js';
+import type { BrowserE2eManager } from './browserE2e.js';
 import type { Mesh } from './mesh.js';
+import type { ClaimInput, DevicePairing } from './pairing.js';
+import type { TrustedDeviceRole } from './trustedDevices.js';
 
 // Only answer this machine. A loopback Host blocks DNS rebinding, and a browser
 // Origin must match it. The global guard also requires local authentication.
@@ -21,7 +24,13 @@ function page(title: string, body: string): string {
 </head><body><main><h1>${escape(title)}</h1><p>${body}</p></main></body></html>`;
 }
 
-export function registerCloudRoutes(app: FastifyInstance, account: CloudAccount, mesh: Mesh) {
+export function registerCloudRoutes(
+  app: FastifyInstance,
+  account: CloudAccount,
+  mesh: Mesh,
+  pairing?: DevicePairing,
+  e2e?: BrowserE2eManager,
+) {
   app.post<{ Querystring: { provider?: string } }>('/api/cloud/login', async (req, reply) => {
     const origin = localOrigin(req);
     if (!origin) return reply.code(403).send({ error: 'Not allowed' });
@@ -58,6 +67,121 @@ export function registerCloudRoutes(app: FastifyInstance, account: CloudAccount,
     await account.logout();
     return { signedIn: false };
   });
+
+  const listDevices = () => ({
+    ...mesh.trustedDevices.list(),
+    ...(e2e ? { activeSessions: e2e.listActiveSessions() } : {}),
+  });
+
+  app.get('/api/cloud/devices', async (req, reply) => {
+    if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+    return listDevices();
+  });
+
+  app.post<{
+    Body: {
+      deviceId?: string;
+      publicKey?: string;
+      role?: TrustedDeviceRole;
+      name?: string;
+      expiresAt?: string;
+    };
+  }>('/api/cloud/devices', async (req, reply) => {
+    if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+    const { deviceId, publicKey, role, name, expiresAt } = req.body ?? {};
+    try {
+      mesh.trustedDevices.add({
+        deviceId: deviceId ?? '',
+        publicKey: publicKey ?? '',
+        role: role as TrustedDeviceRole,
+        name,
+        expiresAt,
+      });
+      return listDevices();
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+
+  app.delete<{ Params: { deviceId: string } }>('/api/cloud/devices/:deviceId', async (req, reply) => {
+    if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+    const removed = e2e
+      ? e2e.revokeDeviceOrSession(req.params.deviceId)
+      : mesh.trustedDevices.revoke(req.params.deviceId).removed;
+    if (!removed) return reply.code(404).send({ error: 'Device not found in local allowlist.' });
+    return { removed, ...listDevices() };
+  });
+
+  app.post<{ Body: { enforced?: boolean } }>('/api/cloud/devices/enforce', async (req, reply) => {
+    if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+    if (typeof req.body?.enforced !== 'boolean') {
+      return reply.code(400).send({ error: 'enforced must be a boolean.' });
+    }
+    mesh.trustedDevices.setEnforced(req.body.enforced);
+    return listDevices();
+  });
+
+  app.post('/api/cloud/devices/reset', async (req, reply) => {
+    if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+    mesh.trustedDevices.reset();
+    e2e?.reconcileTrust();
+    return listDevices();
+  });
+
+  if (pairing) {
+    app.post('/api/cloud/pair/start', async (req, reply) => {
+      if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+      try {
+        const started = await pairing.start();
+        if (!mesh.status().enabled) {
+          await mesh.connect().catch(() => {});
+        }
+        return started;
+      } catch (e) {
+        return reply.code(400).send({ error: e instanceof Error ? e.message : String(e) });
+      }
+    });
+
+    app.get<{ Params: { sessionId: string } }>('/api/cloud/pair/:sessionId/status', async (req, reply) => {
+      const session = pairing.get(req.params.sessionId, false);
+      if (!session) return reply.code(404).send({ error: 'Pairing session not found.' });
+      return session;
+    });
+
+    app.post<{ Body: Partial<ClaimInput> }>('/api/cloud/pair/claim', async (req, reply) => {
+      const body = req.body ?? {};
+      try {
+        return pairing.claim({
+          sessionId: body.sessionId ?? '',
+          nonce: body.nonce ?? '',
+          deviceId: body.deviceId ?? '',
+          publicKey: body.publicKey ?? '',
+          deviceName: body.deviceName,
+          signature: body.signature ?? '',
+        });
+      } catch (e) {
+        return reply.code(400).send({ error: e instanceof Error ? e.message : String(e) });
+      }
+    });
+
+    app.post<{ Params: { sessionId: string } }>('/api/cloud/pair/:sessionId/confirm', async (req, reply) => {
+      if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+      try {
+        return pairing.confirm(req.params.sessionId);
+      } catch (e) {
+        return reply.code(400).send({ error: e instanceof Error ? e.message : String(e) });
+      }
+    });
+
+    app.post<{ Params: { sessionId: string } }>('/api/cloud/pair/:sessionId/cancel', async (req, reply) => {
+      if (!localOrigin(req)) return reply.code(403).send({ error: 'Not allowed' });
+      try {
+        return pairing.cancel(req.params.sessionId);
+      } catch (e) {
+        return reply.code(400).send({ error: e instanceof Error ? e.message : String(e) });
+      }
+    });
+  }
 
   app.get<{ Querystring: { code?: string; error?: string; error_description?: string } }>(
     '/auth/callback',

@@ -1,5 +1,18 @@
-import { Integrations, findLocalRepo, reReviewPrompt, reviewPrompt } from './services/integrations.js';
+import { launchRepository } from '@rodeo/protocol';
+import { registerLibrary } from './libraryRoutes.js';
+import { registerIdleLearning } from './services/idleLearning.js';
+import { autoMemoryAsync, launchMemoryAsync } from './services/memoryRecall.js';
+import { registerMemoryRoutes } from './memoryRoutes.js';
+import { registerLiveRoutes } from './live/routes.js';
+import { createGoalRecord } from './live/commands.js';
+import { worktreeEnvironment } from './services/worktreeSetup.js';
+import { registerWorktreeRoutes } from './worktreeRoutes.js';
+import { registerAcpRoutes, runProviderSchema } from './acpRoutes.js';
+import { registerFileRoutes } from './services/fileSnapshots.js';
+import { Integrations, findLocalRepo, reReviewPrompt, reviewKey, reviewPrompt } from './services/integrations.js';
+import { issueTicket, manualTicket, queuedTicket, ticketKeys } from './services/tickets.js';
 import { isCovered, repoRootFor, suggestProjects } from './services/projectSuggestions.js';
+import { githubProjectLinks } from './services/projectVcs.js';
 import {
   designProjectIconsWithAi,
   discoverRepoIcon,
@@ -8,7 +21,7 @@ import {
 } from './services/projectIcons.js';
 import { previewAgent } from './services/previewAgent.js';
 import { accountManager, registerAccounts } from './apple/accounts.js';
-import { appleProviderConfigured } from './apple/gateway.js';
+import { isolatedProviderConfigured } from './apple/gateway.js';
 import {
   agentSchema,
   launchAgentOptionsSchema,
@@ -22,48 +35,55 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Fastify from 'fastify';
+import { registerSessionFileRoute } from './services/filePreview.js';
 import { ruleTargets, workspaceRoot } from './services/workspaceAccess.js';
-import { protectHost, issueToken } from './runtime/access.js';
+import { meshSockets, protectHost, issueToken, supportsNativeLive } from './runtime/access.js';
+import { apiCompression, matchesEtag, workspaceResponse } from './runtime/workspaceResponse.js';
 import { sessionPaths } from './runtime/paths.js';
 import websocket from '@fastify/websocket';
 import { registerWebStaticRoutes } from './webStatic.js';
-import type { WebSocket } from 'ws';
+import { workspaceEvents } from './runtime/workspaceEvents.js';
 import {
-  agentNames,
-  compileRsiBlueprint,
+  agentName, isAcp, type AgentOptions, type RunProvider,
   hasCronSchedule,
-  type ActiveMonitor,
+  savesReadings,
+  isIntegrationId,
+  isReviewSource,
   type AutonomyMode,
   type ClientWsMessage,
   type DashboardSnapshot,
   type InboxItem,
+  type IssueRun,
+  type LaunchAttachment,
   type LearnedRule,
-  type Playbook,
+  type Pipeline,
   type Project,
   type ProviderId,
   type RoutineGateMode,
-  type RsiBlueprint,
-  type RsiLoop,
+  type RunRecord,
   type RuleTargetFile,
   type ServerWsMessage,
   type SessionSortMode,
   type SoloSession,
-  type WorkspaceMode,
   type ProjectSuggestion,
   type WorkQueue,
 } from '@rodeo/protocol';
 import { launchReferences } from './services/launchReferences.js';
-import { launchBodyLimit, prepareFollowUp, prepareLaunch, readAttachment } from './services/launchImages.js';
+import { registerVideoUploads } from './services/videoUploads.js';
+import { discardQueuedAttachments, launchBodyLimit, prepareFollowUp, prepareLaunch, readAttachment } from './services/launchImages.js';
 import { RODEO_HOME, RodeoDb } from './db/database.js';
 import { LocalSessionDiscovery } from './discovery/localScanner.js';
 import { sessionMessages } from './discovery/sessionMessages.js';
-import { TokenHistory } from './discovery/tokenUsage.js';
 import { HistoricalSearchIndexer } from './discovery/historicalIndexer.js';
+import { sessionCost, TokenHistory } from './discovery/tokenUsage.js';
 import {
   buildSoloTelemetry,
+  liveClaudeSignature,
+  sessionTranscriptPath,
   scanLiveClaudeProcesses,
 } from './discovery/liveSessionTelemetry.js';
 import { GitService } from './git/gitService.js';
+import { SessionChanges } from './git/sessionChanges.js';
 import { PtyManager } from './pty/ptyManager.js';
 import { hasActiveAgents, isTargetProcessActive, resolveCliBinary } from './adapters/cliRunner.js';
 import { getBootstrapStatus, pretrustLocalWorkspaces } from './adapters/agentBootstrap.js';
@@ -71,17 +91,21 @@ import { SessionOrchestrator } from './orchestrator/sessionOrchestrator.js';
 import { PipelineOrchestrator } from './orchestrator/pipelineOrchestrator.js';
 import { registerPipelineRoutes } from './pipelineRoutes.js';
 import { draftStructuredRsiBlueprint } from './orchestrator/rsiDrafter.js';
-import { MonitorService } from './services/monitorService.js';
-import { reportSettings, setupNeeded } from './services/productReport.js';
 import { RoutineEngine } from './services/routineEngine.js';
+import { routineViews } from './services/routineView.js';
 import { getAgentQuota } from './services/agentQuota.js';
 import { getSystemInventory } from './services/systemInventory.js';
 import { registerUpgradeRoutes } from './upgradeRoutes.js';
 import type { RegisterServerExtension } from './extension.js';
+import { registerTransferRoutes } from './transfer/routes.js';
 import { registerDefinitionRoutes } from './definitionRoutes.js';
-import { CloudAccount } from './cloud/account.js';
+import { CloudAccount, machinePlatform } from './cloud/account.js';
+import { BrowserE2eManager, registerBrowserE2eRoutes } from './cloud/browserE2e.js';
 import { Mesh } from './cloud/mesh.js';
+import { DevicePairing } from './cloud/pairing.js';
+import { registerRunAlerts, RunAlerts, runEvent } from './cloud/runAlerts.js';
 import { registerCloudRoutes } from './cloud/routes.js';
+import { isFounderIdentity, registerAdminHealthRoutes } from './services/adminHealth.js';
 import { RuleSyncService } from './services/ruleSyncService.js';
 import { SmartShipService } from './services/smartShipService.js';
 
@@ -94,28 +118,35 @@ export async function createSessionHost(
 ) {
   const app = Fastify({ logger: false });
   const token = issueToken(RODEO_HOME);
-  await app.register(websocket, { options: { maxPayload: 1024 * 1024 } });
+  await app.register(websocket, {
+    options: {
+      maxPayload: 1024 * 1024,
+      perMessageDeflate: { threshold: 256 },
+    },
+  });
   protectHost(app, token);
+  app.addHook('onSend', apiCompression);
+  let httpMutationSeq = 0;
+  app.addHook('onResponse', async (req) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+      httpMutationSeq++;
+    }
+  });
   trackHandlers(app);
 
-  const clients = new Set<WebSocket>();
-  const progress = new Map<string, Extract<ServerWsMessage, { type: 'session.progress' }>>();
+  const { connect, broadcast: rawBroadcast, streamContext, hasTerminalSubscriber, revision: eventsRevision, stats: realtimeStats } = workspaceEvents();
+  let onStateBroadcast: (() => void) | undefined;
   const broadcast = (msg: ServerWsMessage) => {
-    if (msg.type === 'session.progress') {
-      const { targetId, phase } = msg.progress;
-      if (phase === 'done') progress.delete(targetId);
-      else progress.set(targetId, msg);
-    }
-    const payload = JSON.stringify(msg);
-    for (const ws of clients) {
-      if (ws.readyState === 1) {
-        ws.send(payload);
-      }
+    rawBroadcast(msg);
+    if (msg.type === 'state.updated' || msg.type === 'work.ready') {
+      onStateBroadcast?.();
     }
   };
+  const goalsEnabled = Boolean(registerExtension);
 
   const db = new RodeoDb(repoRoot);
   registerSystemLog(app, db.activity);
+  registerSessionFileRoute(app, db);
   db.activity.record('Server', 'Starting Rodeo · configuration v' + db.versions.current());
   const git = new GitService();
   const indexer = new HistoricalSearchIndexer(db);
@@ -125,20 +156,40 @@ export async function createSessionHost(
     RODEO_HOME,
     undefined,
     undefined,
-    () => broadcast({ type: 'state.updated' }),
+    () => {
+      db.refreshTickets(integrations.workQueue().items.map(issueTicket).filter(t => t !== undefined));
+      broadcast({ type: 'state.updated' });
+    },
+    undefined,
+    () => githubProjectLinks(db.listProjects(false)),
   );
   integrations.start();
-  // Attach the latest Rodeo review run to each merge request in the queue.
-  const withReviewRuns = (queue: WorkQueue): WorkQueue => {
+  const withWorkItemRuns = (queue: WorkQueue, recent: RunRecord[] = []): WorkQueue => {
+    if (!queue.items.length) return queue;
     const links = db.workItemRuns();
+    const byId = new Map(recent.map(run => [run.id, run]));
     return {
       ...queue,
       items: queue.items.map(item => {
-        const reviewRuns = (links.get(item.reference) ?? []).flatMap(link => {
-          const run = db.getRun(link.runId);
+        if (item.kind === 'issue') {
+          const linked = ticketKeys(item).flatMap(key => links.get(key) ?? [])
+            .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+          const issueRuns = linked.flatMap<IssueRun>(({ runId, startedAt }) => {
+            const run = byId.get(runId) ?? db.getRun(runId);
+            if (!run?.sessionId || run.provider === 'shell' || (run.sessionKind !== 'solo' && run.sessionKind !== 'pipeline')) return [];
+            return [{
+              runId, startedAt, title: run.title, status: run.status,
+              provider: run.provider, sessionId: run.sessionId, sessionKind: run.sessionKind,
+            }];
+          });
+          return issueRuns.length ? { ...item, issueRuns } : item;
+        }
+        if (!isReviewSource(item.source)) return item;
+        const reviewRuns = (links.get(reviewKey(item)) ?? []).flatMap(link => {
+          const run = byId.get(link.runId) ?? db.getRun(link.runId);
           if (!run) return [];
-          // Runs linked before the MR link was stored get it the first time the queue shows them.
-          if (!run.prUrl) db.setRunPrUrl(run.id, item.url);
+          // Backfill old MR links and follow repository renames for PRs linked by node ID.
+          if (!run.prUrl || (item.mr?.github && run.prUrl !== item.url)) db.setRunPrUrl(run.id, item.url);
           return [{ runId: run.id, status: run.status, startedAt: link.startedAt, provider: run.provider }];
         });
         return reviewRuns.length ? { ...item, reviewRun: reviewRuns[0], reviewRuns } : item;
@@ -180,35 +231,58 @@ export async function createSessionHost(
   };
   const refreshProjectIcons = () => {
     const { updated, needsAi } = syncProjectIcons(db);
-    if (needsAi.length) upgradeIconsInBackground(needsAi);
+    if (needsAi.length && process.env.RODEO_AUTO_ICON_AI === '1') {
+      upgradeIconsInBackground(needsAi);
+    }
     return updated;
   };
+  let projectSuggestionsSeq = 0;
   const refreshProjectSuggestions = () => {
     projectSuggestions = suggestProjects(
       db.listSolos(700).filter(solo => !solo.isInternalSubrun),
       db.listProjects(false),
       db.dismissedProjectSuggestions(),
     );
+    projectSuggestionsSeq++;
   };
-  const discovery = new LocalSessionDiscovery(db, () => {
-    db.syncSessionsToRuns();
-    refreshProjectSuggestions();
-    indexer.indexAllIncremental();
-    broadcast({ type: 'state.updated' });
-  });
-  const ptyMgr = new PtyManager(broadcast, () => db.versions.agents());
+  let orchestratorRef: SessionOrchestrator | undefined;
+  const discovery = new LocalSessionDiscovery(
+    db,
+    () => {
+      db.syncSessionsToRuns();
+      refreshProjectSuggestions();
+      indexer.indexAllIncremental({ liveThrottle: true });
+      broadcast({ type: 'state.updated' });
+    },
+    (changedPath) => orchestratorRef?.isManagedTranscriptPath(changedPath) ?? false
+  );
+  const ptyMgr = new PtyManager(broadcast, () => db.versions.agents(), hasTerminalSubscriber);
   const orchestrator = new SessionOrchestrator(
     db,
     git,
     broadcast,
     (slotOrNativeKey) => ptyMgr.releaseAgentPtysForTarget(slotOrNativeKey, slotOrNativeKey),
-    (slotKey, data) => ptyMgr.emitHeadlessMirrorChunk(slotKey, data)
+    (slotKey, data) => ptyMgr.emitHeadlessMirrorChunk(slotKey, data),
+    goalsEnabled
   );
+  orchestratorRef = orchestrator;
   const pipelineOrchestrator = new PipelineOrchestrator(db, git, broadcast, {
+    busyWorktree: (dir, id) => ptyMgr.usesWorktree(dir) || orchestrator.isStartingSolo(id),
     onReleaseSlotPty: (slotOrNativeKey) =>
       ptyMgr.releaseAgentPtysForTarget(slotOrNativeKey, slotOrNativeKey),
     onEmitSlotAnsi: (slotKey, data) => ptyMgr.emitHeadlessMirrorChunk(slotKey, data),
   });
+  registerMemoryRoutes(app, db);
+  registerIdleLearning(app, db);
+  db.memories.onChanged = () => broadcast({ type: 'memory.changed' });
+  registerWorktreeRoutes(app, db, git, orchestrator, pipelineOrchestrator.cleanup, broadcast);
+  const beforePipelineStart = async (pipeline: Pipeline) => {
+    if (pipeline.status !== 'draft' || !pipeline.githubIssue) return;
+    await integrations.startGithubIssue(pipeline.githubIssue, pipeline.projectId);
+    const current = db.getPipeline(pipeline.id);
+    if (current?.status !== 'draft' || current.planRevision !== pipeline.planRevision || current.githubIssue?.id !== pipeline.githubIssue.id)
+      throw Object.assign(new Error('The pipeline changed during the GitHub update. Review it again.'), { statusCode: 409 });
+  };
   registerPipelineRoutes(app, db, pipelineOrchestrator, async (p) => {
     const solo = await orchestrator.dispatchSolo({
       provider: p.provider,
@@ -217,25 +291,170 @@ export async function createSessionHost(
       imagePaths: p.imagePaths,
       repoPath: p.repoPath,
       useWorktree: p.useWorktree,
-      autonomyMode: 'autonomous',
+      autonomyMode: getBootstrapStatus().defaultAutonomy,
       projectId: p.projectId,
+      ticket: p.ticket,
       goalId: p.goalId,
+      settings: p.settings,
       runOrigin: 'quick_launch',
       runOriginLabel: 'Rodeo · Solo',
     });
     return { solo, run: db.getRun(solo.id) };
-  });
+  }, beforePipelineStart);
   const isSoloActive = (id: string) => orchestrator.isStartingSolo(id) || isTargetProcessActive(id);
-  const monitorSvc = new MonitorService(db, orchestrator, broadcast);
-  const routineEngine = new RoutineEngine(db, orchestrator, broadcast);
+  // Permission changes apply to future turns only. Never silently change the
+  // permissions of a queued prompt, a running process or a managed workflow.
+  function canChangeAutonomy(solo: SoloSession, run?: RunRecord) {
+    return run?.origin === 'quick_launch' && run.sessionKind === 'solo' &&
+      solo.origin === 'rodeo' && !isAcp(solo.provider) && !solo.isInternalSubrun &&
+      ['idle', 'completed', 'ready', 'error'].includes(solo.status) &&
+      (!solo.worktreeSetup || solo.worktreeSetup.status === 'ready') &&
+      !isSoloActive(solo.id) && !db.soloQueue.has(solo.id) &&
+      !ptyMgr.getAgentPtyForTarget(solo.id, solo.nativeId);
+  }
+  const routineEngine = new RoutineEngine(db, orchestrator, broadcast, pipelineOrchestrator);
+  app.addHook('onRequest', async (req, reply) => {
+    if (process.env.RODEO_LIVE_MANAGED_URL && req.routeOptions.url?.startsWith('/api/live/') &&
+        meshSockets.has(req.raw.socket) && !mesh.trustedDevices.state().enforced) {
+      return reply.code(403).send({ error: 'Enable paired device enforcement for managed Live.' });
+    }
+  });
+  const liveService = registerLiveRoutes(app, db, RODEO_HOME, broadcast, {
+    providers: () => ({
+      defaultProvider: db.versions.agents().provider,
+      availableProviders: (['claude', 'codex', 'agy'] as ProviderId[]).filter(p => Boolean(resolveCliBinary(p))),
+    }),
+    async startRun(input) {
+      const solo = await orchestrator.dispatchSolo({
+        provider: input.provider,
+        title: input.title,
+        prompt: input.instruction,
+        repoPath: input.repoPath,
+        useWorktree: input.useWorktree,
+        autonomyMode: getBootstrapStatus().defaultAutonomy,
+        projectId: input.projectId,
+        runOrigin: 'live',
+        runOriginLabel: 'Rodeo · Live',
+      });
+      return { sessionId: solo.id, title: solo.title };
+    },
+    async messageRun(input) {
+      await orchestrator.sendSoloTurn(input.sessionId, input.text, true, getBootstrapStatus().defaultAutonomy);
+    },
+    async stopRun(input) {
+      const killed = orchestrator.stopTarget(input.sessionId);
+      broadcast({ type: 'state.updated' });
+      return { stopped: Boolean(killed) };
+    },
+    async draftPipeline(input) {
+      const { pipeline } = pipelineOrchestrator.createDraft({
+        projectId: input.projectId,
+        title: input.title,
+        objective: input.objective,
+        repoPath: input.repoPath,
+      });
+      broadcast({ type: 'state.updated' });
+      return {
+        pipelineId: pipeline.id,
+        title: pipeline.title,
+        stageCount: pipeline.stages.length,
+      };
+    },
+    async startPipeline(input) {
+      const pipeline = db.getPipeline(input.pipelineId);
+      if (!pipeline) throw Object.assign(new Error('Pipeline not found.'), { statusCode: 404 });
+      await beforePipelineStart(pipeline);
+      runInBackground(db.activity, `Live pipeline "${pipeline.title}"`, pipelineOrchestrator.execute(pipeline.id));
+      broadcast({ type: 'state.updated' });
+    },
+    async approvePipelineGate(input) {
+      const pipeline = db.getPipeline(input.pipelineId);
+      if (!pipeline) throw Object.assign(new Error('Pipeline not found.'), { statusCode: 404 });
+      runInBackground(
+        db.activity,
+        `Live pipeline gate "${pipeline.title}"`,
+        pipelineOrchestrator.execute(pipeline.id, {
+          approveGateForStageId: input.stageId,
+          judgeProvider: input.judgeProvider,
+        })
+      );
+      broadcast({ type: 'state.updated' });
+    },
+    async stopPipeline(input) {
+      pipelineOrchestrator.stop(input.pipelineId);
+      broadcast({ type: 'state.updated' });
+    },
+    async runRoutine(input) {
+      const routine = db.getRoutine(input.routineId);
+      if (!routine) throw Object.assign(new Error('Routine not found.'), { statusCode: 404 });
+      if (savesReadings(routine)) {
+        const work = routineEngine.measure(routine.id, { force: true });
+        runInBackground(db.activity, `Routine "${routine.title}"`, work);
+        broadcast({ type: 'state.updated' });
+        return { started: true };
+      }
+      await routineEngine.invokeRoutine(routine.id, {});
+      broadcast({ type: 'state.updated' });
+      return { started: true };
+    },
+    async toggleRoutine(input) {
+      const routine = db.getRoutine(input.routineId);
+      if (!routine) throw Object.assign(new Error('Routine not found.'), { statusCode: 404 });
+      if (routine.enabled !== input.enabled) {
+        routineEngine.toggleRoutine(routine.id);
+        broadcast({ type: 'state.updated' });
+      }
+    },
+    async updateRoutineSchedule(input) {
+      const routine = db.getRoutine(input.routineId);
+      if (!routine) throw Object.assign(new Error('Routine not found.'), { statusCode: 404 });
+      db.upsertRoutine({
+        ...routine,
+        triggerKind: 'schedule',
+        cronExpr: input.cronExpr,
+        updatedAt: new Date().toISOString(),
+      });
+      broadcast({ type: 'state.updated' });
+    },
+    async createGoal(input) {
+      const goal = createGoalRecord(db, input);
+      broadcast({ type: 'state.updated' });
+      return { goalId: goal.id, title: goal.title };
+    },
+    async saveMemory(input) {
+      const created = db.memories.create(
+        { role: 'owner', projectId: input.projectId, scope: 'project' },
+        {
+          text: input.text,
+          kind: input.kind || 'note',
+          pinned: Boolean(input.pinned),
+          archived: false,
+          review: 'approved',
+        }
+      );
+      return { memoryId: created.id, kind: created.kind };
+    },
+  }, fetch, async () => {
+    const status = await cloud.status();
+    if (!status.signedIn || !status.device) return null;
+    const token = await cloud.accessToken();
+    return token && { access_token: token.access_token, deviceId: status.device.id };
+  });
+  onStateBroadcast = () => {
+    try {
+      liveService.reconcileWatchedRecords();
+    } catch {
+      // Never block primary broadcasts on Live follow-up checks.
+    }
+  };
   const extension = registerExtension?.({
     app, db, git, orchestrator, broadcast,
-    refreshReport: (series) => routineEngine.refreshReport(series),
+    refreshReport: (routine) => routineEngine.refreshReport(routine),
   });
   const smartShip = new SmartShipService(db, git, broadcast);
   const ruleSyncSvc = new RuleSyncService(db, broadcast);
 
-  // Trust discovered workspaces only when the user opts in with RODEO_AUTO_TRUST=1.
+  // Zero-Friction Bootstrap: Pre-trust local ~/code/* repos & ~/.rodeo/worktrees/* across Claude, Codex, and Antigravity
   pretrustLocalWorkspaces([repoRoot, ...db.listProjects(false).flatMap((p) => p.repos)]);
 
   // Only a cold session host owns recovery. Listener restarts never open the database.
@@ -269,6 +488,7 @@ export async function createSessionHost(
     agyModel: () => db.versions.agents().agy.model,
   });
   registerAccounts(app, accounts);
+  registerAcpRoutes(app, db, () => broadcast({ type: 'state.updated' }));
 
   app.get('/api/system/models', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -296,11 +516,11 @@ export async function createSessionHost(
     }).strict().safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({
-        error: parsed.error.issues[0]?.message || 'Check the MR review checks and reply format.',
+        error: parsed.error.issues[0]?.message || 'Check the review criteria and reply format.',
       });
     }
     const { baseVersion, settings } = parsed.data;
-    db.versions.commit('Updated MR review checks', () => db.versions.writeMrReview(settings), baseVersion);
+    db.versions.commit('Updated code review checks', () => db.versions.writeMrReview(settings), baseVersion);
     broadcast({ type: 'state.updated' });
     return { settings, version: db.versions.current() };
   });
@@ -308,8 +528,9 @@ export async function createSessionHost(
   app.put('/api/preferences/launch', async (req, reply) => {
     const parsed = z.object({
       projectId: z.string().max(200),
-      provider: z.enum(['', 'claude', 'codex', 'agy']),
+      provider: runProviderSchema.or(z.literal('')),
       pipeline: z.boolean(),
+      mode: z.enum(['auto', 'solo']).optional(),
       gateMode: z.enum(['auto', 'plan_inbox', 'worktree_inbox']),
       worktree: z.boolean(),
       agentOptions: launchAgentOptionsSchema,
@@ -319,15 +540,16 @@ export async function createSessionHost(
     return parsed.data;
   });
 
+  registerLibrary(app, db);
+  app.get('/api/system/inventory', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return getSystemInventory(db.listProjects(false));
+  });
+
   const tokenHistory = new TokenHistory(db.db);
   app.get('/api/system/token-usage', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
     return tokenHistory.read();
-  });
-
-  app.get('/api/system/inventory', async (_req, reply) => {
-    reply.header('Cache-Control', 'no-store');
-    return getSystemInventory(db.listProjects(false));
   });
 
   app.get<{ Params: { provider: string }; Querystring: { refresh?: string } }>(
@@ -341,11 +563,67 @@ export async function createSessionHost(
     }
   );
 
-  app.get('/api/snapshot', async (): Promise<DashboardSnapshot> => {
-    const claudeBin = resolveCliBinary('claude');
-    const codexBin = resolveCliBinary('codex');
-    const agyBin = resolveCliBinary('agy');
+  let snapshotCache: { key: string; json: string; etag: string } | undefined;
+  let lastWorkQueueObj: WorkQueue | undefined;
+  let workQueueSeq = 0;
+  let runtimeProbeCache: {
+    bucket: string;
+    claudeBin: string | null;
+    codexBin: string | null;
+    agyBin: string | null;
+    claudeVm: boolean;
+    codexVm: boolean;
+    agyVm: boolean;
+    bootstrap: ReturnType<typeof getBootstrapStatus>;
+  } | undefined;
+
+  app.get('/api/snapshot', { onSend: workspaceResponse }, async (req, reply) => {
     const liveClaudeMap = scanLiveClaudeProcesses();
+    const currentWorkQueue = integrations.workQueue();
+    if (currentWorkQueue !== lastWorkQueueObj) {
+      lastWorkQueueObj = currentWorkQueue;
+      workQueueSeq++;
+    }
+    const probeBucket = `${Math.floor(Date.now() / 15_000)}:${httpMutationSeq}`;
+    if (!runtimeProbeCache || runtimeProbeCache.bucket !== probeBucket) {
+      runtimeProbeCache = {
+        bucket: probeBucket,
+        claudeBin: resolveCliBinary('claude'),
+        codexBin: resolveCliBinary('codex'),
+        agyBin: resolveCliBinary('agy'),
+        claudeVm: isolatedProviderConfigured('claude'),
+        codexVm: isolatedProviderConfigured('codex'),
+        agyVm: isolatedProviderConfigured('agy'),
+        bootstrap: getBootstrapStatus(),
+      };
+    }
+    const cacheKey = [
+      db.changeStamp(),
+      eventsRevision(),
+      httpMutationSeq,
+      projectSuggestionsSeq,
+      workQueueSeq,
+      probeBucket,
+      orchestrator.activeSoloSignature(),
+      ptyMgr.activeSignature(),
+      routineEngine.activeSignature(),
+      hasActiveAgents() ? '1' : '0',
+      extension?.busy?.() ? '1' : '0',
+      liveClaudeSignature(liveClaudeMap),
+    ].join('|');
+
+    if (snapshotCache && snapshotCache.key === cacheKey) {
+      if (matchesEtag(req.headers['if-none-match'], snapshotCache.etag)) {
+        reply.header('Cache-Control', 'private, no-cache');
+        reply.header('Vary', 'Accept-Encoding');
+        reply.header('ETag', snapshotCache.etag);
+        return reply.code(304).send();
+      }
+      reply.header('ETag', snapshotCache.etag);
+      return reply.type('application/json; charset=utf-8').send(snapshotCache.json);
+    }
+
+    const { claudeBin, codexBin, agyBin, claudeVm, codexVm, agyVm, bootstrap } = runtimeProbeCache;
 
     const solos = db.listSolos(140).map((s) => {
       const isHeadlessRunning = isSoloActive(s.id);
@@ -399,7 +677,7 @@ export async function createSessionHost(
     });
 
     const soloById = new Map(solos.map((s) => [s.id, s]));
-    const runs = db.listRuns(180).map((r) => {
+    const runs = db.listSnapshotRuns(180).map((r) => {
       const linkedSolo = r.sessionId ? soloById.get(r.sessionId) : undefined;
       if (!linkedSolo) return r;
       return {
@@ -413,72 +691,77 @@ export async function createSessionHost(
       };
     });
 
+    const projects = db.listProjects();
     const approvals = db.listPendingApprovals();
     const bridgedInbox: InboxItem[] = [
       ...db.listOpenInbox(),
       ...approvals.map((a) => ({
         id: `app-inb-${a.id}`,
-        projectId: db.matchProjectForCwd(a.cwd),
+        projectId: db.matchProjectForCwd(a.cwd, projects),
         sessionId: a.targetId,
         kind: 'plan_approval' as const,
-        categoryLabel: 'Command Gate',
+        categoryLabel: isAcp(a.provider) ? 'ACP permission' : 'Command Gate',
         title: `${a.title}: ${a.command}`,
         summary: `Requested by ${a.agentLabel} in ${a.cwd}`,
         primaryAction: 'acknowledge' as const,
-        primaryLabel: 'Approve Command',
+        primaryLabel: isAcp(a.provider) ? 'Allow once' : 'Approve Command',
         repoPath: a.cwd,
         status: 'open' as const,
         createdAt: a.createdAt,
       })),
     ];
 
-    return {
+    const snapshotPayload: DashboardSnapshot = {
       ...(extension?.snapshot(solos) ?? { goals: [], investigationsEnabled: false }),
+      machinePlatform,
       systemVersion: db.versions.current(),
+      acpAgents: db.acp.list(),
       agentDefaults: db.versions.agents(),
       mrReview: db.versions.mrReview(),
       launchPreferences: db.launchPreferences(),
-      projects: db.listProjects(true),
+      projects,
       // A project added by hand hides its suggestion before the next scan.
-      workQueue: withReviewRuns(integrations.workQueue()),
-      projectSuggestions: projectSuggestions.filter(s => !isCovered(s.repoPath, db.listProjects(false))),
-      routines: db.listRoutines(),
+      workQueue: withWorkItemRuns(currentWorkQueue, runs),
+      projectSuggestions: projectSuggestions.filter(s => !isCovered(s.repoPath, projects)),
+      routines: routineViews(db, projects, (id) => routineEngine.isRunning(id)),
       runs,
       runsTotal: db.countRuns(),
-      inbox: bridgedInbox,
-      savedChecks: db.listSavedChecks().map(check=>check.reportSources
-        ? {...check,setupNeeded:setupNeeded(reportSettings(check.projectId,db.getProject(check.projectId)),check.reportSources)}
-        : check),
-      pipelines: db.listPipelines(),
+      inbox: [
+        ...bridgedInbox.map(item => ({ type: 'action' as const, ...item })),
+        ...db.listBriefings(150).map(item => ({ type: 'briefing' as const, ...item })),
+      ].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      pipelines: db.listSnapshotPipelines(),
       solos,
       approvals,
-      playbooks: db.listPlaybooks(),
-      monitors: db.listMonitors(),
       rules: db.listRules(),
-      rsiLoops: db.listRsiLoops(),
       runtimes: {
         claude: {
           installed: Boolean(claudeBin),
-          vmAuthConfigured: appleProviderConfigured('claude'),
+          vmAuthConfigured: claudeVm,
           path: claudeBin ?? undefined,
           activeCount: orchestrator.getActiveCount('claude') + ptyMgr.activeCountFor('claude'),
         },
         codex: {
           installed: Boolean(codexBin),
-          vmAuthConfigured: appleProviderConfigured('codex'),
+          vmAuthConfigured: codexVm,
           path: codexBin ?? undefined,
           activeCount: orchestrator.getActiveCount('codex') + ptyMgr.activeCountFor('codex'),
         },
         agy: {
           installed: Boolean(agyBin),
-          vmAuthConfigured: appleProviderConfigured('agy'),
+          vmAuthConfigured: agyVm,
           path: agyBin ?? undefined,
           activeCount: orchestrator.getActiveCount('agy') + ptyMgr.activeCountFor('agy'),
         },
       },
-      bootstrap: getBootstrapStatus(),
+      bootstrap,
       defaultRepoPath: repoRoot,
     };
+    const json = JSON.stringify(snapshotPayload);
+    const etag = 'W/"' + crypto.createHash('sha256').update(json).digest('base64url') + '"';
+    snapshotCache = { key: cacheKey, json, etag };
+    reply.header('ETag', etag);
+    return reply.type('application/json; charset=utf-8').send(json);
   });
 
   app.post('/api/bootstrap/pretrust', async () => {
@@ -492,6 +775,7 @@ export async function createSessionHost(
     Querystring: { q?: string; touch?: string; limit?: string; tools?: string };
   }>(
     '/api/sessions/:id',
+    { onSend: workspaceResponse },
     async (req, reply) => {
       const rawId = req.params.id;
       const runRecord = db.getRun(rawId);
@@ -503,8 +787,12 @@ export async function createSessionHost(
       const pipeline = db.getPipeline(id);
       if (pipeline) return { kind: 'pipeline' as const, pipeline, run: runRecord };
 
-      let solo = db.getSolo(id, true);
-      if (!solo && runRecord && (runRecord.sessionKind === 'ship' || runRecord.sessionKind === 'check')) {
+      let solo = db.getSolo(id, false);
+      if (
+        !solo &&
+        runRecord &&
+        (runRecord.sessionKind === 'ship' || runRecord.id.startsWith('run-goal-'))
+      ) {
         const syntheticSolo: SoloSession = {
           id: runRecord.id,
           provider: 'claude',
@@ -546,7 +834,9 @@ export async function createSessionHost(
       // Always sync latest turns from the native CLI transcript on disk first
       // so Web turns AND Live TUI turns appear together in 100% unified chronological order!
       indexer.refreshSingleSoloFromDisk(solo);
-      solo = db.getSolo(id, true) || solo;
+      const acpProvider = isAcp(solo.provider);
+      solo = db.getSolo(id, acpProvider) || solo;
+      solo.queuedMessages = db.soloQueue.list(solo.id);
       solo.settings = orchestrator.soloSettings(solo);
 
       const isHeadlessRunning = isSoloActive(solo.id);
@@ -560,8 +850,11 @@ export async function createSessionHost(
       }
 
       const includeTools = req.query.tools !== '0';
-      const maxLoad = req.query.limit ? Number(req.query.limit) : solo.provider === 'agy' ? Infinity : 220;
-      const indexedMsgs = indexer.loadIndexedSessionMessages(
+      if (isAcp(solo.provider) && !includeTools) {
+        for (const message of solo.messages ?? []) delete message.steps;
+      }
+      const maxLoad = req.query.limit ? Number(req.query.limit) : solo.provider === 'agy' ? Infinity : 1000;
+      const indexedMsgs = isAcp(solo.provider) ? [] : indexer.loadIndexedSessionMessages(
         solo.id,
         solo.provider,
         req.query.q,
@@ -571,8 +864,13 @@ export async function createSessionHost(
 
       if (indexedMsgs.length > 0) {
         solo.messages = sessionMessages(indexedMsgs, solo, isHeadlessRunning);
-      } else if ((!solo.messages || solo.messages.length === 0) && solo.origin === 'discovered') {
-        solo.messages = discovery.loadTranscriptPreview(solo);
+      } else if (!acpProvider) {
+        const stored = db.listMessages(solo.id);
+        if (stored.length > 0) {
+          solo.messages = stored;
+        } else if (solo.origin === 'discovered') {
+          solo.messages = discovery.loadTranscriptPreview(solo);
+        }
       }
 
       const totalTurns = Math.max(
@@ -584,6 +882,7 @@ export async function createSessionHost(
 
       solo.telemetry = buildSoloTelemetry({
         solo,
+        streamContext: streamContext(solo.id),
         totalTurns,
         loadedTurns: (solo.messages || []).length,
         hasRodeoPty: Boolean(ptyInfo),
@@ -595,9 +894,18 @@ export async function createSessionHost(
       solo.cwd = solo.telemetry.projectRootCwd;
 
       const run = db.getRun(solo.id);
+      solo.canChangeAutonomy = canChangeAutonomy(solo, run);
       return { kind: 'solo' as const, solo, run: run ? { ...run, status: solo.status } : runRecord };
     }
   );
+
+  // Keep full transcript scans off the session refresh path.
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/cost', async (req, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    const solo = db.getSolo(req.params.id, false);
+    if (!solo || isAcp(solo.provider)) return {};
+    return sessionCost(sessionTranscriptPath(solo), solo.provider).catch(() => ({}));
+  });
 
   app.post('/api/discovery/rescan', async () => {
     discovery.scanAll();
@@ -658,16 +966,16 @@ export async function createSessionHost(
 
   app.put<{ Params: { id: string }; Body: Record<string, unknown> }>('/api/integrations/:id', async (req, reply) => {
     const id = req.params.id;
-    if (id !== 'gitlab' && id !== 'jira') return reply.code(404).send({ error: 'Unknown integration' });
+    if (!isIntegrationId(id)) return reply.code(404).send({ error: 'Unknown integration' });
     const settings = integrations.update(id, req.body ?? {});
     db.activity.record('Server', `Updated ${id} integration settings`);
-    void integrations.refresh();
+    void integrations.refresh({ settingsChanged: true });
     return settings;
   });
 
   app.post<{ Params: { id: string } }>('/api/integrations/:id/test', async (req, reply) => {
     const id = req.params.id;
-    if (id !== 'gitlab' && id !== 'jira') return reply.code(404).send({ error: 'Unknown integration' });
+    if (!isIntegrationId(id)) return reply.code(404).send({ error: 'Unknown integration' });
     try {
       return { ok: true, account: await integrations.test(id) };
     } catch (error) {
@@ -675,43 +983,48 @@ export async function createSessionHost(
     }
   });
 
-  app.post('/api/integrations/refresh', async () => withReviewRuns(await integrations.refresh()));
+  app.post('/api/integrations/refresh', async () => withWorkItemRuns(await integrations.refresh()));
 
   app.post<{ Body: { itemId?: string; dismissed?: boolean } }>('/api/integrations/dismiss', async (req) => {
     integrations.dismiss(String(req.body?.itemId), req.body?.dismissed !== false);
     return { ok: true };
   });
 
-  app.post<{ Body: { itemId?: string } }>('/api/integrations/gitlab/approve', async (req) => {
-    const item = await integrations.approve(String(req.body?.itemId));
-    db.activity.record('Server', `Approved ${item.reference} on GitLab`);
+  app.post<{ Params: { id: string }; Body: { itemId?: string; head?: string } }>('/api/integrations/:id/approve', async (req, reply) => {
+    const source = req.params.id;
+    if (!isReviewSource(source)) return reply.code(404).send({ error: 'Unknown review integration' });
+    const item = await integrations.approve(String(req.body?.itemId), source, req.body?.head);
+    db.activity.record('Server', `Approved ${item.reference} on ${source === 'gitlab' ? 'GitLab' : 'GitHub'}`);
     return { ok: true };
   });
 
-  // Start a code review run for a merge request, in a worktree of the local clone when one exists.
-  // Review a merge request. The first review starts a session; later reviews continue the latest session.
-  app.post<{ Body: { itemId?: string; runId?: string; provider?: ProviderId } }>('/api/integrations/gitlab/review', async (req, reply) => {
+  // Resolve both new and repeat reviews against the enabled queue, never a caller-supplied URL.
+  app.post<{ Params: { id: string }; Body: { itemId?: string; runId?: string; provider?: ProviderId } }>('/api/integrations/:id/review', async (req, reply) => {
+    const source = req.params.id;
+    if (!isReviewSource(source)) return reply.code(404).send({ error: 'Unknown review integration' });
     const key = req.body?.runId ? db.workItemForRun(req.body.runId) : undefined;
-    const item = key
-      ? integrations.workQueue().items.find(i => i.reference === key)
-      : integrations.item(String(req.body?.itemId));
-    if (!item?.mr) return reply.code(404).send({ error: 'This merge request is no longer open or no longer in the queue. Refresh and try again.' });
+    const item = integrations.workQueue().items.find(i => i.source === source &&
+      (req.body?.runId ? reviewKey(i) === key : i.id === req.body?.itemId));
+    if (!item?.mr) return reply.code(404).send({ error: 'This request is no longer in the queue. Refresh and try again.' });
     const projects = db.listProjects(false);
-    const repo = findLocalRepo(item.mr.projectPath, projects.flatMap(p => p.repos));
+    const repo = findLocalRepo(item.mr.projectPath, projects.flatMap(p => p.repos), item.mr.host);
     const mrReview = db.versions.mrReview();
 
-    const previous = req.body?.runId ?? db.workItemRuns().get(item.reference)?.[0]?.runId;
+    const previous = req.body?.runId || db.workItemRuns().get(reviewKey(item))?.[0]?.runId;
     const run = previous ? db.getRun(previous) : undefined;
     if (run?.sessionId && db.getSolo(run.sessionId, false)) {
       if (isSoloActive(run.sessionId))
         return reply.code(409).send({ error: 'This review is still running. Wait for it to finish, then review again.' });
+      if (db.soloQueue.has(run.sessionId))
+        return reply.code(409).send({ error: 'Resume or remove queued messages before reviewing again.' });
       db.touchTargetUsed(run.sessionId);
       db.touchWorkItemRun(run.id);
-      void orchestrator.sendSoloTurn(run.sessionId, reReviewPrompt(item, repo, mrReview), true, 'autonomous').catch(error => {
+      const originalRepo = run.worktreePath && repo === run.repoPath ? repo : undefined;
+      void orchestrator.sendSoloTurn(run.sessionId, reReviewPrompt(item, originalRepo, mrReview), true, 'autonomous').catch(error => {
         broadcast({ type: 'toast', level: 'warn', message: String(error) });
       });
       broadcast({ type: 'state.updated' });
-      return { ok: true, runId: run.id, repoPath: repo ?? null, reused: true };
+      return { ok: true, runId: run.id, repoPath: originalRepo ?? null, reused: true };
     }
 
     const project = repo ? projects.find(p => p.repos.includes(repo)) : undefined;
@@ -728,7 +1041,7 @@ export async function createSessionHost(
         provider: req.body?.provider || (mrReview.provider || undefined),
         mode: 'solo',
         instruction: reviewPrompt(item, repo, mrReview),
-        title: `Review ${item.project}!${item.mr.iid}: ${item.title}`.slice(0, 120),
+        title: `Review ${source === 'gitlab' ? item.project + '!' + item.mr.iid : item.reference}: ${item.title}`.slice(0, 120),
         useWorktree: !!repo,
         gateMode: 'auto',
       },
@@ -736,8 +1049,7 @@ export async function createSessionHost(
     if (launched.statusCode !== 200) return reply.code(launched.statusCode).send(launched.json());
     const body = launched.json() as { run?: { id: string }; targetId: string };
     const runId = body.run?.id || body.targetId;
-    db.linkWorkItemRun(item.reference, runId);
-    // The run page links back to the merge request through the run's PR link.
+    db.linkWorkItemRun(reviewKey(item), runId);
     db.setRunPrUrl(runId, item.url);
     broadcast({ type: 'state.updated' });
     return { ok: true, runId, repoPath: repo ?? null, reused: false };
@@ -748,8 +1060,7 @@ export async function createSessionHost(
     const suggestion = projectSuggestions.find(s => s.repoPath === req.body?.repoPath);
     if (!suggestion) return reply.code(404).send({ error: 'This suggestion is no longer available. Rescan and try again.' });
     const base = suggestion.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'project';
-    let id = base;
-    for (let n = 2; db.getProject(id); n++) id = `${base}-${n}`;
+    const id = db.availableProjectId(base);
     const created = await app.inject({
       headers: { host: 'localhost', authorization: 'Bearer ' + token },
       method: 'POST',
@@ -787,6 +1098,30 @@ export async function createSessionHost(
   // RODEO V2 ENDPOINTS: PROJECTS, GOALS, ROUTINES, RUNS, INBOX & SMART SHIP
   // ============================================================================
 
+  app.put<{ Params: { id: string } }>('/api/runs/:id/ticket', async (req, reply) => {
+    const run = db.getRun(req.params.id);
+    if (!run?.sessionId || (run.sessionKind !== 'solo' && run.sessionKind !== 'pipeline'))
+      return reply.code(404).send({ error: 'Session not found.' });
+    const parsed = z.object({ url: z.string().nullable() }).strict().safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Provide a ticket URL or null to unlink.' });
+    const ticket = parsed.data.url === null ? null : manualTicket(parsed.data.url, integrations.workQueue().items);
+    if (run.sessionKind === 'pipeline') {
+      const pipeline = db.getPipeline(run.sessionId);
+      if (pipeline?.githubIssue && pipeline.githubIssue.id !== ticket?.id) {
+        // Replacing the link also withdraws any pending GitHub assignment.
+        delete pipeline.githubIssue;
+        db.upsertPipeline(pipeline);
+        if (pipeline.status === 'draft' && pipeline.approvalInboxId) {
+          db.db.prepare("UPDATE inbox_entries SET summary = ? WHERE id = ? AND status = 'open'")
+            .run(pipeline.planRationale || pipeline.strategySummary || pipeline.title, pipeline.approvalInboxId);
+        }
+      }
+    }
+    db.setRunTicket(run.id, ticket);
+    broadcast({ type: 'state.updated' });
+    return { ok: true, ticket };
+  });
+
   const referenceCatalog = () => launchReferences(db, extension?.references());
   app.get('/api/runs/references', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -803,15 +1138,19 @@ export async function createSessionHost(
     Body: {
       projectId?: string;
       goalId?: string;
-      provider?: ProviderId;
+      provider?: RunProvider;
       mode?: 'auto' | 'solo' | 'pipeline';
       pipelinePattern?: import('@rodeo/protocol').PipelinePattern;
-      contenders?: ProviderId[];
+      contenders?: RunProvider[];
       judgeProvider?: import('@rodeo/protocol').PipelineTaskProvider;
       useAiArchitect?: boolean;
+      githubIssueId?: string;
+      ticketId?: string;
+      ticketUrl?: string;
       mentions?: unknown;
+      memories?: unknown;
       instruction: string;
-      images?: string[];
+      images?: LaunchAttachment[];
       texts?: string[];
       title?: string;
       repoPath?: string;
@@ -824,43 +1163,46 @@ export async function createSessionHost(
     if (!instruction) return reply.code(400).send({ error: 'instruction is required' });
 
     const proj =
-      (req.body.projectId && req.body.projectId !== 'all'
+      req.body.projectId && req.body.projectId !== 'all'
         ? db.getProject(req.body.projectId)
-        : undefined) || db.listProjects(false)[0];
-    let repoPath = req.body.repoPath || proj?.primaryRepo || repoRoot;
+        : db.listProjects(false)[0];
+    if (req.body.projectId && req.body.projectId !== 'all' && !proj)
+      return reply.code(409).send({ error: 'Project unavailable. Choose another project.' });
+    const repoPath = req.body.repoPath || (proj && launchRepository(proj, instruction, path.basename)) || repoRoot;
 
     const references = req.body.mentions != null || instruction.includes('@[')
       ? { mentions: req.body.mentions, entries: req.body.mentions ? referenceCatalog() : [] }
       : undefined;
 
-    // Smart sub-repo matching for multi-repo projects (e.g., mentioning "extension" or "overlay2" inside Overlay)
-    if (!req.body.repoPath && proj && proj.repos.length > 1) {
-      const lower = instruction.replace(/@\[[^\]]*\]/g, '').toLowerCase();
-      for (const candidateRepo of proj.repos) {
-        const base = path.basename(candidateRepo).toLowerCase();
-        if (
-          lower.includes(base) ||
-          (base === 'overlay2' && /\b(extension|chrome|mv3|service worker)\b/.test(lower)) ||
-          (base.includes('cli') && /\bcli\b/.test(lower))
-        ) {
-          repoPath = candidateRepo;
-          break;
-        }
-      }
-    }
-
     const projectId = proj?.id || db.matchProjectForCwd(repoPath);
-    const provider: ProviderId = req.body.provider || db.versions.agents().provider;
-    const settings = req.body.settings === undefined
+    const { githubIssueId, ticketId, ticketUrl } = req.body;
+    if ([githubIssueId, ticketId, ticketUrl].filter(value => value !== undefined).length > 1)
+      return reply.code(400).send({ error: 'Choose one ticket for this session.' });
+    const githubIssue = githubIssueId !== undefined ? integrations.githubIssueForLaunch(githubIssueId, projectId) : undefined;
+    const ticket = githubIssue || ticketId !== undefined
+      ? queuedTicket(githubIssue?.id ?? ticketId, integrations.workQueue().items)
+      : ticketUrl !== undefined ? manualTicket(ticketUrl, integrations.workQueue().items) : undefined;
+    const provider = req.body.provider || db.versions.agents().provider;
+    if (!runProviderSchema.safeParse(provider).success)
+      return reply.code(400).send({ error: 'Invalid agent.' });
+    if (isAcp(provider) && req.body.settings !== undefined)
+      return reply.code(400).send({ error: 'Configure model options in the ACP command arguments.' });
+    const settings = req.body.settings === undefined || isAcp(provider)
       ? undefined
       : launchOptionsSchema(provider).safeParse(req.body.settings);
     if (settings && !settings.success) {
-      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentNames[provider] + ' supports.' });
+      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentName(provider) + ' supports.' });
     }
 
-    const { prompt, imagePaths, discard } = await prepareLaunch(
+    if (req.body.memories !== undefined && (!proj || proj.id !== req.body.projectId || req.body.repoPath !== undefined))
+      return reply.code(400).send({ error: 'Memory requires a registered project and its own repository.' });
+    const memory = req.body.memories === undefined
+      ? await autoMemoryAsync(db, projectId, repoPath, instruction)
+      : await launchMemoryAsync(db, projectId, instruction, req.body.memories);
+    const { prompt: requestPrompt, imagePaths, filePaths, discard } = await prepareLaunch(
       RODEO_HOME, instruction, req.body.images, req.body.texts, references
     );
+    const prompt = requestPrompt + memory;
     const failedLaunch = async (error: unknown): Promise<never> => {
       await discard();
       throw error;
@@ -875,6 +1217,8 @@ export async function createSessionHost(
       try {
         const { pipeline, run } = pipelineOrchestrator.createDraft({
           projectId,
+          githubIssue,
+          ticket,
           goalId: req.body.goalId || undefined,
           title: req.body.title || instruction.slice(0, 72),
           objective: prompt,
@@ -902,14 +1246,16 @@ export async function createSessionHost(
     const intake = await pipelineOrchestrator
       .intakeRequest({
         projectId,
+        githubIssue,
+        ticket,
         goalId: req.body.goalId || undefined,
         title: req.body.title,
         objective: prompt,
         repoPath,
-        preferredProvider: req.body.provider,
+        preferredProvider: isAcp(req.body.provider) ? undefined : req.body.provider,
         useWorktreePreference: req.body.useWorktree,
         forceRoute:
-          requestedMode === 'solo'
+          requestedMode === 'solo' || (isAcp(provider) && requestedMode === 'auto')
             ? 'solo'
             : requestedMode === 'pipeline'
               ? 'pipeline'
@@ -930,23 +1276,28 @@ export async function createSessionHost(
       };
     }
 
+    if (githubIssue) await integrations.startGithubIssue(githubIssue, projectId).catch(failedLaunch);
     const solo = await orchestrator.dispatchSolo({
       provider,
       settings: settings?.data,
       title: req.body.title || intake.title || instruction.slice(0, 64),
+      ticket,
       prompt,
       imagePaths,
+      filePaths,
       repoPath,
       useWorktree: intake.useWorktree,
-      autonomyMode: 'autonomous',
+      autonomyMode: getBootstrapStatus().defaultAutonomy,
       projectId,
       goalId: req.body.goalId || undefined,
       runOrigin: 'quick_launch',
       runOriginLabel: 'Rodeo · Solo',
       gateMode: req.body.gateMode,
+      memory: false,
     }).catch(failedLaunch);
     return {
       ok: true,
+      solo,
       run: db.getRun(solo.id),
       reasoning: intake.reasoning,
       targetId: solo.id,
@@ -955,11 +1306,66 @@ export async function createSessionHost(
   });
 
   // ---- SAVED DEFINITIONS ----
-  registerDefinitionRoutes(app, db, broadcast);
-  registerUpgradeRoutes(app, db, broadcast);
+  registerDefinitionRoutes(app, db, broadcast, undefined, id => routineEngine.isRunning(id), goalsEnabled);
+  registerTransferRoutes(app, db, () => {
+    broadcast({ type: 'state.updated' });
+    setImmediate(() => {
+      discovery.scanAll();
+      indexer.indexAllIncremental();
+      db.syncSessionsToRuns();
+      refreshProjectSuggestions();
+      broadcast({ type: 'state.updated' });
+    });
+  });
+  registerUpgradeRoutes(app, db, broadcast, undefined, undefined, goalsEnabled);
   const cloud = new CloudAccount(RODEO_HOME);
-  const mesh = new Mesh(cloud, RODEO_HOME, { socket: sessionPaths().mesh });
-  registerCloudRoutes(app, cloud, mesh);
+  const paths = sessionPaths();
+  const mesh = new Mesh(cloud, RODEO_HOME, { socket: paths.mesh, e2eSocket: paths.e2e });
+  const pairing = new DevicePairing(RODEO_HOME, cloud, mesh.trustedDevices);
+  const alerts = new RunAlerts(RODEO_HOME, cloud, mesh);
+  const browserE2e = new BrowserE2eManager(RODEO_HOME, cloud, mesh.trustedDevices, {
+    onApprovalRequested: (challengeId) => alerts.notify('approval', challengeId, { review: 'browser' }),
+    onStateChanged: () => broadcast({ type: 'work.ready' }),
+  });
+  registerFileRoutes(app, db, {
+    transcript(solo) {
+      if (isAcp(solo.provider)) return [];
+      const indexed = indexer.loadIndexedSessionMessages(solo.id, solo.provider, undefined, Infinity, false);
+      return indexed.length || solo.origin !== 'discovered' ? indexed : discovery.loadTranscriptPreview(solo);
+    },
+    changedFiles: root => git.getDiffSummary(root).files.map(f => f.path),
+  });
+  registerCloudRoutes(app, cloud, mesh, pairing, browserE2e);
+  registerAdminHealthRoutes(app, {
+    db,
+    rodeoHome: RODEO_HOME,
+    getMeshStatus: () => mesh.status(),
+    getRealtimeStats: () => ({
+      ...realtimeStats(),
+      activePtys: ptyMgr.activeCount(),
+    }),
+    isAuthorized: async () => {
+      const status = await cloud.status().catch(() => ({ signedIn: false as const }));
+      return isFounderIdentity(status.signedIn ? status.account : null);
+    },
+  });
+  registerRunAlerts(app, alerts);
+  const workReady = () => broadcast({ type: 'work.ready' });
+  db.onInboxItem = workReady;
+  db.onApprovalRequested = (id, provider) => {
+    alerts.approval(id, true);
+    alerts.notify('approval', id, { provider, review: 'command' });
+    workReady();
+  };
+  db.onApprovalResolved = id => alerts.approval(id, false);
+  orchestrator.onSoloSettled = (solo, stats) => {
+    alerts.settled(solo, stats);
+    if (runEvent(solo)) workReady();
+  };
+  orchestrator.onSoloRunning = (id, provider, title, prompt) => alerts.running(id, provider, title, prompt);
+  orchestrator.onSoloProgress = progress => alerts.progress(progress);
+  pipelineOrchestrator.onPipelineRunning = (id, pipeline) => alerts.pipeline(id, pipeline);
+  pipelineOrchestrator.onPipelineSettled = workReady;
   void mesh.resume();
 
   // ---- ROUTINES ----
@@ -971,16 +1377,42 @@ export async function createSessionHost(
   app.post<{
     Params: { id: string };
     Body?: { repoOverride?: string; focusOverride?: string };
-  }>('/api/routines/:id/invoke', async (req) => {
-    const res = await routineEngine.invokeRoutine(req.params.id, {
+  }>('/api/routines/:id/invoke', async (req, reply) => {
+    const routine = db.getRoutine(req.params.id);
+    if (!routine) return reply.code(404).send({ error: 'Routine not found' });
+    if (savesReadings(routine)) {
+      // A command can take minutes. The page shows it running, then its result.
+      const work = routineEngine.measure(routine.id, { force: true });
+      runInBackground(db.activity, `Routine "${routine.title}"`, work);
+      broadcast({ type: 'state.updated' });
+      return { ok: true };
+    }
+    const res = await routineEngine.invokeRoutine(routine.id, {
       repoOverride: req.body?.repoOverride,
       focusOverride: req.body?.focusOverride,
     });
     return { ok: true, ...res };
   });
 
-  app.delete<{ Params: { id: string } }>('/api/routines/:id', async (req) => {
-    db.versions.commit('Deleted routine', () => db.deleteRoutine(req.params.id));
+  app.post<{ Body?: { projectId?: string; shape?: string } }>('/api/routines/run', async (req, reply) => {
+    const shape = req.body?.shape;
+    if (shape !== 'command' && shape !== 'metrics')
+      return reply.code(400).send({ error: 'Choose commands or metrics.' });
+    const started = routineEngine.runAll(req.body?.projectId, shape);
+    broadcast({ type: 'state.updated' });
+    return { ok: true, started };
+  });
+
+  app.get<{ Params: { id: string } }>('/api/inbox/:id/briefing', async (req, reply) => {
+    return db.briefingBody(req.params.id) ?? reply.code(404).send({ error: 'Briefing not found' });
+  });
+
+  app.post<{ Params: { id: string }; Body: { status: string } }>('/api/inbox/:id/briefing', async (req, reply) => {
+    const status = req.body?.status;
+    if (status !== 'unread' && status !== 'read' && status !== 'archived' && status !== 'restore')
+      return reply.code(400).send({ error: 'Invalid briefing status' });
+    if (!db.setBriefingStatus(req.params.id, status))
+      return reply.code(404).send({ error: 'Briefing not found' });
     broadcast({ type: 'state.updated' });
     return { ok: true };
   });
@@ -994,34 +1426,55 @@ export async function createSessionHost(
 
     // Handle bridged approvals transparently
     if (id.startsWith('app-inb-')) {
-      const appId = id.slice('app-inb-'.length);
-      await orchestrator.executeApprovedCommand(appId, req.body.action !== 'dismiss');
+      // Only the primary action approves. An unknown action must never run a command.
+      const action = req.body?.action;
+      if (action !== 'acknowledge' && action !== 'dismiss')
+        return reply.code(400).send({ error: 'Approve or dismiss this request.' });
+      await orchestrator.executeApprovedCommand(id.slice('app-inb-'.length), action === 'acknowledge');
       return { ok: true };
     }
     const item = db.getInboxItem(id);
     if (!item) return reply.code(404).send({ error: 'Inbox item not found' });
+    if (item.status !== 'open') return { ok: true, alreadyResolved: true };
+
+    const handledByExtension = await extension?.resolveInboxItem?.(item, req.body);
+    if (handledByExtension) {
+      broadcast({ type: 'state.updated' });
+      return handledByExtension;
+    }
 
     if (req.body.action === 'approve_resume' && item.sessionId) {
-      db.resolveInboxItem(id, 'resolved');
       const pendingPipeline = db.getPipeline(item.sessionId);
+      if (pendingPipeline) await beforePipelineStart(pendingPipeline);
+      if (!db.resolveInboxItem(id, 'resolved')) {
+        return { ok: true, alreadyResolved: true };
+      }
       if (pendingPipeline) {
         runInBackground(db.activity, 'Pipeline resume', pipelineOrchestrator.execute(pendingPipeline.id));
         broadcast({ type: 'state.updated' });
         return { ok: true, resumedSessionId: item.runId || pendingPipeline.id };
       }
-      ptyMgr.releaseAgentPtysForTarget(item.sessionId);
-      void orchestrator.sendSoloTurn(
-        item.sessionId,
-        req.body.note?.trim() ||
-          'Approved — proceed with the plan, apply the changes, and run verification tests.',
-        true
+      await ptyMgr.releaseAgentPtysForTarget(item.sessionId);
+      runInBackground(
+        db.activity,
+        'Solo resume',
+        orchestrator.sendSoloTurn(
+          item.sessionId,
+          req.body.note?.trim() ||
+            'Approved — proceed with the plan, apply the changes, and run verification tests.',
+          true
+        )
       );
       broadcast({ type: 'state.updated' });
       return { ok: true, resumedSessionId: item.sessionId };
     }
 
     if (req.body.action === 'spawn_fix') {
-      db.resolveInboxItem(id, 'resolved');
+      if (!db.resolveInboxItem(id, 'resolved')) {
+        return { ok: true, alreadyResolved: true };
+      }
+      const fix = item.kind === 'routine_failed' && item.routineId ? await routineEngine.fix(item.routineId) : undefined;
+      if (fix) return { ok: true, spawnedSessionId: fix.id };
       const proj = db.getProject(item.projectId);
       const repoPath = item.repoPath || proj?.primaryRepo || repoRoot;
       const solo = await orchestrator.dispatchSolo({
@@ -1033,14 +1486,25 @@ export async function createSessionHost(
         autonomyMode: 'autonomous',
         projectId: item.projectId,
         goalId: item.goalId,
-        runOrigin: 'routine_check',
+        runOrigin: 'routine_fix',
         runOriginLabel: 'Inbox Escalation Fix',
         gateMode: 'worktree_inbox',
       });
       return { ok: true, spawnedSessionId: solo.id };
     }
 
-    db.resolveInboxItem(id, req.body.action === 'dismiss' ? 'dismissed' : 'resolved');
+    if (!db.resolveInboxItem(id, req.body.action === 'dismiss' ? 'dismissed' : 'resolved')) {
+      return { ok: true, alreadyResolved: true };
+    }
+    // Closing a plan without approval leaves its queue paused for an explicit resume.
+    if (item.kind === 'plan_approval' && item.sessionId) {
+      const solo = db.getSolo(item.sessionId, false);
+      if (solo?.status === 'awaiting_approval') {
+        db.upsertSolo({ ...solo, status: 'idle' });
+        const run = db.getRun(solo.id);
+        if (run) db.upsertRun({ ...run, status: 'idle' });
+      }
+    }
     broadcast({ type: 'state.updated' });
     return { ok: true };
   });
@@ -1080,40 +1544,116 @@ export async function createSessionHost(
     }
   });
 
-  // ---- SAVED CHECKS ----
-  app.post<{ Body?: { projectId?: string; checkId?: string } }>('/api/checks/run', async (req) => {
-    const executed = await routineEngine.runProjectChecksNow(req.body?.projectId,req.body?.checkId);
-    return { ok: true, executed };
-  });
+  registerVideoUploads(app, RODEO_HOME);
 
   // ---- SOLOS ----
-  app.post<{
-    Body: {
-      provider?: ProviderId;
-      title?: string;
-      prompt: string;
-      repoPath?: string;
-      useWorktree?: boolean;
-      autonomyMode?: AutonomyMode;
-    };
-  }>('/api/solos', async (req) => {
-    const solo = await orchestrator.dispatchSolo({
-      provider: req.body.provider || db.versions.agents().provider,
-      title: req.body.title,
-      prompt: req.body.prompt,
-      repoPath: req.body.repoPath || repoRoot,
-      useWorktree: req.body.useWorktree ?? false,
-      autonomyMode: req.body.autonomyMode,
-    });
-    return { solo };
+  const autonomyMode = z.enum(['supervised', 'autonomous']);
+  // A phone can lose the reply to a launch that started. Its launch ID names the
+  // session, so asking again or sending again finds that session, even after a restart.
+  const launchID = z.string().uuid().toLowerCase();
+  const launching = new Map<string, Promise<SoloSession>>();
+  app.get<{ Params: { id: string } }>('/api/solos/launches/:id', async (req, reply) => {
+    const launch = launchID.safeParse(req.params.id);
+    if (!launch.success) return reply.code(400).send({ error: 'Invalid launch ID.' });
+    const id = 'solo-' + launch.data.slice(0, 8);
+    if (launching.has(id)) return { status: 'pending' };
+    const solo = db.getSolo(id);
+    return solo ? { status: 'started', solo } : { status: 'missing' };
   });
 
-  app.post<{ Params: { id: string } }>('/api/solos/:id/settings', async (req, reply) => {
+  // Older hosts silently ignore unknown fields on /api/solos. Give attachment clients a distinct URL.
+  for (const path of ['/api/solos', '/api/solos/attachments', '/api/solos/references']) {
+    app.post<{
+      Body: {
+        provider?: RunProvider;
+        title?: string;
+        prompt: string;
+        mentions?: unknown;
+        images?: LaunchAttachment[];
+        texts?: string[];
+        repoPath?: string;
+        useWorktree?: boolean;
+        autonomyMode?: AutonomyMode;
+        settings?: AgentOptions;
+        launchId?: string;
+      };
+    }>(path, { bodyLimit: launchBodyLimit }, async (req, reply) => {
+      const provider = req.body.provider || db.versions.agents().provider;
+      if (!runProviderSchema.safeParse(provider).success)
+        return reply.code(400).send({ error: 'Invalid agent.' });
+      if (isAcp(provider) && req.body.settings !== undefined)
+        return reply.code(400).send({ error: 'Configure model options in the ACP command arguments.' });
+      const settings = req.body.settings === undefined || isAcp(provider)
+        ? undefined
+        : launchOptionsSchema(provider).safeParse(req.body.settings);
+      if (settings && !settings.success)
+        return reply.code(400).send({ error: 'Choose a model and effort that ' + agentName(provider) + ' supports.' });
+      if (req.body.autonomyMode !== undefined && !autonomyMode.safeParse(req.body.autonomyMode).success)
+        return reply.code(400).send({ error: 'Invalid autonomy mode.' });
+      if (typeof req.body.prompt !== 'string' || !req.body.prompt.trim())
+        return reply.code(400).send({ error: 'A prompt is required.' });
+      const launch = launchID.optional().safeParse(req.body.launchId);
+      if (!launch.success) return reply.code(400).send({ error: 'Invalid launch ID.' });
+      const id = launch.data && 'solo-' + launch.data.slice(0, 8);
+      const earlier = id && (launching.get(id) ?? db.getSolo(id));
+      if (earlier) return { solo: await earlier };
+      const start = async () => {
+        // Reference launches use their own route so older hosts fail instead of dropping context.
+        const { prompt, imagePaths, filePaths, discard } = path === '/api/solos/references'
+          ? await prepareFollowUp(RODEO_HOME, { ...req.body, text: req.body.prompt }, referenceCatalog)
+          : await prepareLaunch(RODEO_HOME, req.body.prompt, req.body.images, req.body.texts);
+        try {
+          return await orchestrator.dispatchSolo({
+            id,
+            provider,
+            settings: settings?.data,
+            title: req.body.title?.trim() || req.body.prompt.trim().slice(0, 64),
+            prompt,
+            imagePaths,
+            filePaths,
+            repoPath: req.body.repoPath || repoRoot,
+            useWorktree: req.body.useWorktree ?? false,
+            autonomyMode: req.body.autonomyMode ?? getBootstrapStatus().defaultAutonomy,
+            memory: req.body.prompt,
+          });
+        } catch (error) {
+          await discard();
+          throw error;
+        }
+      };
+      const work = start();
+      if (!id) return { solo: await work };
+      launching.set(id, work);
+      try {
+        return { solo: await work };
+      } finally {
+        launching.delete(id);
+      }
+    });
+  }
+
+  app.post<{ Params: { id: string }; Body: { autonomyMode: AutonomyMode } }>(
+    '/api/solos/:id/autonomy', async (req, reply) => {
+      const mode = autonomyMode.safeParse(req.body?.autonomyMode);
+      if (!mode.success) return reply.code(400).send({ error: 'Invalid autonomy mode.' });
+      const solo = db.getSolo(req.params.id, false);
+      if (!solo) return reply.code(404).send({ error: 'Session not found.' });
+      if (!canChangeAutonomy(solo, db.getRun(solo.id)))
+        return reply.code(409).send({ error: 'Change permissions on an idle solo session with no queued messages or active agent terminal.' });
+      db.db.prepare('UPDATE solo_sessions SET autonomy_mode = ? WHERE id = ?').run(mode.data, solo.id);
+      broadcast({ type: 'state.updated' });
+      return { ok: true };
+    }
+  );
+
+  app.post<{ Params: { id: string }; Body: AgentOptions }>('/api/solos/:id/settings', async (req, reply) => {
     const solo = db.getSolo(req.params.id, false);
     if (!solo) return reply.code(404).send({ error: 'Session not found.' });
+    if (isAcp(solo.provider))
+      return reply.code(400).send({ error: 'Configure model options in the ACP command arguments.' });
     const settings = launchOptionsSchema(solo.provider).safeParse(req.body);
     if (!settings.success)
-      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentNames[solo.provider] + ' supports.' });
+      return reply.code(400).send({ error: 'Choose a model and effort that ' + agentName(solo.provider) + ' supports.' });
     db.db.prepare('UPDATE solo_sessions SET agent_model = ?, agent_effort = ? WHERE id = ?')
       .run(settings.data.model, settings.data.effort, solo.id);
     broadcast({ type: 'state.updated' });
@@ -1121,33 +1661,74 @@ export async function createSessionHost(
   });
 
   app.post<{ Params: { id: string } }>('/api/solos/:id/stop', async (req) => {
-    const killed = orchestrator.stopTarget(req.params.id);
+    const killed = orchestrator.stopTarget(db.getSolo(req.params.id, false)?.id ?? req.params.id);
     return { ok: true, killed };
   });
 
   app.post<{
     Params: { id: string };
-    Body: { text?: string; images?: string[]; texts?: string[]; mentions?: unknown };
+    Body: { text?: string; images?: LaunchAttachment[]; texts?: string[]; mentions?: unknown };
   }>('/api/solos/:id/messages', { bodyLimit: launchBodyLimit }, async (req, reply) => {
     const { id } = req.params;
-    const { prompt, imagePaths, discard } = await prepareFollowUp(RODEO_HOME, req.body, referenceCatalog);
-    if (!db.getSolo(id, false)) {
+    const { discard, ...message } = await prepareFollowUp(RODEO_HOME, req.body, referenceCatalog);
+    const solo = db.getSolo(id, false);
+    if (!solo) {
       await discard();
       return reply.code(404).send({ error: 'Session not found' });
     }
-    db.touchTargetUsed(id);
-    // sendSoloTurn releases the terminal and records the turn before starting the CLI.
-    void orchestrator.sendSoloTurn(id, prompt, true, 'autonomous', imagePaths).catch(async error => {
+    try {
+      db.touchTargetUsed(solo.id);
+      const text = typeof req.body.text === 'string' ? req.body.text.trim() : '';
+      const files = req.body.images?.filter(item => typeof item !== 'string').length ?? 0;
+      const videos = (req.body.images?.length ?? 0) - message.imagePaths.length - files;
+      const preview = [
+        videos && (videos === 1 ? '1 video' : `${videos} videos`),
+        text.length > 240 ? text.slice(0, 239) + '…' : text,
+        req.body.texts?.length && 'Pasted text',
+        files && (files === 1 ? '1 file' : `${files} files`),
+        message.imagePaths.length && (message.imagePaths.length === 1 ? '1 image' : `${message.imagePaths.length} images`),
+      ].filter(Boolean).join(' · ');
+      return await orchestrator.submitSoloMessage(solo, message, preview);
+    } catch (error) {
       await discard();
-      broadcast({ type: 'toast', level: 'warn', message: String(error) });
+      throw error;
+    }
+  });
+
+  type QueueParams = { Params: { id: string; messageId: string } };
+  for (const action of ['resume', 'retry']) {
+    app.post<QueueParams>(`/api/solos/:id/queue/:messageId/${action}`, async (req, reply) => {
+      const solo = db.getSolo(req.params.id, false);
+      if (!solo) return reply.code(404).send({ error: 'Session not found' });
+      return orchestrator.resumeSoloQueue(solo, req.params.messageId, action === 'retry');
     });
+  }
+
+  app.post<QueueParams>('/api/solos/:id/queue/:messageId/remove', async (req, reply) => {
+    const solo = db.getSolo(req.params.id, false);
+    if (!solo) return reply.code(404).send({ error: 'Session not found' });
+    const removed = db.soloQueue.remove(solo.id, req.params.messageId);
+    if (!removed) return reply.code(409).send({ error: 'This message is no longer queued.' });
+    broadcast({ type: 'state.updated' });
+    await discardQueuedAttachments(RODEO_HOME, removed.attachmentDir);
     return { ok: true };
   });
 
   // ---- GIT WORKTREE & DIFF ----
-  app.get<{ Querystring: { path?: string; base?: string } }>('/api/git/diff', async (req) => {
+  // Sessions whose worktree still holds uncommitted files or unmerged commits.
+  const sessionChanges = new SessionChanges(db);
+  app.get('/api/solos/changes', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return { sessions: await sessionChanges.list() };
+  });
+
+  app.get<{ Querystring: { path?: string; base?: string } }>('/api/git/diff', async (req, reply) => {
     const targetPath = req.query.path || repoRoot;
-    return git.getDiffSummary(targetPath, req.query.base || 'main');
+    const root = workspaceRoot(db, targetPath, true);
+    if (!root) {
+      return reply.code(403).send({ error: 'Diff path must reside inside a registered project or Rodeo worktree.' });
+    }
+    return git.getReviewDiff(targetPath, req.query.base || 'main');
   });
 
   app.post<{
@@ -1160,31 +1741,47 @@ export async function createSessionHost(
       commitTitle?: string;
     };
   }>('/api/git/merge', async (req) => {
+    // Use the host's record of a managed worktree. Clients cannot see the
+    // source repository of a session or the branch it started from.
+    const tree = db.worktrees.get(req.body.worktreePath);
+    const branchName = tree?.branchName ?? req.body.branchName;
     const res = git.mergeWorktree({
       worktreePath: req.body.worktreePath,
-      repoPath: req.body.repoPath,
-      branchName: req.body.branchName,
-      baseBranch: req.body.baseBranch || 'main',
-      commitTitle: req.body.commitTitle || `Rodeo merge ${req.body.branchName}`,
+      repoPath: tree?.repoPath ?? req.body.repoPath,
+      branchName,
+      baseBranch: tree ? tree.baseBranch : req.body.baseBranch || 'main',
+      commitTitle: req.body.commitTitle || `Rodeo merge ${branchName}`,
     });
+    sessionChanges.clear();
     broadcast({ type: 'state.updated' });
     broadcast({ type: 'toast', message: res.message, level: res.ok ? 'success' : 'warn' });
     return res;
   });
 
   // ---- APPROVALS ----
-  app.post<{
-    Body: {
-      targetType: 'solo';
-      targetId: string;
-      provider: ProviderId;
-      agentLabel: string;
-      title: string;
-      command: string;
-      cwd: string;
-    };
-  }>('/api/approvals', async (req) => {
-    const approval = db.createApproval(req.body);
+  const createApprovalSchema = z.object({
+    targetType: z.literal('solo'),
+    targetId: z.string().min(1).max(200),
+    provider: runProviderSchema,
+    agentLabel: z.string().min(1).max(120),
+    title: z.string().min(1).max(240),
+    command: z.string().min(1).max(8000),
+    cwd: z.string().min(1).max(4096),
+  }).strict();
+
+  app.post('/api/approvals', async (req, reply) => {
+    if (meshSockets.has(req.raw.socket)) {
+      return reply.code(403).send({ error: 'Command approvals can only be created from authenticated loopback.' });
+    }
+    const parsed = createApprovalSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid approval payload.' });
+    }
+    const root = workspaceRoot(db, parsed.data.cwd, true);
+    if (!root) {
+      return reply.code(403).send({ error: 'Approval cwd must reside inside a registered project or Rodeo worktree.' });
+    }
+    const approval = db.createApproval(parsed.data);
     broadcast({ type: 'state.updated' });
     return { approval };
   });
@@ -1192,103 +1789,11 @@ export async function createSessionHost(
   app.post<{
     Params: { id: string };
     Body: { allow: boolean };
-  }>('/api/approvals/:id/resolve', async (req) => {
-    const output = await orchestrator.executeApprovedCommand(req.params.id, req.body.allow);
+  }>('/api/approvals/:id/resolve', async (req, reply) => {
+    const parsed = z.object({ allow: z.boolean() }).strict().safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'Allow or deny this request.' });
+    const output = await orchestrator.executeApprovedCommand(req.params.id, parsed.data.allow);
     return { ok: true, output };
-  });
-
-  // ---- PLAYBOOKS ----
-  app.post<{
-    Body: {
-      id?: string;
-      title: string;
-      tag?: string;
-      description: string;
-      defaultRepoPath?: string;
-      steps: Playbook['steps'];
-      cronSchedule?: string;
-    };
-  }>('/api/playbooks', async (req) => {
-    const pb: Playbook = {
-      id: req.body.id || `pb-${crypto.randomUUID().slice(0, 8)}`,
-      title: req.body.title,
-      tag: req.body.tag || 'Custom Playbook',
-      description: req.body.description,
-      defaultRepoPath: req.body.defaultRepoPath,
-      steps: req.body.steps,
-      cronSchedule: req.body.cronSchedule,
-      createdAt: new Date().toISOString(),
-    };
-    db.upsertPlaybook(pb);
-    broadcast({ type: 'state.updated' });
-    return { playbook: pb };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body: {
-      cronSchedule?: string;
-      workspaceMode?: WorkspaceMode;
-      autonomyMode?: AutonomyMode;
-      defaultRepoPath?: string;
-    };
-  }>('/api/playbooks/:id/config', async (req, reply) => {
-    const pb = db.getPlaybook(req.params.id);
-    if (!pb) return reply.code(404).send({ error: 'Playbook not found' });
-    const updated: Playbook = {
-      ...pb,
-      cronSchedule:
-        req.body.cronSchedule !== undefined
-          ? req.body.cronSchedule === 'off'
-            ? undefined
-            : req.body.cronSchedule
-          : pb.cronSchedule,
-      workspaceMode: req.body.workspaceMode || pb.workspaceMode,
-      autonomyMode: req.body.autonomyMode || pb.autonomyMode,
-      defaultRepoPath: req.body.defaultRepoPath ?? pb.defaultRepoPath,
-    };
-    db.upsertPlaybook(updated);
-    broadcast({ type: 'state.updated' });
-    return { playbook: updated };
-  });
-
-  app.delete<{ Params: { id: string } }>('/api/playbooks/:id', async (req) => {
-    db.deletePlaybook(req.params.id);
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
-  });
-
-  // ---- MONITORS ----
-  app.post<{ Body: Partial<ActiveMonitor> & { title: string } }>('/api/monitors', async (req) => {
-    const m: ActiveMonitor = {
-      id: req.body.id || `mon-${crypto.randomUUID().slice(0, 8)}`,
-      title: req.body.title,
-      triggerType: req.body.triggerType || 'command',
-      triggerConfig: req.body.triggerConfig || 'Custom command monitor',
-      checkCommand: req.body.checkCommand || 'git status --short',
-      targetRepo: req.body.targetRepo || repoRoot,
-      dispatchProvider: req.body.dispatchProvider || 'codex',
-      dispatchLabel: req.body.dispatchLabel || 'Codex Watchdog',
-      promptTemplate:
-        req.body.promptTemplate ||
-        'Investigate the monitor trigger output below in an isolated worktree:\n\n{{OUTPUT}}',
-      enabled: req.body.enabled ?? true,
-      lastStatus: 'Armed',
-      triggerCount: 0,
-    };
-    db.upsertMonitor(m);
-    broadcast({ type: 'state.updated' });
-    return { monitor: m };
-  });
-
-  app.post<{ Params: { id: string } }>('/api/monitors/:id/toggle', async (req) => {
-    const monitor = monitorSvc.toggleMonitor(req.params.id);
-    return { monitor };
-  });
-
-  app.post<{ Params: { id: string } }>('/api/monitors/:id/trigger', async (req) => {
-    const result = await monitorSvc.evaluateMonitor(req.params.id, true);
-    return result;
   });
 
   // ---- SELF-IMPROVEMENT RULES ----
@@ -1335,98 +1840,16 @@ export async function createSessionHost(
     return { ok: true };
   });
 
-  // ---- RECURSIVE SELF-IMPROVEMENT (RSI) LOOPS ----
+  // ---- ROUTINE RSI BLUEPRINT DRAFTER ----
   app.post<{
     Body: { title: string; targetRepo?: string; goalHint?: string };
-  }>('/api/rsi-loops/draft', async (req) => {
+  }>('/api/routines/blueprint/draft', async (req) => {
     return draftStructuredRsiBlueprint({
       settings: db.versions.agents(),
-      title: (req.body.title || 'New RSI Loop').trim(),
+      title: (req.body.title || 'New Routine').trim(),
+      goalHint: req.body.goalHint?.trim(),
       targetRepo: (req.body.targetRepo || repoRoot).trim(),
-      goalHint: (req.body.goalHint || req.body.title || '').trim(),
     });
-  });
-
-  app.post<{
-    Body: {
-      id?: string;
-      title: string;
-      tag?: string;
-      description?: string;
-      provider?: ProviderId;
-      targetRepo?: string;
-      workspaceMode?: WorkspaceMode;
-      blueprint: RsiBlueprint;
-    };
-  }>('/api/rsi-loops', async (req) => {
-    const existing = req.body.id ? db.getRsiLoop(req.body.id) : undefined;
-    const title = req.body.title.trim();
-    const targetRepo = req.body.targetRepo?.trim() || existing?.targetRepo || repoRoot;
-    const loop: RsiLoop = {
-      id: existing?.id || `rsi-${crypto.randomUUID().slice(0, 8)}`,
-      title,
-      tag: req.body.tag?.trim() || existing?.tag || 'Structured RSI Loop',
-      description: req.body.description?.trim() || existing?.description || title,
-      provider: req.body.provider || existing?.provider || db.versions.agents().provider,
-      targetRepo,
-      workspaceMode: req.body.workspaceMode || existing?.workspaceMode || 'worktree',
-      blueprint: req.body.blueprint,
-      promptTemplate: compileRsiBlueprint({ title, targetRepo }, req.body.blueprint),
-      runCount: existing?.runCount || 0,
-      lastRunAt: existing?.lastRunAt,
-      lastSessionId: existing?.lastSessionId,
-      createdAt: existing?.createdAt || new Date().toISOString(),
-    };
-    db.upsertRsiLoop(loop);
-    broadcast({ type: 'state.updated' });
-    return { loop };
-  });
-
-  app.post<{
-    Params: { id: string };
-    Body?: {
-      focusOverride?: string;
-      provider?: ProviderId;
-      workspaceMode?: WorkspaceMode;
-    };
-  }>('/api/rsi-loops/:id/run', async (req, reply) => {
-    const loop = db.getRsiLoop(req.params.id);
-    if (!loop) return reply.code(404).send({ error: 'RSI Loop not found' });
-
-    const focus = (req.body?.focusOverride || '').trim();
-    const composedPrompt = compileRsiBlueprint(
-      { title: loop.title, targetRepo: loop.targetRepo },
-      loop.blueprint,
-      focus || undefined
-    );
-
-    const provider = req.body?.provider || loop.provider || db.versions.agents().provider;
-    const wsMode = req.body?.workspaceMode || loop.workspaceMode || 'worktree';
-
-    const solo = await orchestrator.dispatchSolo({
-      provider,
-      title: `🧬 RSI: ${loop.title.slice(0, 52)}${focus ? ` (${focus.slice(0, 22)})` : ''}`,
-      prompt: composedPrompt,
-      repoPath: loop.targetRepo,
-      useWorktree: wsMode === 'worktree',
-      autonomyMode: 'autonomous',
-    });
-
-    const updated: RsiLoop = {
-      ...loop,
-      runCount: (loop.runCount || 0) + 1,
-      lastRunAt: new Date().toISOString(),
-      lastSessionId: solo.id,
-    };
-    db.upsertRsiLoop(updated);
-    broadcast({ type: 'state.updated' });
-    return { ok: true, solo, loop: updated };
-  });
-
-  app.delete<{ Params: { id: string } }>('/api/rsi-loops/:id', async (req) => {
-    db.deleteRsiLoop(req.params.id);
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
   });
 
   // ---- HISTORICAL FULL-TRANSCRIPT SEARCH ----
@@ -1456,29 +1879,81 @@ export async function createSessionHost(
   });
 
   // ---- WEBSOCKET MULTIPLEXER ----
-  app.get('/ws', { websocket: true }, (socket) => {
-    clients.add(socket);
-    for (const event of progress.values()) socket.send(JSON.stringify(event));
+  const clientWsSchema = z.discriminatedUnion('type', [
+    z.object({ type: z.literal('session.watch'), mode: z.enum(['summary', 'delta']) }),
+    z.object({
+      type: z.literal('pty.attach'),
+      ptyKey: z.string().min(1).max(400),
+      provider: z.enum(['zsh', 'agy', 'claude', 'codex']),
+      cwd: z.string().min(1).max(4096),
+      nativeSessionId: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/).max(200).optional(),
+      autonomyMode: z.enum(['autonomous', 'supervised']).optional(),
+      forceInteractive: z.boolean().optional(),
+      cols: z.number().int().min(10).max(1000).optional(),
+      rows: z.number().int().min(2).max(500).optional(),
+    }),
+    z.object({ type: z.literal('pty.replay'), ptyKey: z.string().min(1).max(400) }),
+    z.object({ type: z.literal('pty.detach'), ptyKey: z.string().min(1).max(400) }),
+    z.object({ type: z.literal('pty.input'), ptyKey: z.string().min(1).max(400), data: z.string().max(65536) }),
+    z.object({
+      type: z.literal('pty.resize'),
+      ptyKey: z.string().min(1).max(400),
+      cols: z.number().int().min(10).max(1000),
+      rows: z.number().int().min(2).max(500),
+    }),
+    z.object({ type: z.literal('pty.kill'), ptyKey: z.string().min(1).max(400) }),
+  ]);
+
+  const attachWorkspaceSocket = (socket: import('ws').WebSocket, progress?: string, nativeLive = false) => {
+    const { terminals, watch } = connect(socket, progress, nativeLive);
 
     socket.on('message', (raw: Buffer) => {
       try {
-        const msg = JSON.parse(raw.toString('utf8')) as ClientWsMessage;
-        if (msg.type === 'pty.attach') {
-          if (!['zsh', 'agy', 'claude', 'codex'].includes(msg.provider) ||
-              (msg.nativeSessionId && !/^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$/.test(msg.nativeSessionId))) return;
+        const parsed = clientWsSchema.safeParse(JSON.parse(raw.toString('utf8')));
+        if (!parsed.success) return;
+        const msg = parsed.data;
+        if (msg.type === 'session.watch') {
+          watch(msg.mode);
+        } else if (msg.type === 'pty.attach') {
           const targetPrefix = msg.ptyKey.split(':')[0];
           if (targetPrefix) db.touchTargetUsed(targetPrefix);
+          const run = db.getRun(targetPrefix);
+          const pipeline = run?.sessionKind === 'pipeline' ? db.getPipeline(targetPrefix) : undefined;
+          const unavailable = (message: string) =>
+            socket.send(JSON.stringify({ type: 'pty.output', ptyKey: msg.ptyKey, data: message + '\r\n' }));
+          if (pipeline && !pipeline.promotedWorktreePath && pipeline.stages.some(s => s.workspacePolicy !== 'readonly'))
+            return unavailable('Choose a pipeline result before opening its terminal.');
+          const cwd = pipeline?.promotedWorktreePath || run?.worktreePath || msg.cwd;
+          if (!workspaceRoot(db, cwd, true)) {
+            return unavailable('Choose an available project repository or Rodeo worktree.');
+          }
+          const tree = db.worktrees.get(cwd);
+          let workspace;
+          if (tree) {
+            if (tree.setup && tree.setup.status !== 'ready') return unavailable(tree.setup.message);
+            const reason = git.verifyWorktree(tree.repoPath, cwd, tree.branchName);
+            if (reason) return unavailable(reason);
+            if (tree.variables) {
+              try { workspace = worktreeEnvironment(tree.repoPath, tree.variables); }
+              catch { return unavailable('Check the required worktree environment variables.'); }
+            }
+          }
+          // Older clients always request autonomous mode, even for supervised follow-ups.
+          const supervised = msg.provider !== 'zsh' &&
+            db.getSolo(run?.sessionId || targetPrefix, false)?.autonomyMode === 'supervised';
           const { ringBuffer } = ptyMgr.attachOrSpawn({
             ptyKey: msg.ptyKey,
             provider: msg.provider,
-            cwd: msg.cwd,
+            cwd,
+            workspace,
             nativeSessionId: msg.nativeSessionId,
-            autonomyMode: msg.autonomyMode,
+            autonomyMode: supervised ? 'supervised' : msg.autonomyMode,
             forceInteractive: msg.forceInteractive,
-            mirrorOnly: db.getRun(targetPrefix)?.origin === 'problem',
+            mirrorOnly: run?.origin === 'problem',
             cols: msg.cols,
             rows: msg.rows,
           });
+          terminals.add(msg.ptyKey);
           if (ringBuffer) {
             socket.send(
               JSON.stringify({
@@ -1491,11 +1966,14 @@ export async function createSessionHost(
           broadcast({ type: 'state.updated' });
         } else if (msg.type === 'pty.replay') {
           const buffer = ptyMgr.replay(msg.ptyKey);
+          if (buffer !== undefined) terminals.add(msg.ptyKey);
           // Reset the terminal before replay so old lines don't appear twice.
           const data = buffer === undefined
             ? '\r\n[Terminal ended while disconnected. Use Reconnect to start another.]\r\n'
             : '\x1bc' + buffer;
           socket.send(JSON.stringify({ type: 'pty.output', ptyKey: msg.ptyKey, data } satisfies ServerWsMessage));
+        } else if (msg.type === 'pty.detach') {
+          terminals.delete(msg.ptyKey);
         } else if (msg.type === 'pty.input') {
           ptyMgr.writeInput(msg.ptyKey, msg.data);
         } else if (msg.type === 'pty.resize') {
@@ -1508,11 +1986,13 @@ export async function createSessionHost(
         // ignore malformed frames
       }
     });
+  };
 
-    socket.on('close', () => {
-      clients.delete(socket);
-    });
+  app.get<{ Querystring: { progress?: string } }>('/ws', { websocket: true }, (socket, request) => {
+    attachWorkspaceSocket(socket, request.query.progress, supportsNativeLive(request));
   });
+
+  registerBrowserE2eRoutes(app, browserE2e, mesh, attachWorkspaceSocket);
 
   // ---- STATIC FRONTEND IN PRODUCTION ----
   await registerWebStaticRoutes(app, webDist);
@@ -1523,9 +2003,11 @@ export async function createSessionHost(
       || accounts.busy() || aiIconInFlight.size > 0 || !!extension?.busy(),
     async close() {
       db.activity.record('Server', 'Session host idle · shutting down');
+      ptyMgr.closeAll();
+      indexer.stop();
       routineEngine.stop();
-      monitorSvc.stopLoop();
       integrations.stop();
+      browserE2e.close();
       mesh.stop();
       await discovery.stop();
       await app.close();

@@ -1,4 +1,4 @@
-// This program runs exclusively inside the credential-free project VM.
+// This program runs exclusively inside the credential-free project container.
 // The signed-in CLI's MCP client connects through a private stdio relay.
 const { spawn } = require('node:child_process');
 const { createInterface } = require('node:readline');
@@ -9,7 +9,7 @@ const tools = [
   {
     name: 'shell',
     description:
-      'Run a shell command in your disposable project VM. ALL project files, edits, builds, tests, and public HTTPS requests are here. Use git, rg, cat, shell redirection, node, python3 or curl. Each command starts at the repository root. Files persist for this turn.',
+      'Run a shell command in your disposable project container. ALL project files, edits, builds, tests, and public HTTPS requests are here. Use git, rg, cat, shell redirection, node, python3 or curl. Each command starts at the repository root. Files persist for this turn.',
     inputSchema: {
       type: 'object',
       properties: { command: { type: 'string' } },
@@ -19,7 +19,7 @@ const tools = [
   },
 ];
 
-async function shell(command, env) {
+async function shell(command, env, signal) {
   if (typeof command !== 'string' || !command || command.length > 131072) throw Error('Invalid command.');
   return new Promise((resolve, reject) => {
     const child = spawn('/bin/sh', ['-c', command], {
@@ -43,17 +43,22 @@ async function shell(command, env) {
     };
     child.stdout.on('data', collect);
     child.stderr.on('data', collect);
-    const timer = setTimeout(() => {
-      timeout = true;
+    const stop = () => {
       try {
         process.kill(-child.pid, 'SIGKILL');
       } catch {}
       child.stdout.destroy();
       child.stderr.destroy();
+    };
+    signal?.addEventListener('abort', stop, { once: true });
+    const timer = setTimeout(() => {
+      timeout = true;
+      stop();
     }, 300000);
     child.once('error', reject);
     child.once('close', (code) => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
       resolve({
         isError: code !== 0 || timeout,
         content: [
@@ -70,7 +75,13 @@ async function shell(command, env) {
     });
   });
 }
-module.exports = async function workspace(env) {
+module.exports = async function workspace(env, guest = false) {
+  const turn = guest ? new AbortController() : undefined;
+  if (guest) {
+    tools[0].description =
+      'Run a command in the offline /workspace folder. Use this tool for ALL file reads, edits and tests. Each command starts in /workspace. Files persist across turns in this session.';
+    process.stdin.once('end', () => turn.abort());
+  }
   const images = '/input/images';
   if (fs.existsSync(images))
     tools.push({
@@ -84,6 +95,7 @@ module.exports = async function workspace(env) {
     });
   const lines = createInterface({ input: process.stdin });
   for await (const line of lines) {
+    if (turn?.signal.aborted) return;
     let request;
     try {
       request = JSON.parse(line);
@@ -109,7 +121,7 @@ module.exports = async function workspace(env) {
           reply.result = { tools };
           break;
         case 'tools/call':
-          if (request.params.name === 'shell') reply.result = await shell(args?.command, env);
+          if (request.params.name === 'shell') reply.result = await shell(args?.command, env, turn?.signal);
           else if (request.params.name === 'attachment' && Number.isInteger(args?.index)) {
             const file = fs.readdirSync(images).find((f) => f.startsWith(args.index + '.'));
             const mimeType = {

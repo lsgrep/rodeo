@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { Goal, ServerWsMessage } from '@rodeo/protocol';
+import type { Goal, Measurement, ServerWsMessage } from '@rodeo/protocol';
 import { goalProgress, type RodeoDb } from '../db/database.js';
 import { measuredFields, validateTargets } from '../services/goalMetrics.js';
 
@@ -8,7 +8,8 @@ export function registerGoalRoutes(
   app: FastifyInstance,
   db: RodeoDb,
   broadcast: (message: ServerWsMessage) => void,
-  onDeleteGoal?: (id: string) => void
+  onDeleteGoal?: (id: string) => void,
+  onMeasured?: (goalId: string, measurements: Measurement[], source: string) => void
 ) {
   app.post<{
     Body: Partial<Goal> & { title: string; projectId: string };
@@ -16,6 +17,8 @@ export function registerGoalRoutes(
     const now = new Date().toISOString();
     const existing = req.body.id ? db.getGoal(req.body.id) : undefined;
     if (req.body.id && !existing) return reply.code(404).send({ error: 'Goal not found' });
+    if (!db.getProject(req.body.projectId))
+      return reply.code(409).send({ error: 'Project unavailable. Choose another project.' });
     const id = existing?.id || `goal-${crypto.randomUUID().slice(0, 8)}`;
     const metricLabel = req.body.metricLabel?.trim() ?? existing?.metricLabel ?? (req.body.targetValue ? 'Target Metric' : '');
     if (!metricLabel && (req.body.targetValue?.trim() || req.body.additionalMetrics?.length))
@@ -71,6 +74,7 @@ export function registerGoalRoutes(
       if (!measurements.length || measurements.length !== Object.keys(values as object).length)
         return reply.code(400).send({ error: 'Enter numeric values for the current metrics.' });
       db.logGoalMeasurements(goal.id, measurements);
+      onMeasured?.(goal.id, measurements, 'manual');
       broadcast({ type: 'state.updated' });
       return { ok: true };
     }
@@ -131,6 +135,15 @@ export function registerGoalRoutes(
         createdAt: now,
       });
       if (recorded?.measuredValue) updated.measuredValue = recorded.measuredValue;
+      const numeric = Number(updated.measuredValue);
+      const wakeMeasurements: Measurement[] | undefined =
+        measurements ??
+        (goal?.metricLabel && Number.isFinite(numeric)
+          ? [{ metricLabel: goal.metricLabel, value: String(numeric) }]
+          : undefined);
+      if (wakeMeasurements?.length) {
+        onMeasured?.(updated.goalId, wakeMeasurements, 'run');
+      }
     }
     db.upsertRun(updated);
     broadcast({ type: 'state.updated' });

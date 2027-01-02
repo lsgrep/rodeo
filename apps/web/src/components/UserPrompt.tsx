@@ -1,7 +1,10 @@
+import { uiText } from '../workspaceText';
+import type { FileSource } from '../api';
 import { useImageUrl } from '../localAccess';
 import React, { Fragment, useMemo, useState } from 'react';
-import { ChevronDown, FileText, Image as ImageIcon } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, FileText, Film, Image as ImageIcon } from 'lucide-react';
 import { referenceNames } from '@rodeo/protocol';
+import { referenceHref } from '../routing';
 import { RodeoIcon } from './Icons';
 import { CodeBlockWithCopy, MarkdownView } from './MarkdownView';
 import { ArtifactLabel, referenceIcons } from './MentionArtifacts';
@@ -18,42 +21,89 @@ const fieldLabel = (key: string) => {
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-function FieldValue({ value }: { value: unknown }) {
-  if (value == null || value === '') return <>—</>;
-  if (Array.isArray(value) && value.every((item) => typeof item !== 'object'))
-    return <>{value.length ? value.join('\n') : '—'}</>;
-  if (typeof value === 'object') return <pre>{JSON.stringify(value, null, 2)}</pre>;
-  return <>{String(value)}</>;
+function summaryLine(value: unknown): string {
+  if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value !== 'object') return String(value);
+  const row = value as Record<string, unknown>;
+  const label = [row.title, row.name, row.text, row.summary, row.metricLabel, row.description, row.model]
+    .find(field => typeof field === 'string' && field);
+  return [
+    label,
+    typeof row.tasks === 'number' && row.tasks + (row.tasks === 1 ? ' task' : ' tasks'),
+    typeof row.status === 'string' && row.status,
+  ].filter(Boolean).join(' · ');
 }
 
 function ReferenceDetails({ reference }: { reference: PromptReference }) {
-  const { id, details, inspect, truncated } = reference;
-  const fields = details && typeof details === 'object' && !Array.isArray(details)
-    ? Object.entries(details)
-    : [['preview', details ?? 'No details were attached.'] as const];
+  const { details, inspect, truncated } = reference;
+  // Legacy previews may be cut off mid-JSON. Show only complete, readable fields.
+  const fields = details && typeof details === 'object' ? Object.entries(details) : [];
   return (
     <dl className="prompt-details">
-      {id && <><dt>Reference ID</dt><dd>{id}</dd></>}
-      {truncated && <><dt>Preview</dt><dd>Shortened to fit the prompt</dd></>}
-      {inspect && (
-        <>
-          <dt>Agent can inspect</dt><dd>{inspect.contents}</dd>
-          <dt>Local snapshot</dt><dd><code>{inspect.path}</code></dd>
-        </>
-      )}
-      {fields.map(([key, value]) => (
-        <Fragment key={key}>
-          <dt>{fieldLabel(key)}</dt>
-          <dd><FieldValue value={value} /></dd>
-        </Fragment>
-      ))}
+      <dt>{truncated ? uiText('Saved preview') : uiText('Saved context')}</dt>
+      <dd>{inspect?.contents || reference.context || reference.title}</dd>
+      {fields.map(([key, value]) => {
+        if (key === 'id' || key.endsWith('Id')) return null;
+        const text = Array.isArray(value) ? value.map(summaryLine).filter(Boolean).join('\n') : summaryLine(value);
+        return text && (
+          <Fragment key={key}>
+            <dt>{fieldLabel(key)}</dt>
+            <dd>{text}</dd>
+          </Fragment>
+        );
+      })}
     </dl>
+  );
+}
+
+function ReferenceCard({ item, href, expanded, toggle }: {
+  item: PromptReference;
+  href?: string;
+  expanded: boolean;
+  toggle: () => void;
+}) {
+  const kind = referenceNames[item.kind];
+  const label = (
+    <ArtifactLabel
+      icon={<RodeoIcon name={referenceIcons[item.kind]} size={15} />}
+      kind={kind}
+      context={item.context !== item.title ? item.context : undefined}
+      title={item.title}
+    />
+  );
+  const chevron = <ChevronDown size={14} className="mention-artifact-toggle" />;
+  if (!href) return (
+    <button type="button" className="mention-artifact" aria-expanded={expanded} onClick={toggle}>
+      {label}{chevron}
+    </button>
+  );
+  const preview = 'Saved details for ' + item.title;
+  return (
+    <div className="mention-artifact prompt-reference">
+      <a href={href} title={`Open ${kind} · ${item.title}`}>
+        {label}
+        <ArrowUpRight size={15} aria-hidden="true" />
+      </a>
+      <button type="button" title={preview} aria-label={preview} aria-expanded={expanded} onClick={toggle}>
+        {chevron}
+      </button>
+    </div>
   );
 }
 
 function PromptImage({ file, index }: { file: string; index: number }) {
   const [failed, setFailed] = useState(false);
   const url = useImageUrl(attachmentUrl(file));
+  const name = /\/attachments\/launch-[A-Za-z0-9]{6}\/file-\d+\/([^/]+)$/.exec(file)?.[1];
+  if (name)
+    return <div className="mention-artifact" title={file}>
+      <ArtifactLabel icon={<FileText size={15} />} kind="File" title={name} />
+    </div>;
+  if (/\.(mp4|mov)$/.test(file))
+    return <div className="mention-artifact" title={file}>
+      <ArtifactLabel icon={<Film size={15} />} kind="Video" title={file.split('/').pop() ?? file} />
+    </div>;
   if (!url || failed)
     return (
       <div className="mention-artifact" title={file}>
@@ -73,35 +123,45 @@ function lineSummary(text: string) {
 }
 
 // The agent receives references, pasted text and image paths after the request. Show them as attachments.
-export function UserPrompt({ text }: { text: string }) {
-  const { request, references, texts, images } = useMemo(() => promptParts(text), [text]);
+export function UserPrompt({ text, source }: { text: string; source: FileSource }) {
+  const { request, references, texts, images, memories } = useMemo(() => promptParts(text), [text]);
+  const links = useMemo(() => {
+    const byToken = new Map<string, string>();
+    for (const item of references) {
+      const href = referenceHref(item);
+      if (href) byToken.set(item.token, href);
+    }
+    return byToken;
+  }, [references]);
   const [open, setOpen] = useState<string>();
   const toggle = (key: string) => setOpen((current) => (current === key ? undefined : key));
   const reference = open?.startsWith('r') ? references[Number(open.slice(1))] : undefined;
   const pasted = open?.startsWith('t') ? Number(open.slice(1)) : undefined;
   return (
     <>
-      <MarkdownView content={request} />
+      <MarkdownView source={source} content={request} mentionLinks={links} />
+      {memories && (
+        <details className="memory-ui mem-used">
+          <summary>{memories.length === 1 ? '1 memory included' : memories.length + ' memories included'}</summary>
+          {memories.map((m, i) => (
+            <div key={i}>
+              <small>{m.scope === 'personal' ? 'Personal' : 'Project'} · v{m.version}{m.author === 'agent' && ' · Auto-captured'}</small>
+              <p>{m.text}</p>
+            </div>
+          ))}
+        </details>
+      )}
       {references.length + texts.length + images.length > 0 && (
         <div className="prompt-attachments">
-          <div className="mention-targets" role="group" aria-label="Attached context">
+          <div className="mention-targets" role="group" aria-label={uiText('Attached context')}>
             {references.map((r, i) => (
-              <button
-                type="button"
-                className="mention-artifact"
+              <ReferenceCard
                 key={'r' + i}
-                aria-expanded={open === 'r' + i}
-                title={r.token}
-                onClick={() => toggle('r' + i)}
-              >
-                <ArtifactLabel
-                  icon={<RodeoIcon name={referenceIcons[r.kind]} size={15} />}
-                  kind={referenceNames[r.kind]}
-                  context={[r.truncated && 'Shortened preview', r.context !== r.title && r.context].filter(Boolean).join(' · ')}
-                  title={r.title}
-                />
-                <ChevronDown size={13} className="mention-artifact-toggle" />
-              </button>
+                item={r}
+                href={links.get(r.token)}
+                expanded={open === 'r' + i}
+                toggle={() => toggle('r' + i)}
+              />
             ))}
             {texts.map((t, i) => (
               <button

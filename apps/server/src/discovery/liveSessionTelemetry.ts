@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
-import type { SessionTelemetry, SoloSession } from '@rodeo/protocol';
+import { liveContext, type ContextWindow, type SessionTelemetry, type SoloSession } from '@rodeo/protocol';
+import { ContextTracker, contextWindow } from './contextWindow.js';
 
 const HOME = os.homedir();
 
@@ -25,14 +27,24 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+let cachedClaudeScan: { at: number; dir: string; map: Map<string, LiveClaudePidInfo> } | null = null;
+
 /**
  * Scans ~/.claude/sessions/*.json and verifies active macOS PIDs via `kill(pid, 0)`.
  * Maps sessionId -> live running Claude Code CLI process info!
+ * Cached for 1,500ms so concurrent `/api/snapshot` + `/api/sessions/:id` bursts don't hammer disk synchronously.
  */
 export function scanLiveClaudeProcesses(): Map<string, LiveClaudePidInfo> {
-  const result = new Map<string, LiveClaudePidInfo>();
   const dir = path.join(HOME, '.claude/sessions');
-  if (!fs.existsSync(dir)) return result;
+  const now = Date.now();
+  if (cachedClaudeScan && cachedClaudeScan.dir === dir && now - cachedClaudeScan.at < 1500) {
+    return cachedClaudeScan.map;
+  }
+  const result = new Map<string, LiveClaudePidInfo>();
+  if (!fs.existsSync(dir)) {
+    cachedClaudeScan = { at: now, dir, map: result };
+    return result;
+  }
 
   let files: string[] = [];
   try {
@@ -66,14 +78,20 @@ export function scanLiveClaudeProcesses(): Map<string, LiveClaudePidInfo> {
       // ignore malformed or disappearing pid file
     }
   }
+  cachedClaudeScan = { at: now, dir, map: result };
   return result;
 }
 
-/**
- * Reads the head and tail of a transcript JSONL to extract exact projectRootCwd,
- * latest model, context window token usage, gitBranch, and CLI version.
- */
-export function inspectJsonlTelemetry(transcriptPath?: string): {
+export function liveClaudeSignature(map: Map<string, LiveClaudePidInfo>): string {
+  if (map.size === 0) return '';
+  const parts: string[] = [];
+  for (const [id, info] of map) {
+    parts.push(`${id}:${info.pid}:${info.status}:${info.name ?? ''}`);
+  }
+  return parts.join('|');
+}
+
+type TelemetryResult = {
   projectRootCwd?: string;
   lastSubdirCwd?: string;
   model?: string;
@@ -81,16 +99,29 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
   cliVersion?: string;
   gitBranch?: string;
   contextTokens?: number;
+  contextWindow?: ContextWindow;
   outputTokens?: number;
   totalCostUsd?: number;
   totalDurationSec?: number;
-} {
+};
+
+const telemetryCache = new Map<string, { mtimeMs: number; size: number; value: TelemetryResult }>();
+
+/**
+ * Reads the head and tail of a transcript JSONL to extract exact projectRootCwd,
+ * latest model, context window token usage, gitBranch, and CLI version.
+ */
+export function inspectJsonlTelemetry(transcriptPath?: string): TelemetryResult {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return {};
 
   let fd: number | undefined;
   try {
     const stat = fs.statSync(transcriptPath);
     if (stat.size === 0) return {};
+    const hit = telemetryCache.get(transcriptPath);
+    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) {
+      return hit.value;
+    }
     fd = fs.openSync(transcriptPath, 'r');
 
     // 1. Read first 48KB for the initial project root CWD (critical for `claude --resume`)
@@ -111,12 +142,13 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
       }
     }
 
-    // 2. Read last 220KB for latest model, token usage, gitBranch, version, and lastSubdirCwd
-    const tailStart = Math.max(0, stat.size - 220 * 1024);
+    // Keep the read bounded even for multi-GB rollouts. Anything before
+    // this slice has unknown attribution, including pre-compaction text.
+    const tailStart = Math.max(0, stat.size - 2 * 1024 * 1024);
     const tailLen = stat.size - tailStart;
     const tailBuf = Buffer.alloc(tailLen);
     fs.readSync(fd, tailBuf, 0, tailLen, tailStart);
-    const tailLines = tailBuf.toString('utf8').split('\n').filter(Boolean);
+    const tailLines = tailBuf.toString('utf8').split('\n');
     if (tailStart > 0) tailLines.shift();
 
     let lastSubdirCwd: string | undefined;
@@ -124,40 +156,27 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
     let effort: string | undefined;
     let cliVersion: string | undefined;
     let gitBranch: string | undefined;
-    let contextTokens: number | undefined;
+    const tracker = new ContextTracker();
     let outputTokens: number | undefined;
     let totalCostUsd: number | undefined;
     let totalDurationSec: number | undefined;
 
     for (const line of tailLines) {
-      if (line.length > 300_000) continue;
+      if (!line) continue;
       try {
         const o = JSON.parse(line);
         if (typeof o.cwd === 'string') lastSubdirCwd = o.cwd;
         if (typeof o.gitBranch === 'string' && o.gitBranch) gitBranch = o.gitBranch;
         if (typeof o.version === 'string') cliVersion = o.version;
         if (typeof o.model === 'string') model = o.model;
+        if (o.type === 'turn_context' && !o.isSidechain) {
+          effort = typeof o.payload?.effort === 'string' ? o.payload.effort : undefined;
+        }
 
-        // Claude assistant turn
-        if (o.type === 'assistant' && o.message) {
-          if (o.message.model) model = String(o.message.model);
-          const u = o.message.usage;
-          if (u) {
-            const ctx =
-              (Number(u.input_tokens) || 0) +
-              (Number(u.cache_creation_input_tokens) || 0) +
-              (Number(u.cache_read_input_tokens) || 0);
-            if (ctx > 0) contextTokens = ctx;
-            if (u.output_tokens) outputTokens = Number(u.output_tokens);
-          }
-        }
-        // Antigravity PLANNER_RESPONSE
-        if (o.type === 'PLANNER_RESPONSE') {
-          if (o.model) model = String(o.model);
-          const ctx = (Number(o.input_tokens) || 0) + (Number(o.cache_read_tokens) || 0);
-          if (ctx > 0) contextTokens = ctx;
-          if (o.output_tokens) outputTokens = Number(o.output_tokens);
-        }
+        tracker.read(o);
+        if (o.type === 'assistant' && o.message?.usage?.output_tokens)
+          outputTokens = Number(o.message.usage.output_tokens);
+        if (o.type === 'PLANNER_RESPONSE' && o.output_tokens) outputTokens = Number(o.output_tokens);
         // Claude cost-state telemetry
         if (o.type === 'cost-state') {
           if (typeof o.totalCostUSD === 'number') totalCostUsd = o.totalCostUSD;
@@ -165,11 +184,7 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
             totalDurationSec = Math.round(o.totalDuration / 1000);
           }
         }
-        // Codex records the active model and effort in the turn context.
-        if (o.type === 'turn_context' && !o.isSidechain) {
-          if (typeof o.payload?.model === 'string') model = o.payload.model;
-          effort = typeof o.payload?.effort === 'string' ? o.payload.effort : undefined;
-        }
+        // Codex session_meta / token_count
         if (o.type === 'session_meta' && o.payload?.cwd && !projectRootCwd) {
           projectRootCwd = String(o.payload.cwd);
         }
@@ -178,18 +193,26 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
       }
     }
 
-    return {
+    const snapshot = tracker.snapshot;
+    const value: TelemetryResult = {
       projectRootCwd,
       lastSubdirCwd,
-      model,
+      model: tracker.model ?? model,
       effort,
       cliVersion,
       gitBranch,
-      contextTokens,
+      contextTokens: snapshot?.usedTokens,
+      contextWindow: snapshot,
       outputTokens,
       totalCostUsd,
       totalDurationSec,
     };
+    if (telemetryCache.size >= 64) {
+      const oldest = telemetryCache.keys().next().value;
+      if (oldest) telemetryCache.delete(oldest);
+    }
+    telemetryCache.set(transcriptPath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
   } catch {
     return {};
   } finally {
@@ -203,8 +226,42 @@ export function inspectJsonlTelemetry(transcriptPath?: string): {
   }
 }
 
+const codexRolloutCache = new Map<string, { at: number; path?: string }>();
+
+// A running Codex thread can be in thread_history before session_index
+// or the batch scanner attaches the rollout to the Rodeo session.
+function codexRollout(nativeId: string) {
+  const now = Date.now();
+  const cached = codexRolloutCache.get(nativeId);
+  if (cached && (cached.path || now - cached.at < 5_000)) return cached.path;
+  const file = path.join(HOME, '.codex/state_5.sqlite');
+  if (!fs.existsSync(file)) return;
+  try {
+    const state = new DatabaseSync(file, { readOnly: true });
+    try {
+      const row = state.prepare('SELECT rollout_path FROM threads WHERE id = ?').get(nativeId);
+      const found = typeof row?.rollout_path === 'string' && row.rollout_path.endsWith('.jsonl')
+        ? row.rollout_path
+        : undefined;
+      if (codexRolloutCache.size >= 128) codexRolloutCache.clear();
+      codexRolloutCache.set(nativeId, { at: now, path: found });
+      return found;
+    } finally {
+      state.close();
+    }
+  } catch {
+    // Older or busy state databases may not have a usable path yet.
+  }
+}
+
+export function sessionTranscriptPath(solo: SoloSession) {
+  return solo.transcriptPath ||
+    (solo.provider === 'codex' && solo.nativeId ? codexRollout(solo.nativeId) : undefined);
+}
+
 export function buildSoloTelemetry(params: {
   solo: SoloSession;
+  streamContext?: ContextWindow;
   totalTurns: number;
   loadedTurns: number;
   hasRodeoPty: boolean;
@@ -214,10 +271,26 @@ export function buildSoloTelemetry(params: {
 }): SessionTelemetry {
   const { solo, totalTurns, loadedTurns, hasRodeoPty, rodeoPtyPid, isRunningHeadless, liveClaudeMap } =
     params;
-  const jsonlMeta = inspectJsonlTelemetry(solo.transcriptPath);
+  const transcriptPath = sessionTranscriptPath(solo);
+  const jsonlMeta = inspectJsonlTelemetry(transcriptPath);
+  // The stream may be the only source (ACP) or include a Claude model
+  // limit omitted from the transcript. Never carry old usage over a reset.
+  const stream = params.streamContext;
+  const disk = jsonlMeta.contextWindow;
+  let current = disk;
+  if (stream && isRunningHeadless) {
+    // The latest progress frame may precede the corresponding disk write.
+    current = liveContext(disk, stream);
+  } else if (disk && stream?.maxTokens && !stream.maxSource && stream.model === disk.model &&
+      (!disk.maxTokens || disk.maxSource === 'model')) {
+    current = contextWindow({ ...disk, maxTokens: stream.maxTokens });
+  } else if (!transcriptPath) {
+    current = stream;
+  }
   const liveClaude = solo.nativeId ? liveClaudeMap.get(solo.nativeId) : undefined;
 
-  const projectRootCwd = jsonlMeta.projectRootCwd || solo.worktreePath || solo.cwd;
+  // Never let a native transcript header redirect an isolated worktree session back to the main checkout.
+  const projectRootCwd = solo.worktreePath || jsonlMeta.projectRootCwd || solo.cwd;
   let liveState: SessionTelemetry['liveState'] = 'offline';
   let livePid: number | undefined;
   let liveStatusText = 'Saved on disk (Ready to resume)';
@@ -239,7 +312,7 @@ export function buildSoloTelemetry(params: {
     nativeId: solo.nativeId,
     shortId: solo.nativeId ? solo.nativeId.slice(0, 8) : solo.id.slice(0, 8),
     sessionName: liveClaude?.name,
-    model: jsonlMeta.model,
+    model: current?.model ?? jsonlMeta.model,
     effort: jsonlMeta.effort,
     cliVersion: jsonlMeta.cliVersion || liveClaude?.version,
     gitBranch: jsonlMeta.gitBranch || solo.branchName,
@@ -248,7 +321,8 @@ export function buildSoloTelemetry(params: {
       jsonlMeta.lastSubdirCwd && jsonlMeta.lastSubdirCwd !== projectRootCwd
         ? jsonlMeta.lastSubdirCwd
         : undefined,
-    contextTokens: jsonlMeta.contextTokens,
+    contextTokens: current?.usedTokens,
+    contextWindow: current,
     outputTokens: jsonlMeta.outputTokens,
     totalCostUsd: jsonlMeta.totalCostUsd,
     totalDurationSec: jsonlMeta.totalDurationSec,
@@ -257,6 +331,6 @@ export function buildSoloTelemetry(params: {
     liveState,
     livePid,
     liveStatusText,
-    transcriptPath: solo.transcriptPath,
+    transcriptPath,
   };
 }

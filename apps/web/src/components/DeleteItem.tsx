@@ -1,22 +1,25 @@
+import { uiText } from '../workspaceText';
 import { useState } from 'react';
 import { AlertDialog } from '@base-ui/react/alert-dialog';
 import { Button } from './ui/button';
 import { RodeoIcon } from './Icons';
 
 interface DeleteProps {
-  kind: 'action' | 'goal' | 'routine' | 'check' | 'investigation' | 'work plan';
+  kind: 'pipeline' | 'project' | 'action' | 'goal' | 'parts' | 'routine' | 'investigation' | 'work plan';
   title: string;
   description: string;
   remove: () => Promise<void>;
   disabled?: boolean;
   compact?: boolean;
+  // Says what is deleted, in the reader’s language.
+  text?: string;
 }
 
 export function DeleteItem(props: DeleteProps) {
   // Confirm the revision and impact that were shown when the dialog opened.
   const [pending, setPending] = useState<DeleteProps>();
   const { title, kind, description, remove } = pending ?? props;
-  const label = 'Delete ' + kind;
+  const label = props.text ?? 'Delete ' + kind;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   return (
@@ -40,7 +43,7 @@ export function DeleteItem(props: DeleteProps) {
           />
         }
       >
-        <RodeoIcon name="trash" size={14} /> {!props.compact && 'Delete'}
+        <RodeoIcon name="trash" size={14} /> {!props.compact && (props.text ?? uiText('Delete'))}
       </AlertDialog.Trigger>
       <AlertDialog.Portal>
         <AlertDialog.Backdrop className="modal-backdrop" />
@@ -53,8 +56,7 @@ export function DeleteItem(props: DeleteProps) {
           {error && <p role="alert">{error}</p>}
           <div className="editor-actions">
             <AlertDialog.Close render={<Button variant="outline" disabled={busy} />}>
-              Cancel
-            </AlertDialog.Close>
+              {uiText('Cancel')}</AlertDialog.Close>
             <Button
               variant="destructive"
               busyLabel={busy && 'Deleting…'}

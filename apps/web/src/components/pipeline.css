@@ -1197,3 +1197,100 @@
   padding-top: 4px;
   border-top: 1px solid var(--border-subtle);
 }
+
+.topology-task-model {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 1.5px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.topology-task-model > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipeline-model-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.pipeline-model-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pipeline-judge-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pipeline-judge-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.pipeline-judge-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.pipeline-action-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pipeline-action-end {
+  margin-left: auto;
+}
+
+@media (max-width: 859px) {
+  .studio-layout.pipelines-layout {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .pipelines-layout[data-detail='true'] .pipelines-rail,
+  .pipelines-layout[data-detail='false'] .pipelines-main {
+    display: none;
+  }
+  .pipelines-main .pipeline-back {
+    align-self: flex-start;
+    flex: none;
+    margin: 6px 10px;
+  }
+  .pipelines-main .studio-body {
+    padding: 12px !important;
+    overflow-wrap: anywhere;
+  }
+  .pipeline-composer-card { padding: 12px; }
+  .pipeline-composer-bar > .meta-inline,
+  .pipeline-composer-bar .segmented,
+  .pipeline-strategy-head,
+  .pipeline-iterate-bar {
+    min-width: 0;
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+  .pipeline-composer-bar .seg-btn { flex: 1 1 auto; }
+}

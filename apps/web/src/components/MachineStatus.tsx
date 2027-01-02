@@ -1,47 +1,82 @@
+import { uiText } from '../workspaceText';
 import { useEffect, useState } from 'react';
-import { Activity, Laptop, Monitor, WifiOff } from 'lucide-react';
-import { api } from '../api';
+import { CircleCheck, Wifi, WifiOff } from 'lucide-react';
+import { watchRemoteMachine, type RemoteStatus } from '../remoteConnection';
+import { PingWave } from './ActivityMotion';
+import { DeviceIcon } from './DeviceIcon';
 
-export function MachineStatus({ device }: { device?: string }) {
+export function MachineStatus({ device, platform }: { device?: string; platform?: string }) {
   if (!device) {
-    return <span className="machine-status"><Laptop size={15} aria-hidden="true" />Local</span>;
+    const label = uiText('Local');
+    return (
+      <span className="machine-status" title={[label, platform].filter(Boolean).join(' · ')}>
+        <DeviceIcon platform={platform} />
+        <span className="machine-name">{label}</span>
+      </span>
+    );
   }
-  return <RemoteStatus key={device} device={device} />;
+  return <RemoteMachine key={device} device={device} platform={platform} />;
 }
 
-function RemoteStatus({ device }: { device: string }) {
+function RemoteMachine({ device, platform }: { device: string; platform?: string }) {
   const [name, setName] = useState(device);
-  const [ping, setPing] = useState<number | null>();
+  const [status, setStatus] = useState<RemoteStatus>();
+  const [reconnected, setReconnected] = useState(false);
 
   useEffect(() => {
-    const controller = new AbortController();
+    let interrupted = false;
     let timer: number;
-    async function measure() {
-      try {
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]);
-        const { name, ms } = await api.pingMachine(signal);
-        if (name) setName(name);
-        setPing(ms);
-      } catch {
-        if (!controller.signal.aborted) setPing(null);
+    const stop = watchRemoteMachine(result => {
+      setStatus(result);
+      if (typeof result === 'string') {
+        interrupted = true;
+        window.clearTimeout(timer);
+        setReconnected(false);
+        return;
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(measure, 10000);
-    }
-    void measure();
+      if (result.name) setName(result.name);
+      // A fresh ping during the confirmation still updates the latency.
+      if (interrupted) {
+        interrupted = false;
+        setReconnected(true);
+        timer = window.setTimeout(() => setReconnected(false), 1600);
+      }
+    });
     return () => {
-      controller.abort();
+      stop();
       window.clearTimeout(timer);
     };
   }, []);
 
+  const label = `${uiText('Remote ·')} ${name}`;
   return (
-    <span className="machine-status" title={`Remote · ${name} · ${device}`}>
-      <Monitor size={15} aria-hidden="true" />
-      <span className="machine-name">Remote · {name}</span>
-      <span className="machine-ping" title="Round-trip time to this Mac">
-        {ping === null ? <WifiOff size={14} aria-hidden="true" /> : <Activity size={14} aria-hidden="true" />}
-        {ping === null ? 'Unreachable' : ping === undefined ? 'Pinging…' : ping + ' ms'}
+    <span className="machine-status" title={[label, platform, device].filter(Boolean).join(' · ')}>
+      <DeviceIcon platform={platform} />
+      <span className="machine-name">{label}</span>
+      <RemotePing status={reconnected ? 'reconnected' : status} />
+    </span>
+  );
+}
+
+export function RemotePing({ status }: { status?: RemoteStatus | 'reconnected' }) {
+  if (status === 'expired') return (
+    <a className="machine-ping" href="https://rdo.run/dashboard" target="_blank" rel="noopener">
+      <WifiOff size={14} aria-hidden="true" />{uiText('Back to Devices')}
+    </a>
+  );
+  if (status === 'reconnecting' || status === 'reconnected') {
+    const searching = status === 'reconnecting';
+    return (
+      <span className="machine-ping" data-connection={status} role="status"
+        title={searching ? uiText('Could not reach the server. Retrying…') : undefined}>
+        {searching ? <Wifi size={17} aria-hidden="true" /> : <CircleCheck size={17} aria-hidden="true" />}
+        {searching ? uiText('Reconnecting…') : uiText('Reconnected')}
       </span>
+    );
+  }
+  return (
+    <span className="machine-ping" title={uiText('Round-trip time to this Mac')}>
+      <PingWave />{status ? status.ms + ' ms' : uiText('Pinging…')}
     </span>
   );
 }

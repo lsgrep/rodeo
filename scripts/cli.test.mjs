@@ -38,6 +38,7 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
   assert.equal(manifest.publishConfig.access, 'public');
   assert.ok(!manifest.private);
   assert.equal(manifest.dependencies['@rodeo/protocol'], undefined);
+  assert.equal(manifest.dependencies['@huggingface/transformers'], undefined, 'the local model stays optional');
   const readme = readFileSync('dist/cli/README.md', 'utf8');
   assert.match(readme, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
   assert.ok(readme.includes('npx rdo.run@latest start'));
@@ -84,14 +85,14 @@ test('the public CLI serves Goals and account routes outside the checkout', asyn
     assert.deepEqual((await usage.json()).days[0].hourlyCosts[10], { usd: 0.031, pricedTokens: 11000 });
     const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
     assert.equal(snapshot.investigationsEnabled, true);
-    assert.ok(Array.isArray(snapshot.problems));
+    assert.ok(snapshot.goalParts && typeof snapshot.goalParts === 'object');
     assert.equal(snapshot.projects.length, 1);
     assert.equal(snapshot.projects[0].primaryRepo, cwd);
     assert.ok(existsSync(join(home, '.rodeo-core/rodeo.db')));
     for (const file of ['.claude.json', '.codex/config.toml', '.gemini/antigravity-cli/settings.json']) {
       assert.equal(existsSync(join(home, file)), false, file);
     }
-    for (const key of ['routines', 'savedChecks', 'rules', 'monitors', 'goals']) {
+    for (const key of ['routines', 'rules', 'goals']) {
       assert.deepEqual(snapshot[key], [], key);
     }
     const created = await fetch(url + '/api/goals', {

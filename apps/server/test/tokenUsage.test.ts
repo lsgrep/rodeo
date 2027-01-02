@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { TokenHistory } from '../src/discovery/tokenUsage.js';
+import { sessionCost, TokenHistory } from '../src/discovery/tokenUsage.js';
 
 function fixture(t: TestContext) {
   const home = mkdtempSync(join(tmpdir(), 'rodeo-tokens-'));
@@ -214,4 +214,17 @@ test('existing logs are reindexed for pricing while cleaned-up token history sta
   const [day] = (await history.read()).days;
   assert.equal(day.hourlyTokens[23], 220);
   assert.deepEqual(day.hourlyCosts, { 23: { usd: 0.0008, pricedTokens: 110 } });
+});
+
+test('session cost prices only the requested transcript and flags unknown rates', async t => {
+  const { write } = fixture(t);
+  const model = { type: 'turn_context', payload: { model: 'gpt-5.5' } };
+  const unknown = { type: 'turn_context', payload: { model: 'custom' } };
+  const event = snapshot(first, usage(100, 10));
+  const other = write('other.jsonl', unknown, event);
+  const file = write('session.jsonl', model, event, event);
+  assert.deepEqual(await sessionCost(file, 'codex'), { usd: 0.0008, partial: false });
+  assert.deepEqual(await sessionCost(other, 'codex'), {});
+  write('session.jsonl', model, event, unknown, snapshot(second, usage(200, 20)));
+  assert.deepEqual(await sessionCost(file, 'codex'), { usd: 0.0008, partial: true });
 });

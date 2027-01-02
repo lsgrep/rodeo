@@ -1,29 +1,51 @@
-import { getDesktopBridge } from './desktop';
+import { Dictation } from './components/Dictation';
+
+import { SidebarBuild } from './components/BuildFooter';
+import { AgentLibrary } from './components/AgentLibrary';
+import { MemoryLibrary, SaveFromRun, useRecall } from './components/Memory';
+import { getDesktopBridge, isDesktopApp } from './desktop';
+import { WorkspaceAppearance } from './components/WorkspaceLanguage';
+import { ReadySoundMenu } from './components/ReadySoundMenu';
+import { playReadySound, unlockReadySound } from './readySound';
+import { Briefings } from './components/Briefings';
+import { uiText } from './workspaceText';
 import type { GoalViews } from './goalViews';
-import { goalRoute, machineId, navigateSpa, shouldInterceptNavigation, workspacePage } from './routing';
-import { version as appVersion } from '../package.json';
+import { cardRoute, goalRoute, machineId, navigateSpa, referenceHref, routineFor, shouldInterceptNavigation, workspacePage } from './routing';
 import { MachineStatus } from './components/MachineStatus';
-import { ThemeSwitcher } from './components/ThemeSwitcher';
-import { WorkspaceSearch, shortcutKey } from './components/WorkspaceSearch';
-import { DeleteItem } from './components/DeleteItem';
+import { WorkspaceSearch, matchComposerFocusShortcut, recentLimit, shortcutKey, type WorkspaceDestination } from './components/WorkspaceSearch';
+import { SessionCost } from './components/SessionCost';
+import { SessionTicket, TicketAnchor } from './components/SessionTicket';
+import { RunWorkspace } from './components/RunWorkspace';
 import { ActionButton, Button } from './components/ui/button';
 import { LoadingScene, Orbit, WorkMark, RunActivity, RunWave, runActivity } from './components/ActivityMotion';
 import { UpgradeMentions } from './components/UpgradeMentions';
 import { useLaunchMentions } from './components/useLaunchMentions';
-import { usePastedAttachments } from './components/LaunchImages';
+import { FileDropZone, messageAttachments, preventFileNavigation } from './components/LaunchImages';
+import { type MessageDrafts, useMessageDraft } from './components/messageDrafts';
+import { RunActions, SoloCommands } from './components/SoloCommands';
 import { RunComposer } from './components/RunComposer';
+import { RunListItem, runOriginTag, sidebarRunRows } from './components/RunListItem';
+import { ProjectWorktreeButton } from './components/ProjectWorktrees';
 import { ProjectSuggestions } from './components/ProjectSuggestions';
-import { WorkItemsPage, workItemPrompt } from './components/WorkItemsPage';
+import { ProjectRepositories, useProjectVcs } from './components/ProjectRepositories';
+import { AppsNav } from './components/AppsNav';
+import { GithubAvatar, WorkItemsPage, workItemPrompt } from './components/WorkItemsPage';
+import { githubIssueGroups, isActiveWorkItem, projectForWorkItem } from './githubIssues';
+import { ticketSearchText, workApps, workPageId, workQueueEntries } from './workQueue';
 import { Input } from './components/ui/input';
-import { Picker, projectOptions, agentOptions, gateOptions, Segments, TickBox, workspaceOptions } from './components/Controls';
-import { agentNames, initialAgents, leadingSignal, workSignals } from '@rodeo/protocol';
+import { Picker, projectOptions, agentOptions, acpOptions, gateOptions, Segments, TickBox, workspaceOptions } from './components/Controls';
+import { agentNames, isAcp, acpUnavailable, type RunProvider, initialAgents, integrationIds, isIntegrationId, isReviewSource, isReplyPlaceholder, leadingSignal } from '@rodeo/protocol';
 import { LaunchModelMenu, launchOptions } from './components/LaunchOptions';
-import { RoutineTrigger, routineStatus } from './components/RoutineTrigger';
-import { CheckReport } from './components/CheckReport';
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Routines, type RoutineFilter } from './components/Routines';
+import { RoutineEditor, type RoutineTarget } from './components/RoutineEditor';
+import { kindOf } from './components/routineText';
+import { Fragment, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { lazyWithRecovery } from './chunkRecovery';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { Menu } from '@base-ui/react/menu';
-import { ChartColumn, Gauge, PanelRight, ChevronDown } from 'lucide-react';
+import { ChartColumn, Gauge, PanelLeftClose, PanelLeftOpen, PanelRight, ChevronDown } from 'lucide-react';
 import type {
+  AutonomyMode,
   DashboardSnapshot,
   DefinitionRef,
   Goal,
@@ -31,18 +53,19 @@ import type {
   WorkItem,
   LiveRunProgress,
   Pipeline,
-  PipelinePattern,
   Project,
   ProviderId,
+  Routine,
   RoutineGateMode,
   LaunchPreferences,
-  RoutineTriggerKind,
   RunRecord,
+  ServerWsMessage,
   ShipCommand,
   SmartShipPreview,
   SoloSession,
 } from '@rodeo/protocol';
 import { api, wsHub } from './api';
+import { mergeFetchedSoloMessages, withLaunch, WorkspaceRefresh } from './workspaceRefresh';
 import {
   ProjectEmblemIcon,
   ProviderTag,
@@ -50,116 +73,203 @@ import {
   RunWord,
   type IconName,
 } from './components/Icons';
-import { SystemLogs } from './components/SystemLogs';
-import { TokenUsage } from './components/TokenUsage';
-import { SystemOverview } from './components/SystemOverview';
-import { SystemUpgrades } from './components/SystemUpgrades';
+import { DeleteItem } from './components/DeleteItem';
 import { DefinitionEditor, type EditorTarget } from './components/DefinitionEditor';
-import { PtyTerminal } from './components/PtyTerminal';
-import { PipelineWorkspace } from './components/PipelineWorkspace';
-import { PipelinesPage } from './components/PipelinesPage';
-import { WorkspaceDiff } from './components/WorkspaceDiff';
 import { Transcript, type StepExpandMode } from './components/Transcript';
-import { formatMessageTimestamp, formatRelativeAndDate, formatRelativeOnly } from './utils/time';
+import { formatRelativeAndDate } from './utils/time';
 
-type ViewId = 'results' | 'problems' | 'inbox' | 'gitlab' | 'jira' | 'goals' | 'pipelines' | 'routines' | 'runs' | 'checks' | 'projects' | 'system' | 'usage' | 'upgrades' | 'logs';
+const SystemLogs = lazyWithRecovery(async () => ({ default: (await import('./components/SystemLogs')).SystemLogs }));
+const SystemOverview = lazyWithRecovery(async () => ({ default: (await import('./components/SystemOverview')).SystemOverview }));
+const TokenUsage = lazyWithRecovery(async () => ({ default: (await import('./components/TokenUsage')).TokenUsage }));
+const IntegrationSettings = lazyWithRecovery(async () => ({ default: (await import('./components/IntegrationSettings')).IntegrationSettings }));
+const SystemUpgrades = lazyWithRecovery(async () => ({ default: (await import('./components/SystemUpgrades')).SystemUpgrades }));
+const WorkspaceDiff = lazyWithRecovery(async () => ({ default: (await import('./components/WorkspaceDiff')).WorkspaceDiff }));
+const PtyTerminal = lazyWithRecovery(async () => ({ default: (await import('./components/PtyTerminal')).PtyTerminal }));
+const PipelinesPage = lazyWithRecovery(async () => ({ default: (await import('./components/PipelinesPage')).PipelinesPage }));
+
+const sidebarKey = 'rodeo.sidebarCollapsed';
+const SYSTEM_PAGES = [
+  ['system', 'Overview', <Gauge size={15} className="nav-icon" />],
+  ['usage', 'Usage', <ChartColumn size={15} className="nav-icon" />],
+  ['integrations', 'Integrations', <RodeoIcon name="plug" size={15} className="nav-icon" />],
+  ['upgrades', 'Upgrades', <RodeoIcon name="spark" size={15} className="nav-icon" />],
+  ['logs', 'Logs', <RodeoIcon name="terminal" size={15} className="nav-icon" />],
+] as const;
+const HASH_VIEWS = [
+  ...integrationIds, 'briefings', 'briefings/archive', 'pipelines', 'routines', 'runs', 'projects', 'memory',
+  ...SYSTEM_PAGES.map(([id]) => id),
+] as const;
+type ViewId = 'inbox' | 'goals' | (typeof HASH_VIEWS)[number];
 type StudioTab = 'transcript' | 'diff' | 'tui';
-const HASH_VIEWS: ViewId[] = ['gitlab', 'jira', 'pipelines', 'routines', 'runs', 'checks', 'projects', 'system', 'usage', 'upgrades', 'logs'];
+function legacyPipelineIdFromRunsHash(hash: string) {
+  const raw = hash.match(/^#runs\/(.+)$/)?.[1];
+  if (!raw) return '';
+  const decoded = decodeURIComponent(raw);
+  if (decoded.startsWith('run-pipe-')) return decoded.slice('run-'.length);
+  if (decoded.startsWith('pipe-')) return decoded;
+  return '';
+}
 function viewFromHash(hash: string, hasGoals: boolean): ViewId {
   if (!hasGoals && /^#(goals|problems|actions|results)/.test(hash)) return 'inbox';
-  if (hash.startsWith('#results/')) return 'results';
-  if (/^#(problems|actions)\//.test(hash)) return 'problems';
   if (/^#(goals|problems|actions|results)/.test(hash)) return 'goals';
-  const name = hash.slice(1).split('/')[0] as ViewId;
-  if (hash === '#token-usage') return 'usage';
-  return HASH_VIEWS.includes(name) ? name : 'inbox';
+  if (hash === '#briefings/archive') return 'briefings/archive';
+  if (legacyPipelineIdFromRunsHash(hash)) return 'pipelines';
+  const name = hash.slice(1).split('/')[0];
+  if (name === 'token-usage') return 'usage';
+  return HASH_VIEWS.find(id => id === name) ?? 'inbox';
 }
 function runIdFromHash(hash: string) {
+  if (legacyPipelineIdFromRunsHash(hash)) return '';
   const id = hash.match(/^#runs\/(.+)$/)?.[1];
   return id ? decodeURIComponent(id) : '';
 }
 function pipelineIdFromHash(hash: string) {
+  const legacy = legacyPipelineIdFromRunsHash(hash);
+  if (legacy) return legacy;
   const id = hash.match(/^#pipelines\/(.+)$/)?.[1];
   return id ? decodeURIComponent(id) : '';
 }
 
-export function App({ goalViews }: { goalViews?: GoalViews }) {
+function LaunchElapsed() {
+  const [start] = useState(Date.now);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [start]);
+  return <span role="timer" style={{ color: 'var(--text-muted)', fontVariantNumeric: 'tabular-nums' }}>
+    {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
+  </span>;
+}
+
+export function App({ goalViews, drafts }: { goalViews?: GoalViews; drafts: MessageDrafts }) {
   const hasGoals = !!goalViews;
   const device = machineId(location.hostname);
-  const desktop = getDesktopBridge();
-  const sourceRef = desktop?.sourceRef ?? `v${appVersion}`;
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
   useEffect(() => {
     document.title = hasGoals ? 'Rodeo — Projects, Goals, Routines & Runs' : 'Rodeo — Projects, Routines & Runs';
   }, [hasGoals]);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem(sidebarKey) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const sidebarLabel = sidebarCollapsed ? uiText('Expand sidebar') : uiText('Collapse sidebar');
+  // The rail shows icons only, so its tooltips carry the name and count.
+  const railTitle = (label: string, count = 0) =>
+    sidebarCollapsed ? (count > 0 ? `${label}: ${count}` : label) : undefined;
+  function toggleSidebar() {
+    const collapsed = !sidebarCollapsed;
+    setSidebarCollapsed(collapsed);
+    try {
+      window.localStorage.setItem(sidebarKey, String(collapsed));
+    } catch {
+      // The toggle still works when browser storage is disabled.
+    }
+  }
+  const [runsListCollapsed, setRunsListCollapsed] = useState(() => {
+    try {
+      return window.localStorage.getItem('rodeo.runsListCollapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  function toggleRunsList() {
+    const collapsed = !runsListCollapsed;
+    setRunsListCollapsed(collapsed);
+    try {
+      window.localStorage.setItem('rodeo.runsListCollapsed', String(collapsed));
+    } catch {
+      // Ignore storage errors.
+    }
+  }
+
   const [view, setView] = useState<ViewId>(() => viewFromHash(location.hash, hasGoals));
+  const [card, setCard] = useState(() => cardRoute(location.hash));
   const [activeRunId, setActiveRunId] = useState<string>(() => runIdFromHash(location.hash));
   const [activePipelineId, setActivePipelineId] = useState<string>(() => pipelineIdFromHash(location.hash));
-  const inSystem = view === 'system' || view === 'usage' || view === 'upgrades' || view === 'logs';
+  const inboxTab = view === 'inbox' || view === 'briefings' || view === 'briefings/archive' ? view : null;
+  const inSystem = SYSTEM_PAGES.some(([id]) => id === view);
   const mainRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (inSystem && mainRef.current) mainRef.current.scrollTop = 0;
   }, [view, inSystem]);
   const [goalPath, setGoalPath] = useState<string | undefined>(() => location.hash.split('#goals/')[1]);
   const { goalId, section: goalSection, runId: engineRun, runView } = goalRoute(goalPath);
-  const [problemId, setProblemId] = useState<string | undefined>(() => location.hash.split(/^#(?:problems|actions|results)\//)[1]);
   useEffect(() => {
-    if ((view === 'results' || view === 'goals') && mainRef.current) mainRef.current.scrollTop = 0;
-  }, [view, problemId, goalId]);
-  const activeAction = snapshot?.goalActions?.find(a=>a.id === problemId?.split('/')[0]);
-  const actionRoute = !!activeAction || (!snapshot && location.hash.startsWith('#actions/'));
+    if ((view === 'goals' || inboxTab) && mainRef.current) mainRef.current.scrollTop = 0;
+  }, [view, goalId, inboxTab]);
   useEffect(() => {
     const navigate = () => {
       const next = viewFromHash(location.hash, hasGoals);
+      const target = cardRoute(location.hash);
+      setCard(target);
+      if (target?.view === 'routines') {
+        setRoutineFilter('all');
+        setExpandedRoutineId(target.id);
+        setActiveProject('all');
+      }
       const runId = next === 'runs' && runIdFromHash(location.hash);
-      if (runId) return openRunRef.current(runId);
+      if (runId) {
+        setActiveProject('all');
+        setStudioSearch('');
+        setRunOriginFilter('all');
+        return openRunRef.current(runId);
+      }
       const pipeId = next === 'pipelines' && pipelineIdFromHash(location.hash);
-      if (pipeId) setActivePipelineId(pipeId);
+      if (pipeId) {
+        setActiveProject('all');
+        setActivePipelineId(pipeId);
+      }
       if (hasGoals && /^#(goals|problems|actions|results)/.test(location.hash)) {
         setGoalPath(location.hash.split('#goals/')[1]);
-        setProblemId(location.hash.split(/^#(?:problems|actions|results)\//)[1]);
         if (location.hash !== '#goals') setActiveProject('all');
       }
       setView(next);
     };
     window.addEventListener('hashchange', navigate);
-    const unsubscribe = desktop?.onNavigate((view) => {
-      location.hash = view;
-    });
-    return () => {
-      window.removeEventListener('hashchange', navigate);
-      unsubscribe?.();
-    };
-  }, [hasGoals, desktop]);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, [hasGoals]);
   useEffect(() => {
-    const hash = view === 'results' ? '#results/'+problemId
-      : view === 'problems' ? (actionRoute ? '#actions' : '#problems') + (problemId ? '/' + problemId : '')
-      : view === 'goals' ? '#goals'+(goalPath?'/'+goalPath:'')
+    if (card && card.view !== view) setCard(undefined);
+    const hash = view === 'goals' ? '#goals' + (goalPath ? '/' + goalPath : '')
       : view === 'pipelines' ? '#pipelines' + (activePipelineId ? '/' + encodeURIComponent(activePipelineId) : '')
       : view === 'runs' ? '#runs' + (activeRunId ? '/' + encodeURIComponent(activeRunId) : '')
+      : card?.view === view ? card.hash
       : view === 'inbox' ? '' : '#' + view;
     if (location.hash === hash) return;
     const url = location.pathname + location.search + hash;
     // A new view or a new run is a new history entry, so Back returns to it.
     if (workspacePage(location.hash) !== workspacePage(hash)) window.history.pushState(null, '', url);
     else window.history.replaceState(null, '', url);
-  }, [view, problemId, goalPath, actionRoute, activeRunId, activePipelineId]);
+  }, [view, goalPath, activeRunId, activePipelineId, card]);
   const [activeProject, setActiveProject] = useState<string>('all');
   const [snapshotFailed, setSnapshotFailed] = useState(false);
 
   // Studio / Active Run state
-  const [activeDetail, setActiveDetail] = useState<
-    | { kind: 'pipeline'; pipeline: Pipeline; run?: RunRecord }
-    | { kind: 'solo'; solo: SoloSession; run?: RunRecord }
-    | null
-  >(null);
+  const [activeDetail, setActiveDetail] = useState<{ kind: 'solo'; solo: SoloSession; run?: RunRecord } | null>(null);
   const [studioTab, setStudioTab] = useState<StudioTab>('transcript');
-  const [ptyMode, setPtyMode] = useState<'agent' | 'zsh'>('agent');
+  const [selectedTerminal, setPtyMode] = useState<'agent' | 'zsh'>('agent');
   const [ptyEpoch, setPtyEpoch] = useState<number>(0);
   const [stepExpandMode, setStepExpandMode] = useState<StepExpandMode>('compact');
+  const [wideStudio, setWideStudio] = useState(false);
+  // Details start closed so the session has the full width. They close again when the layout changes.
   const [showRunDetails, setShowRunDetails] = useState(false);
+  useEffect(() => {
+    const media = window.matchMedia('(min-width: 1450px)');
+    const resize = () => {
+      setWideStudio(media.matches);
+      setShowRunDetails(false);
+    };
+    resize();
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, []);
+  const [changingAutonomy, setChangingAutonomy] = useState(false);
   const showTools = stepExpandMode !== 'messages';
-  const detailRequest = useRef(0);
+  const [detailRequest] = useState(() => new WorkspaceRefresh());
   const touchNextRun = useRef(false);
   const [detailError, setDetailError] = useState(false);
   const [liveProgressMap, setLiveProgressMap] = useState<Record<string, LiveRunProgress>>({});
@@ -170,28 +280,63 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   const [fullHistory, setFullHistory] = useState('');
   const studioBodyRef = useRef<HTMLDivElement | null>(null);
   const lastDiskSyncStepRef = useRef<Record<string, number>>({});
+  const streamClockRef = useRef(0);
+  const lastStreamClockBySoloRef = useRef<Record<string, number>>({});
+  const createdClockByMsgRef = useRef<Map<string, number>>(new Map());
+  const pendingDeltasRef = useRef<Record<string, Record<string, string>>>({});
+  const deltaRafRef = useRef<number | undefined>(undefined);
+
+  const flushPendingDeltas = useCallback(() => {
+    if (deltaRafRef.current !== undefined) {
+      window.cancelAnimationFrame(deltaRafRef.current);
+      deltaRafRef.current = undefined;
+    }
+    const batch = pendingDeltasRef.current;
+    const targetIds = Object.keys(batch);
+    if (!targetIds.length) return;
+    pendingDeltasRef.current = {};
+    setActiveDetail((prev) => {
+      if (!prev) return prev;
+      const byMessage = batch[prev.solo.id];
+      if (!byMessage) return prev;
+      return {
+        ...prev,
+        solo: {
+          ...prev.solo,
+          messages: (prev.solo.messages || []).map((m) => {
+            const delta = byMessage[m.id];
+            if (!delta) return m;
+            return { ...m, text: (isReplyPlaceholder(m, prev.solo.worktreeSetup) ? '' : m.text) + delta };
+          }),
+        },
+      };
+    });
+  }, []);
+  useEffect(() => () => {
+    if (deltaRafRef.current !== undefined) window.cancelAnimationFrame(deltaRafRef.current);
+  }, []);
 
   // Inbox & Deck Quick Launch Composer
-  const [qlInput, setQlInput] = useState<string>('');
+  const [dictating, setDictating] = useState(false);
+  const qlDraft = useMessageDraft(drafts, 'inbox');
+  const { text: qlInput, issue: qlIssue, sending: launching } = qlDraft;
   const [qlProjectId, setQlProjectId] = useState<string>('');
+  const [qlMode, setQlMode] = useState<'auto' | 'solo'>('auto');
   const qlMentions = useLaunchMentions(qlInput, qlProjectId);
-  const [qlProvider, setQlProvider] = useState<ProviderId>();
+  const [qlProvider, setQlProvider] = useState<RunProvider>();
   const defaultAgent = snapshot?.agentDefaults?.provider ?? 'claude';
   const [qlAgentOptions, setQlAgentOptions] = useState<LaunchPreferences['agentOptions']>({});
   const [agentModels, setAgentModels] = useState<Partial<Record<ProviderId, string[]>>>({});
-  const qlAgent = qlProvider ?? defaultAgent;
+  const qlAgent = isAcp(qlProvider) ? defaultAgent : qlProvider ?? defaultAgent;
   const qlDefaults = (snapshot?.agentDefaults ?? initialAgents)[qlAgent];
   const qlOptions = launchOptions(qlAgent, qlDefaults, qlAgentOptions[qlAgent]);
-  const [qlPipeline, setQlPipeline] = useState<boolean>(false);
-  const [qlPipelinePattern, setQlPipelinePattern] = useState<PipelinePattern>('compare');
   const [qlWorktree, setQlWorktree] = useState<boolean>(false);
   const [qlGate, setQlGate] = useState<RoutineGateMode>('auto');
-  const [launching, setLaunching] = useState<boolean>(false);
   const [runOriginFilter, setRunOriginFilter] = useState<'all' | 'rodeo' | 'discovered'>('all');
 
-  // Routines Filter & Expanded Blueprint Editor
-  const [routineFilter, setRoutineFilter] = useState<'all' | RoutineTriggerKind>('all');
-  const [expandedRoutineId, setExpandedRoutineId] = useState<string | null>(null);
+  // Routines filter, and the ID of the open routine or of what a link pointed at
+  const [routineFilter, setRoutineFilter] = useState<RoutineFilter>('all');
+  const [expandedRoutineId, setExpandedRoutineId] = useState<string | null>(card?.view === 'routines' ? card.id : null);
 
   // Smart Ship Modal
   const [shipModalOpen, setShipModalOpen] = useState<boolean>(false);
@@ -202,27 +347,26 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   const [shipSelectedFiles, setShipSelectedFiles] = useState<Record<string, boolean>>({});
   const [shipCommitMsg, setShipCommitMsg] = useState<string>('');
   const [shippingBusy, setShippingBusy] = useState<boolean>(false);
+  const shipDialogRef = useRef<HTMLDialogElement | null>(null);
+  useLayoutEffect(() => {
+    if (!shipModalOpen || !shipProject || !shipCommand) return;
+    const el = shipDialogRef.current;
+    if (!el) return;
+    if (!el.open) el.showModal();
+    return () => {
+      if (el.open) el.close();
+    };
+  }, [shipModalOpen, shipProject, shipCommand]);
 
   const [upgradeScope, setUpgradeScope] = useState<DefinitionRef>();
   const [upgradePrompt,setUpgradePrompt] = useState('');
-  const [runningCheck,setRunningCheck] = useState('');
-  async function runChecks(checkId?:string){
-    if(runningCheck)return;
-    setRunningCheck(checkId||'all');
-    try {
-      const result=await api.runChecksNow(activeProject==='all'?undefined:activeProject,checkId);
-      await refreshSnapshot();
-      pushToast(`Saved ${result.executed} check snapshot${result.executed===1?'':'s'}`);
-    }catch(err){ pushToast(err instanceof Error?err.message:'Could not run checks.'); }
-    finally{setRunningCheck('')}
-  }
   function openUpgrades(scope?: DefinitionRef, initialPrompt='') {
     setUpgradePrompt(initialPrompt);
     setUpgradeScope(scope);
     setView('upgrades');
   }
 
-  const [editor, setEditor] = useState<EditorTarget | null>(null);
+  const [editor, setEditor] = useState<EditorTarget | RoutineTarget | null>(null);
 
   // Toasts
   const [toasts, setToasts] = useState<{ id: number; text: string }[]>([]);
@@ -234,15 +378,27 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     }, 3600);
   }, []);
 
-  const snapshotSequence = useRef(0);
-  const refreshSnapshot = useCallback(async () => {
-    const sequence = ++snapshotSequence.current;
+  const loaded = !!snapshot;
+  useEffect(() => {
+    if (!loaded || !card || card.view !== view) return;
+    const routine = card.collection === 'routines' && routineFor(snapshot.routines, card.id);
+    const target = document.getElementById(routine ? 'routines-' + routine.id : card.target);
+    if (!target) {
+      pushToast('This item is no longer available in the workspace.');
+      return;
+    }
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: 'center' });
+  }, [card, view, loaded, pushToast]);
+
+  const [snapshotRequest] = useState(() => new WorkspaceRefresh());
+  const refreshSnapshot = useCallback(() => snapshotRequest.run('snapshot', async signal => {
     setSnapshotFailed(false);
     try {
-      const snap = await api.getSnapshot();
-      if (sequence !== snapshotSequence.current) return;
+      const snap = await api.getSnapshot(signal);
+      if (signal.aborted) return;
       // A newly built UI can be served while an older daemon finishes live investigations.
-      snap.workSignals ??= workSignals(snap.problems ?? [], snap.solos);
+      snap.workSignals ??= {};
       setSnapshot(snap);
       setLiveProgressMap(previous => {
         const stopped = snap.solos.filter(s => s.status !== 'running' && previous[s.id]);
@@ -259,107 +415,215 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
         return snap.runs[0]?.id || snap.solos[0]?.id || '';
       });
     } catch (err: any) {
-      if (sequence !== snapshotSequence.current) return;
+      if (signal.aborted) return;
       setSnapshotFailed(true);
       pushToast(`Snapshot error: ${err.message}`);
     }
-  }, [pushToast]);
+  }), [snapshotRequest, pushToast]);
 
   const loadRunDetail = useCallback(
     async (id: string, highlightQ?: string, touch = false) => {
       if (!id) return;
-      const request = ++detailRequest.current;
-      try {
-        const detail = await api.getSessionDetail(id, highlightQ, touch, fullHistory === id ? Number.MAX_SAFE_INTEGER : undefined, showTools);
-        if (request !== detailRequest.current) return;
-        setDetailError(false);
-        setActiveDetail(detail);
-      } catch {
-        if (request === detailRequest.current) setDetailError(true);
+      if (id.startsWith('pipe-') || id.startsWith('run-pipe-')) {
+        const cleanId = id.startsWith('run-pipe-') ? id.slice('run-'.length) : id;
+        setActivePipelineId(cleanId);
+        setView('pipelines');
+        return;
       }
+      const limit = fullHistory === id ? Number.MAX_SAFE_INTEGER : undefined;
+      if (touch) detailRequest.cancel();
+      return detailRequest.run(JSON.stringify([id, highlightQ, limit, showTools]), async signal => {
+        const fetchStartClock = streamClockRef.current;
+        try {
+          const detail = await api.getSessionDetail(id, highlightQ, touch, limit, showTools, signal);
+          if (signal.aborted) return;
+          setDetailError(false);
+          if (detail.kind === 'pipeline') {
+            setActivePipelineId(detail.pipeline.id);
+            setView('pipelines');
+            return;
+          }
+          flushPendingDeltas();
+          const hadLiveStream = (lastStreamClockBySoloRef.current[detail.solo.id] ?? 0) > fetchStartClock;
+          let createdSinceFetchStart: Set<string> | undefined;
+          if (hadLiveStream) {
+            createdSinceFetchStart = new Set<string>();
+            for (const [msgId, msgClock] of createdClockByMsgRef.current) {
+              if (msgClock > fetchStartClock) createdSinceFetchStart.add(msgId);
+            }
+          }
+          setActiveDetail((prev) => ({
+            ...detail,
+            solo: mergeFetchedSoloMessages(prev?.solo, detail.solo, hadLiveStream, createdSinceFetchStart),
+          }));
+        } catch {
+          if (!signal.aborted) setDetailError(true);
+        }
+      });
     },
-    [showTools, fullHistory]
+    [detailRequest, showTools, fullHistory, flushPendingDeltas]
   );
 
+  // The socket's opening state.updated starts the first reads. Fall back to
+  // HTTP promptly when an upgrade is slow or WebSockets are unavailable.
+  const [ready, setReady] = useState(false);
+  const initialBootAtRef = useRef(0);
   useEffect(() => {
+    if (!ready) {
+      if (wsHub.connected) setReady(true);
+      const timer = window.setTimeout(() => setReady(true), 300);
+      return () => window.clearTimeout(timer);
+    }
+    initialBootAtRef.current = performance.now();
     void refreshSnapshot();
-  }, [refreshSnapshot]);
+    return () => snapshotRequest.cancel();
+  }, [ready, refreshSnapshot, snapshotRequest]);
 
   useEffect(() => {
     if (activeProject !== 'all') setQlProjectId(activeProject);
   }, [activeProject]);
 
   useEffect(() => {
-    if (activeRunId && view === 'runs') {
+    if (ready && activeRunId && view === 'runs') {
       void loadRunDetail(activeRunId, transcriptHighlight, touchNextRun.current);
       touchNextRun.current = false;
+      return () => detailRequest.cancel();
     }
-  }, [activeRunId, view, loadRunDetail, transcriptHighlight]);
+  }, [ready, activeRunId, view, loadRunDetail, transcriptHighlight, detailRequest]);
 
-  // Live WebSocket Multiplexer
+  const needsRefresh = useRef(false);
+  const syncWorkspace = useEffectEvent(() => {
+    if (!ready) return setReady(true);
+    if (document.hidden) {
+      needsRefresh.current = true;
+      return;
+    }
+    needsRefresh.current = false;
+    void refreshSnapshot();
+    if (activeRunId && view === 'runs') void loadRunDetail(activeRunId, transcriptHighlight);
+  });
+
+  const wakeWorkspace = useEffectEvent(() => {
+    if (needsRefresh.current || (view === 'runs' && activeRunId)) syncWorkspace();
+  });
   useEffect(() => {
-    return wsHub.subscribe((msg) => {
-      if (msg.type === 'state.updated') {
-        void refreshSnapshot();
-        if (activeRunId && view === 'runs') void loadRunDetail(activeRunId, transcriptHighlight);
-      } else if (msg.type === 'toast') {
-        pushToast(msg.message);
-      } else if (msg.type === 'message.created') {
-        setActiveDetail((prev) => {
-          if (!prev || prev.kind === 'pipeline') return prev;
-          if (msg.targetId !== prev.solo.id) return prev;
-          const cur = prev.solo.messages || [];
-          if (cur.some((m) => m.id === msg.message.id)) return prev;
-          return {
-            ...prev,
-            solo: { ...prev.solo, messages: [...cur, msg.message] },
-          };
-        });
-      } else if (msg.type === 'message.delta') {
-        setActiveDetail((prev) => {
-          if (!prev || prev.kind === 'pipeline') return prev;
-          if (msg.targetId !== prev.solo.id) return prev;
-          return {
-            ...prev,
-            solo: {
-              ...prev.solo,
-              messages: (prev.solo.messages || []).map((m) =>
-                m.id === msg.messageId
-                  ? { ...m, text: (m.text === '…' ? '' : m.text) + msg.delta }
-                  : m
-              ),
-            },
-          };
-        });
-      } else if (msg.type === 'session.progress') {
-        const p = msg.progress;
-        setLiveProgressMap((prev) => {
-          if (p.phase === 'done') {
-            const next = { ...prev };
-            delete next[p.targetId];
-            return next;
-          }
-          return { ...prev, [p.targetId]: p };
-        });
-        const curTarget =
-          activeDetail?.kind === 'pipeline'
-            ? activeDetail.pipeline.id
-            : activeDetail?.solo.id;
-        const steps = lastDiskSyncStepRef.current;
-        if (p.phase === 'done') delete steps[p.targetId];
-        // Native replies replace the streaming placeholder. Fetch each new Codex
-        // message immediately even if its delta no longer has a matching row.
-        const newReply = p.provider === 'codex' && p.phase === 'responding' && steps[p.targetId] !== p.stepCount;
-        if (view === 'runs' && p.targetId === curTarget &&
-            (p.phase === 'done' || newReply || p.stepCount - (steps[p.targetId] ?? -3) >= 4)) {
-          if (p.phase !== 'done') steps[p.targetId] = p.stepCount;
-          void loadRunDetail(activeRunId, transcriptHighlight);
-        }
+    let timer: number;
+    function wake() {
+      // Browsers commonly deliver both focus and visibilitychange on return.
+      window.clearTimeout(timer);
+      if (!document.hidden) timer = window.setTimeout(wakeWorkspace, 50);
+    }
+    window.addEventListener('focus', wake);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', wake);
+      document.removeEventListener('visibilitychange', wake);
+    };
+  }, []);
+
+  // Only views that render live steps need the transcript stream.
+  useEffect(() => {
+    const watch = () => {
+      const detail = view === 'runs' || view === 'pipelines';
+      wsHub.watchProgress(detail && !document.hidden ? 'delta' : 'summary');
+    };
+    watch();
+    document.addEventListener('visibilitychange', watch);
+    return () => document.removeEventListener('visibilitychange', watch);
+  }, [view]);
+
+  const stateUpdateTimerRef = useRef<number | undefined>(undefined);
+  const consumedInitialOpenRef = useRef(false);
+  useEffect(() => () => window.clearTimeout(stateUpdateTimerRef.current), []);
+
+  const handleEvent = useEffectEvent((msg: ServerWsMessage) => {
+    if (msg.type === 'state.updated') {
+      if (!ready) {
+        consumedInitialOpenRef.current = true;
+        setReady(true);
+        return;
       }
-    });
-  }, [activeRunId, activeDetail, view, refreshSnapshot, loadRunDetail, pushToast, transcriptHighlight]);
+      if (!consumedInitialOpenRef.current && performance.now() - initialBootAtRef.current < 450) {
+        consumedInitialOpenRef.current = true;
+        return;
+      }
+      consumedInitialOpenRef.current = true;
+      if (stateUpdateTimerRef.current === undefined) {
+        stateUpdateTimerRef.current = window.setTimeout(() => {
+          stateUpdateTimerRef.current = undefined;
+          syncWorkspace();
+        }, 120);
+      }
+    } else if (msg.type === 'work.ready') {
+      void playReadySound();
+    } else if (msg.type === 'toast') {
+      pushToast(msg.message);
+    } else if (msg.type === 'message.created') {
+      const clock = ++streamClockRef.current;
+      lastStreamClockBySoloRef.current[msg.targetId] = clock;
+      createdClockByMsgRef.current.set(msg.message.id, clock);
+      if (createdClockByMsgRef.current.size > 256) {
+        const oldest = createdClockByMsgRef.current.keys().next().value;
+        if (oldest !== undefined) createdClockByMsgRef.current.delete(oldest);
+      }
+      flushPendingDeltas();
+      setActiveDetail((prev) => {
+        if (!prev) return prev;
+        if (msg.targetId !== prev.solo.id) return prev;
+        const cur = prev.solo.messages || [];
+        if (cur.some((m) => m.id === msg.message.id)) return prev;
+        return {
+          ...prev,
+          solo: {
+            ...prev.solo,
+            status: isReplyPlaceholder(msg.message) ? 'running' : prev.solo.status,
+            queuedMessages: prev.solo.queuedMessages?.filter(m => m.id !== msg.message.id),
+            messages: [...cur, msg.message],
+          },
+        };
+      });
+    } else if (msg.type === 'message.delta') {
+      const clock = ++streamClockRef.current;
+      lastStreamClockBySoloRef.current[msg.targetId] = clock;
+      const byTarget = (pendingDeltasRef.current[msg.targetId] ??= {});
+      byTarget[msg.messageId] = (byTarget[msg.messageId] ?? '') + msg.delta;
+      if (deltaRafRef.current === undefined) {
+        deltaRafRef.current = window.requestAnimationFrame(flushPendingDeltas);
+      }
+    } else if (msg.type === 'session.progress') {
+      const p = msg.progress;
+      setLiveProgressMap((prev) => {
+        if (p.phase === 'done') {
+          const next = { ...prev };
+          delete next[p.targetId];
+          return next;
+        }
+        return { ...prev, [p.targetId]: p };
+      });
+      const curTarget = activeDetail?.solo.id;
+      const steps = lastDiskSyncStepRef.current;
+      if (p.phase === 'done') delete steps[p.targetId];
+      // Native replies replace the streaming placeholder. Fetch each new Codex
+      // message immediately even if its delta no longer has a matching row.
+      const newReply = p.provider === 'codex' && p.phase === 'responding' && steps[p.targetId] !== p.stepCount;
+      if (!document.hidden && view === 'runs' && p.targetId === curTarget &&
+          (p.phase === 'done' || newReply || p.stepCount - (steps[p.targetId] ?? -15) >= 16)) {
+        if (p.phase !== 'done') steps[p.targetId] = p.stepCount;
+        void loadRunDetail(activeRunId, transcriptHighlight);
+      }
+    }
+  });
+  useEffect(() => wsHub.subscribe(handleEvent), []);
+  useEffect(unlockReadySound, []);
 
   const projects = snapshot?.projects || [];
+  const vcs = useProjectVcs(projects, view === 'projects');
+  const workEntries = useMemo(() => workQueueEntries(snapshot?.workQueue), [snapshot?.workQueue]);
+  const activeWorkPage = isIntegrationId(view) ? workPageId(view) : undefined;
+  const githubIssues = view === 'projects' && snapshot?.workQueue?.enabled.includes('github')
+    ? githubIssueGroups(snapshot.workQueue.items.filter(isActiveWorkItem), projects)
+    : undefined;
   const goals = snapshot?.goals || [];
 
   // Restore the saved Quick Launch choices once, when the first snapshot arrives.
@@ -368,9 +632,9 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     const saved = snapshot?.launchPreferences;
     if (!saved || launchPreferencesLoaded.current) return;
     launchPreferencesLoaded.current = true;
-    setQlProjectId(snapshot.projects.some((p) => p.id === saved.projectId) ? saved.projectId : '');
+    setQlProjectId(snapshot.projects.some((p) => p.id === saved.projectId) ? saved.projectId : snapshot.projects[0]?.id || '');
     setQlProvider(saved.provider === defaultAgent ? undefined : saved.provider || undefined);
-    setQlPipeline(Boolean(saved.pipeline));
+    setQlMode(saved.mode === 'solo' ? 'solo' : 'auto');
     setQlGate(saved.gateMode);
     setQlWorktree(saved.worktree);
     setQlAgentOptions(saved.agentOptions);
@@ -385,10 +649,12 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     setQlProvider((current) => current === defaultAgent ? undefined : current);
   }, [defaultAgent]);
   const saveLaunchPreferences = (change: Partial<LaunchPreferences>) => {
+    const mode = change.mode ?? qlMode;
     const next: LaunchPreferences = {
       projectId: qlProjectId,
       provider: qlProvider ?? '',
-      pipeline: qlPipeline,
+      pipeline: mode === 'auto',
+      mode,
       gateMode: qlGate,
       worktree: qlWorktree,
       agentOptions: qlAgentOptions,
@@ -396,44 +662,92 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     };
     api.saveLaunchPreferences(next).catch((err: Error) => pushToast(`Could not save launch preferences: ${err.message}`));
   };
-  const inGoalDetail = view==='problems'||view==='results';
-  const parentGoal = activeAction?.goalId ?? (view==='results'?snapshot?.goalResults?.find(r=>r.actionId===problemId?.split('/')[0])?.goalId:undefined) ?? snapshot?.problems?.find(p=>p.id===problemId?.split('/')[0])?.goalId
-    ?? snapshot?.goalActions?.find(a=>a.plans.some(p=>p.id===problemId))?.goalId;
-  function openGoal(id?:string){
+  function openGoal(id?: string) {
     setGoalPath(id);
     setView('goals');
-    if(mainRef.current)mainRef.current.scrollTop=0;
+    if (mainRef.current) mainRef.current.scrollTop = 0;
   }
-  function openProblem(id?:string){
-    if(!id)return openGoal(parentGoal);
-    setProblemId(id);setView('problems');
-  }
-  function changeProject(id:string){
+  function changeProject(id: string) {
     setActiveProject(id);
-    if(inGoalDetail||view==='goals')openGoal();
+    if (view === 'goals') openGoal();
+  }
+  async function removeRoutine(routine: Routine) {
+    await api.deleteRoutine(routine.id);
+    setExpandedRoutineId(null);
+    setCard(undefined);
+    await refreshSnapshot();
+    pushToast(uiText('Deleted “%@”').replace('%@', () => routine.title));
+  }
+  async function routineSaved(routine: Routine, created: boolean) {
+    setEditor(null);
+    await refreshSnapshot();
+    pushToast((created ? uiText('Created “%@”') : uiText('Saved “%@”')).replace('%@', () => routine.title));
+    // A filter must not hide what was just saved.
+    if (!matchesActiveProject(routine.projectId)) setActiveProject(routine.projectId);
+    if (routineFilter !== kindOf(routine)) setRoutineFilter('all');
+    if (!created) return;
+    setExpandedRoutineId(routine.id);
+    setCard(cardRoute(referenceHref({ kind: 'routine', id: routine.id })!));
+    setView('routines');
   }
   const routines = snapshot?.routines || [];
+  const githubViewer = snapshot?.workQueue?.githubViewer;
   const pipelines = snapshot?.pipelines || [];
   const runs = useMemo(
     () => (snapshot?.runs || []).filter((r) => r.sessionKind !== 'pipeline'),
     [snapshot?.runs]
   );
-  const inbox = snapshot?.inbox || [];
-  const seenInbox = useRef<Set<string> | null>(null);
+  const inbox = snapshot?.inbox.filter(item => item.type === 'action') ?? [];
+  const briefings = snapshot?.inbox.filter(item => item.type === 'briefing') ?? [];
+  const navView = inboxTab ? 'inbox' : view;
+  const unreadBriefings = briefings.filter(item => item.status === 'unread').length;
+  const seenInboxIdsRef = useRef<Set<string> | null>(null);
+
   useEffect(() => {
-    if (!desktop || !snapshot?.inbox) return;
-    const items = snapshot.inbox;
-    void desktop.setBadgeCount(items.length);
-    const previous = seenInbox.current;
-    seenInbox.current = new Set(items.map(item => item.id));
-    if (!previous || (document.hasFocus() && !document.hidden)) return;
-    const added = items.filter(item => !previous.has(item.id));
-    if (added.length) {
-      const body = added.length === 1 ? added[0].title : `${added.length} new items in Inbox`;
+    const desktop = getDesktopBridge();
+    if (!desktop) return;
+    void desktop.setBadgeCount?.(inbox.length);
+
+    const currentIds = new Set(inbox.map((item) => item.id));
+    if (seenInboxIdsRef.current === null) {
+      seenInboxIdsRef.current = currentIds;
+      return;
+    }
+
+    const unseen = inbox.filter((item) => !seenInboxIdsRef.current!.has(item.id));
+    seenInboxIdsRef.current = currentIds;
+    if (unseen.length > 0 && (document.hidden || !document.hasFocus())) {
+      const first = unseen[0]!;
+      const body =
+        unseen.length === 1
+          ? first.title || uiText('An agent run needs your attention.')
+          : `${unseen.length} items waiting in Inbox`;
       void desktop.notify('Rodeo', body, 'inbox');
     }
-  }, [desktop, snapshot?.inbox]);
-  const savedChecks = snapshot?.savedChecks || [];
+  }, [inbox]);
+
+  useEffect(() => {
+    const desktop = getDesktopBridge();
+    if (!desktop?.onNavigate) return;
+    return desktop.onNavigate((target) => {
+      if (target === 'inbox') {
+        setView('inbox');
+        return;
+      }
+      if (target === 'goals' && hasGoals) {
+        openGoal();
+        return;
+      }
+      if (target === 'settings' || target === 'agents') {
+        setView('system');
+        return;
+      }
+      const view = target === 'checks' ? 'routines' : target;
+      if ((HASH_VIEWS as readonly string[]).includes(view)) {
+        setView(view as ViewId);
+      }
+    });
+  }, [hasGoals]);
   const rules = snapshot?.rules || [];
 
   const projectMap = useMemo(() => {
@@ -457,7 +771,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     [activeProject]
   );
 
-  const selectedShipProject = useMemo(() => {
+  const selectedProject = useMemo(() => {
     if (activeProject !== 'all' && projectMap.get(activeProject)) {
       return projectMap.get(activeProject)!;
     }
@@ -468,11 +782,12 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   const projectFilter = (
     <Picker
       className="compact-select project-filter"
-      label="Project"
+      label={uiText('Project')}
+      title={activeProject === 'all' ? uiText('All projects') : undefined}
       value={activeProject}
       onChange={(next) => changeProject(next)}
       options={[
-        { value: 'all', label: 'All projects', icon: <ProjectEmblemIcon emblem="all" size={14} /> },
+        { value: 'all', label: uiText('All'), icon: <ProjectEmblemIcon emblem="all" size={14} /> },
         ...projectOptions(projects),
       ]}
     />
@@ -480,8 +795,13 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   const shipProjectForFilter = activeProject !== 'all' ? projectMap.get(activeProject) : undefined;
   const shipMenu = shipProjectForFilter && shipProjectForFilter.shipCommands.length > 0 && (
     <Menu.Root>
-      <Menu.Trigger className="btn btn-sm ship-menu-trigger">
-        <RodeoIcon name="ship" size={14} /> Ship {shipProjectForFilter.name}
+      <Menu.Trigger
+        className="btn btn-sm ship-menu-trigger"
+        aria-label={`${uiText('Ship')} ${shipProjectForFilter.name}`}
+        title={`${uiText('Ship')} ${shipProjectForFilter.name}`}
+      >
+        {/* Icon only: the project filter beside it names the project, and the rail is narrow. */}
+        <RodeoIcon name="ship" size={14} />
         <ChevronDown size={13} />
       </Menu.Trigger>
       <Menu.Portal>
@@ -502,15 +822,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   // The inbox is a global view. Project filters apply only on per-project pages.
   const filteredInbox = inbox;
 
-  const filteredRoutines = useMemo(
-    () =>
-      routines.filter(
-        (r) =>
-          matchesActiveProject(r.projectId) &&
-          (routineFilter === 'all' || r.triggerKind === routineFilter)
-      ),
-    [routines, matchesActiveProject, routineFilter]
-  );
+  const openRoutine = routineFor(routines, expandedRoutineId);
 
   const filteredRuns = useMemo(() => {
     return runs.filter((r) => {
@@ -519,12 +831,15 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       if (runOriginFilter === 'discovered' && r.origin !== 'discovered_cli') return false;
       if (studioSearch.trim()) {
         const q = studioSearch.toLowerCase();
-        const hay = `${r.title} ${r.originLabel} ${r.branchName || ''} ${r.outcomeSummary}`.toLowerCase();
+        const hay = `${r.title} ${r.originLabel} ${r.branchName || ''} ${r.outcomeSummary} ${ticketSearchText(r.ticket)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [runs, matchesActiveProject, runOriginFilter, studioSearch]);
+
+  // Reorder just the sidebar, leaving the selected transcript and fallback run alone.
+  const sidebarRows = useMemo(() => sidebarRunRows(filteredRuns, liveProgressMap), [filteredRuns, liveProgressMap]);
 
   // The snapshot only carries the most recent runs; say so when the unfiltered list is truncated.
   const runsTotal = snapshot?.runsTotal ?? runs.length;
@@ -534,7 +849,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       ? `${filteredRuns.length} of ${runsTotal}`
       : String(filteredRuns.length);
 
-  const activeRunRecord = useMemo(() => {
+  const activeRunRecord = useMemo<RunRecord | undefined>(() => {
     const matched =
       runs.find((r) => r.id === activeRunId || r.sessionId === activeRunId) ||
       activeDetail?.run;
@@ -543,6 +858,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       const s = activeDetail.solo;
       return {
         id: s.id,
+        ticket: s.ticket,
         projectId: '',
         sessionId: s.id,
         sessionKind: 'solo' as const,
@@ -588,7 +904,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       }
       if (id !== activeRunId) {
         setFullHistory('');
-        detailRequest.current++;
+        detailRequest.cancel();
         setActiveDetail(null);
         setDetailError(false);
       }
@@ -603,7 +919,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       setTranscriptHighlight(highlight);
       setView('runs');
     },
-    [activeRunId, view, transcriptHighlight, showTools, loadRunDetail, openPipeline, snapshot?.runs]
+    [activeRunId, view, transcriptHighlight, showTools, loadRunDetail, detailRequest, openPipeline, snapshot?.runs]
   );
   const openRunRef = useRef(openRunInStudio);
   openRunRef.current = openRunInStudio;
@@ -673,11 +989,11 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     }
   };
 
-  // Fill the inbox composer with a task for a GitLab or Jira item, in the matching project when one exists.
+  // Fill the inbox composer in the matching project when one exists.
   const askAboutWorkItem = (item: WorkItem) => {
-    const project = projects.find((p) => p.name === item.project || p.repos.some((repo) => repo.split('/').pop() === item.project));
+    const project = projectForWorkItem(item, projects);
     if (project) setQlProjectId(project.id);
-    setQlInput(workItemPrompt(item));
+    qlDraft.edit({ text: workItemPrompt(item), issue: item.kind === 'issue' ? item : undefined });
     setView('inbox');
     requestAnimationFrame(() => document.getElementById('launch-task')?.focus());
   };
@@ -698,36 +1014,51 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
   }, []);
-  const qlImages = usePastedAttachments(launching, pushToast);
+  const qlAttachments = messageAttachments(qlDraft, pushToast);
 
+  const acpReason = isAcp(qlProvider)
+    ? acpUnavailable(snapshot?.acpAgents?.find(a => a.id === qlProvider), qlAttachments.imageAttached)
+    : undefined;
+
+  const launchText = qlMentions.hasRequest || !qlAttachments.textAttached ? qlInput.trim() : `${qlInput.trim()} Use the pasted text below.`.trim();
+  const recall = useRecall(qlProjectId, launchText, view === 'inbox', launching, () => {
+    changeProject(qlProjectId);
+    setView('memory');
+  });
   const handleQuickLaunch = async () => {
-    const text = qlMentions.hasRequest ? qlInput.trim() : `${qlInput.trim()} Use the pasted text below.`.trim();
-    if (!(qlMentions.hasRequest || qlImages.textAttached) || qlMentions.unresolved || launching) return;
-    setLaunching(true);
+    if (dictating || !(qlMentions.hasRequest || qlAttachments.textAttached) || qlMentions.unresolved || acpReason || launching) return;
     try {
       const targetProjId = qlProjectId || (activeProject !== 'all' ? activeProject : projects[0]?.id);
-      const res = await api.launchRun({
+      const res = await qlDraft.submit(async () => api.launchRun({
         projectId: targetProjId,
+        memories: await recall.selection(),
+        githubIssueId: qlIssue?.source === 'github' ? qlIssue.id : undefined,
+        ticketId: qlIssue?.source === 'jira' ? qlIssue.id : undefined,
         provider: qlProvider,
-        mode: 'auto',
-        instruction: text,
+        mode: qlMode,
+        instruction: launchText,
         mentions: qlMentions.selected.length
           ? qlMentions.selected.map(({kind, id, token}) => ({kind, id, token}))
           : undefined,
-        images: await qlImages.encode(),
-        texts: qlImages.texts(),
+        images: await qlAttachments.encode(),
+        texts: qlAttachments.texts(),
         useWorktree: qlWorktree,
         gateMode: qlGate,
-        settings: qlOptions.model || qlOptions.effort ? qlOptions : undefined,
-      });
-      setQlInput('');
-      qlImages.clear();
-      await refreshSnapshot();
+        settings: !isAcp(qlProvider) && (qlOptions.model || qlOptions.effort) ? qlOptions : undefined,
+      }));
+      if (!res) return;
+      recall.reset();
+      // A read started before dispatch can omit the new task. Open from the
+      // receipt and reconcile with a fresh snapshot in the background.
+      snapshotRequest.cancel();
+      setSnapshot(current => current && withLaunch(current, res));
       if (res.targetKind === 'pipeline') {
         openPipeline(res.pipeline?.id || res.targetId);
       } else {
         openRunInStudio(res.run?.id || res.targetId, 'transcript');
+        if (res.solo) setActiveDetail({ kind: 'solo', solo: res.solo, run: res.run });
       }
+      void refreshSnapshot();
       pushToast(
         res.targetKind === 'pipeline'
           ? 'Rodeo proposed a Pipeline — review stages & approve the gate to launch'
@@ -735,15 +1066,17 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       );
     } catch (err: any) {
       pushToast(`Launch failed: ${err.message}`);
-    } finally {
-      setLaunching(false);
     }
   };
 
   // ---- INBOX RESOLUTION ----
   const handleInboxPrimary = async (item: InboxItem) => {
-    const proj = projectMap.get(item.projectId) || projects[0];
-    if (item.primaryAction === 'ship_commit_push' && proj) {
+    if (item.primaryAction === 'ship_commit_push') {
+      const proj = projectMap.get(item.projectId);
+      if (!proj) {
+        pushToast('The project for this run is unavailable.');
+        return;
+      }
       const gitCmd =
         proj.shipCommands.find((c) => c.kind === 'git_commit_push') || proj.shipCommands[0];
       if (gitCmd) {
@@ -758,6 +1091,10 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
       if (res.resumedSessionId) openRunInStudio(res.resumedSessionId);
       return;
     }
+    if (item.primaryAction === 'open_goal' && item.goalId) {
+      openGoal(item.goalId);
+      return;
+    }
     if (item.primaryAction === 'spawn_fix_run') {
       const res = await api.resolveInboxItem(item.id, 'spawn_fix');
       await refreshSnapshot();
@@ -769,24 +1106,70 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     await refreshSnapshot();
   };
 
+  const ptyMode = isAcp(activeRunRecord?.provider) ? 'zsh' : selectedTerminal;
+  const setup = activeDetail?.solo.worktreeSetup;
+  const setupBlocked = setup && setup.status !== 'ready';
   const workspacePath =
-    (activeDetail?.kind === 'pipeline'
-      ? activeDetail.pipeline.promotedWorktreePath || activeDetail.pipeline.repoPath
-      : activeDetail?.solo.worktreePath ||
-          activeDetail?.solo.telemetry?.projectRootCwd ||
-          activeDetail?.solo.cwd) ||
+    activeDetail?.solo.worktreePath ||
+    activeDetail?.solo.telemetry?.projectRootCwd ||
+    activeDetail?.solo.cwd ||
     activeRunRecord?.worktreePath ||
     activeRunRecord?.repoPath;
-  const workspaceBranch =
-    activeRunRecord?.branchName ||
-    (activeDetail?.kind === 'pipeline'
-      ? activeDetail.pipeline.promotedBranchName || activeDetail.pipeline.baseBranch
-      : activeDetail?.solo.branchName);
+  const shellPath = activeRunRecord?.worktreePath || activeRunRecord?.repoPath || '';
+  const workspaceBranch = activeRunRecord?.branchName || activeDetail?.solo.branchName;
 
-  const activeSessionTargetId =
-    activeDetail?.kind === 'pipeline'
-      ? activeDetail.pipeline.id
-      : activeDetail?.solo.id || '';
+  const activeSessionTargetId = activeDetail?.solo.id || '';
+  // The URL can name a run or its underlying session. While detail loads,
+  // only trust a matching record, never the first filtered run as a fallback.
+  const soloComposerId = activeSessionTargetId ||
+    (activeRunRecord?.id === activeRunId || activeRunRecord?.sessionId === activeRunId
+      ? activeRunRecord.sessionId || activeRunId
+      : '');
+  const showSoloComposer = activeRunRecord?.sessionKind === 'solo' && !!soloComposerId;
+  useEffect(() => {
+    function focusComposer(e: KeyboardEvent) {
+      if (
+        document.querySelector('dialog[open], [aria-modal=true], .modal-backdrop, [role=menu], [role=listbox]') ||
+        (e.target instanceof Element && e.target.closest('.xterm'))
+      )
+        return;
+      const targetEl = e.target instanceof HTMLElement ? e.target : null;
+      const editable = !!targetEl?.closest('input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="combobox"]');
+      const kind = matchComposerFocusShortcut(e, editable);
+      if (!kind) return;
+      const focusField = (el: HTMLElement | null) => {
+        if (!el) return false;
+        el.focus();
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          const len = el.value.length;
+          try { el.setSelectionRange(len, len); } catch { /* ignore */ }
+        }
+        return true;
+      };
+      if (view === 'runs' && showSoloComposer) {
+        if (studioTab !== 'transcript') {
+          if (kind !== 'modifier') return;
+          e.preventDefault();
+          setStudioTab('transcript');
+          requestAnimationFrame(() => focusField(document.getElementById('run-follow-up')));
+          return;
+        }
+        const input = document.getElementById('run-follow-up');
+        if (input && document.activeElement !== input) {
+          e.preventDefault();
+          focusField(input);
+        }
+        return;
+      }
+      const existing = document.getElementById('run-follow-up') ?? document.getElementById('launch-task');
+      if (existing && document.activeElement !== existing) {
+        e.preventDefault();
+        focusField(existing);
+      }
+    }
+    window.addEventListener('keydown', focusComposer);
+    return () => window.removeEventListener('keydown', focusComposer);
+  }, [view, showSoloComposer, studioTab]);
   const soloProvider = activeDetail?.kind === 'solo' ? activeDetail.solo.provider : undefined;
   const phaseFor = (run: RunRecord, progress = liveProgressMap[run.sessionId || run.id]) =>
     runActivity(run, progress);
@@ -798,27 +1181,21 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
   ).length;
   const liveProgress = activeSessionTargetId ? liveProgressMap[activeSessionTargetId] : undefined;
   const mergeRequestNumber = /\/merge_requests\/(\d+)/.exec(activeRunRecord?.prUrl ?? '')?.[1];
+  const pullRequestNumber = /\/pull\/(\d+)/.exec(activeRunRecord?.prUrl ?? '')?.[1];
+  const reviewSource = activeRunRecord && snapshot?.workQueue?.items.find(item =>
+    item.reviewRuns?.some(run => run.runId === activeRunRecord.id))?.source;
   const activePhase = activeRunRecord ? phaseFor(activeRunRecord, liveProgress) : '';
 
-  // Reconcile on return from a sleeping tab and during quiet, long-running commands.
+  const liveState = activeDetail?.kind === 'solo' && activeDetail.solo.telemetry?.liveState;
+  const watchRun = !!activePhase || liveState === 'rodeo_pty' || liveState === 'external_cli';
+  // Reconcile during quiet external CLI sessions or when WebSocket connectivity is degraded.
   useEffect(() => {
     if (view !== 'runs' || !activeRunId) return;
-    function sync() {
-      if (document.hidden) return;
-      void refreshSnapshot();
-      void loadRunDetail(activeRunId, transcriptHighlight);
-    }
     const timer = window.setInterval(() => {
-      if (activePhase || !wsHub.connected) sync();
+      if (!document.hidden && (!wsHub.connected || liveState === 'external_cli')) syncWorkspace();
     }, 12000);
-    window.addEventListener('focus', sync);
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      window.clearInterval(timer);
-      window.removeEventListener('focus', sync);
-      document.removeEventListener('visibilitychange', sync);
-    };
-  }, [view, activeRunId, !!activePhase, refreshSnapshot, loadRunDetail, transcriptHighlight]);
+    return () => window.clearInterval(timer);
+  }, [view, activeRunId, liveState]);
 
   const transcriptRows =
     activeDetail?.kind === 'solo'
@@ -848,62 +1225,93 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
     }
   }, [activeSessionTargetId, transcriptHighlight, studioTab, stepExpandMode]);
 
+  // Deep links and transcript search can open records outside the dashboard window.
+  // Keep their labels in memory without retaining transcripts or pipeline stages.
+  const [olderItems, setOlderItems] = useState<WorkspaceDestination[]>([]);
+  const rememberOlder = useCallback((item: WorkspaceDestination) => {
+    setOlderItems(items => [item, ...items.filter(other => other.id !== item.id || other.view !== item.view)].slice(0, recentLimit));
+  }, []);
+  const rememberPipeline = useCallback((pipeline: Pipeline) => {
+    rememberOlder({
+      view: 'pipelines', id: pipeline.id, title: pipeline.title, icon: 'pipeline',
+      project: pipeline.projectId, detail: uiText('Pipeline'),
+    });
+  }, [rememberOlder]);
+  useEffect(() => {
+    if (view !== 'runs' || activeDetail?.kind !== 'solo' || !snapshot) return;
+    const { solo, run } = activeDetail;
+    if (solo.isInternalSubrun || (solo.id !== activeRunId && run?.id !== activeRunId)) return;
+    if (snapshot.solos.some(s => s.id === solo.id) || runs.some(r => r.sessionId === solo.id || r.id === solo.id)) return;
+    rememberOlder({
+      view: 'runs', id: run?.id ?? solo.id, sessionKey: solo.id, icon: 'run',
+      title: run?.title ?? solo.title, provider: run?.provider ?? solo.provider,
+      project: run?.projectId, detail: uiText('Run'),
+    });
+  }, [view, activeRunId, activeDetail, snapshot, runs, rememberOlder]);
+
+  const currentItemId = view === 'runs' ? soloComposerId
+    : view === 'pipelines' ? activePipelineId
+    : view === 'goals' ? goalId
+    : view === 'routines' ? openRoutine?.id
+    : card?.collection === view ? card.id
+    : undefined;
+
   return (
-    <div className="app-v2">
+    <div className="app-v2" onDragOver={preventFileNavigation} onDrop={preventFileNavigation}>
       {/* FULL-HEIGHT LEFT SIDEBAR */}
-      <aside className="sidebar-v2">
+      <aside id="workspace-sidebar" className={`sidebar-v2 ${sidebarCollapsed ? 'sidebar-rail' : ''}`}>
         <div className="brand-v2">
-          {desktop ? (
-            <div className="brand-left" aria-label="Rodeo">
+          {isDesktopApp() && !device ? (
+            <div className="brand-left">
               <RodeoIcon name="rodeoMark" size={24} />
+              <span>Rodeo</span>
             </div>
           ) : (
             <a
               href={device ? 'https://rdo.run/dashboard' : '/'}
               target={device ? '_top' : undefined}
               className="brand-left brand-home-link"
-              title={device ? 'Back to Devices' : 'Back to Rodeo Home'}
+              title={device ? uiText('Back to Devices') : uiText('Back to Rodeo Home')}
               onClick={(e) => {
                 if (device || !shouldInterceptNavigation(e)) return;
                 e.preventDefault();
                 navigateSpa('/');
               }}
             >
-              <RodeoIcon name="rodeoMark" size={30} />
+              <RodeoIcon name="rodeoMark" size={24} />
               <span>Rodeo</span>
             </a>
           )}
-          <ThemeSwitcher />
         </div>
 
         <div className="sidebar-scroll">
-          <div className="nav-group-label">Workspace</div>
+          <div className="nav-group-label">{uiText('Workspace')}</div>
           {(
             [
-              ['inbox', 'inbox', 'Inbox', inbox.length, inbox.length > 0],
-              ...(hasGoals ? [['goals', 'goal', 'Goals', goals.length, false] as const] : []),
-              ['pipelines', 'branch', 'Pipelines', pipelines.length, pipelinesAtGateCount > 0],
-              ['routines', 'routine', 'Routines', routines.length, false],
-              ['runs', 'run', 'Runs', runsTotal, false],
+              ['inbox', 'inbox', uiText('Inbox'), inbox.length + unreadBriefings, inbox.length > 0],
+              ...(hasGoals ? [['goals', 'goal', uiText('Goals'), goals.length, false] as const] : []),
+              ['pipelines', 'pipeline', uiText('Pipelines'), pipelines.length, pipelinesAtGateCount > 0],
+              ['routines', 'routine', uiText('Routines'), routines.length, false],
+              ['runs', 'run', uiText('Runs'), runsTotal, false],
             ] as const
           ).map(([id, ico, label, count, urgent]) => (
             <Fragment key={id}>
             <button
-              className={`nav-item ${view === id || (id==='goals' && inGoalDetail) ? 'active' : ''}`}
-              aria-current={view === id ? 'page' : undefined}
+              className={`nav-item ${navView === id ? 'active' : ''}`}
+              aria-current={navView === id ? 'page' : undefined}
               aria-keyshortcuts={id === 'inbox' ? 'Meta+P Control+P' : undefined}
-              title={id === 'inbox' ? `Inbox (${shortcutKey('P')})` : undefined}
-              onClick={() => id==='goals'?openGoal():setView(id)}
+              title={id === 'inbox' ? `${railTitle(label, count) ?? 'Inbox'} (${shortcutKey('P')})` : railTitle(label, count)}
+              onClick={() => id === 'goals' ? openGoal() : setView(id)}
             >
               <span className="nav-left">
                 <RodeoIcon name={ico} size={16} className="nav-icon" />
                 <span>{label}</span>
-                {id === 'goals' && goalsSignal && view !== 'goals' && !inGoalDetail && <WorkMark signal={goalsSignal} />}
+                {id === 'goals' && goalsSignal && view !== 'goals' && <WorkMark signal={goalsSignal} />}
                 {id === 'pipelines' && view !== 'pipelines' && hasActivePipeline && (
-                  <span className="run-activity" role="img" aria-label="Pipeline in progress"><RunWave /></span>
+                  <span className="run-activity" role="img" aria-label={uiText('Pipeline in progress')}><RunWave /></span>
                 )}
                 {id === 'runs' && view !== 'runs' && hasActiveRun && (
-                  <span className="run-activity" role="img" aria-label="Run in progress"><RunWave /></span>
+                  <span className="run-activity" role="img" aria-label={uiText('Run in progress')}><RunWave /></span>
                 )}
               </span>
               {(count > 0 || id === 'inbox') && (
@@ -915,43 +1323,30 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                 </span>
               )}
             </button>
-            {id==='goals' && goalViews && snapshot && (view==='goals'||inGoalDetail) &&
-              <goalViews.Tree snapshot={snapshot} project={activeProject} goalId={inGoalDetail?parentGoal:goalId} resultAction={view==='results'?problemId?.split('/')[0]:undefined}
-                selected={view==='problems'?problemId?.split('/')[0]:undefined} openProblem={openProblem} openGoal={openGoal}/>}
+            {id === 'goals' && goalViews && snapshot && view === 'goals' && !sidebarCollapsed && (
+              <ErrorBoundary resetKey={`${view}:${goalId ?? ''}`} fallback={null}>
+                <Suspense fallback={null}>
+                  <goalViews.Tree snapshot={snapshot} project={activeProject} goalId={goalId} openGoal={openGoal} />
+                </Suspense>
+              </ErrorBoundary>
+            )}
             </Fragment>
           ))}
 
-          {snapshot?.workQueue?.enabled.map((source) => {
-            const count = snapshot.workQueue!.items.filter((item) => item.source === source && !item.dismissed).length;
-            return (
-              <button
-                key={source}
-                className={`nav-item ${view === source ? 'active' : ''}`}
-                aria-current={view === source ? 'page' : undefined}
-                onClick={() => setView(source)}
-              >
-                <span className="nav-left">
-                  <RodeoIcon name={source === 'gitlab' ? 'branch' : 'check'} size={16} className="nav-icon" />
-                  <span>{source === 'gitlab' ? 'Merge Requests' : 'Jira'}</span>
-                </span>
-                {count > 0 && (
-                  <span className={`nav-count ${snapshot.workQueue!.errors[source] ? 'urgent' : ''}`}>{count}</span>
-                )}
-              </button>
-            );
-          })}
+          <AppsNav entries={workEntries} active={activeWorkPage} rail={sidebarCollapsed} onSelect={setView} />
 
-          <div className="nav-group-label">Telemetry & Setup</div>
+          <div className="nav-group-label">{uiText('Telemetry & Setup')}</div>
           {(
             [
-              ['checks', 'check', 'Saved Checks', savedChecks.length],
-              ['projects', 'project', 'Projects & Rules', projects.length],
+              ['memory', 'rules', 'Memory', 0],
+              ['projects', 'project', uiText('Projects & Rules'), projects.length],
             ] as const
           ).map(([id, ico, label, count]) => (
             <button
               key={id}
               className={`nav-item ${view === id ? 'active' : ''}`}
               aria-current={view === id ? 'page' : undefined}
+              title={railTitle(label, count)}
               onClick={() => setView(id)}
             >
               <span className="nav-left">
@@ -964,19 +1359,14 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
           <nav className="system-nav" aria-labelledby="system-label">
             <div id="system-label" className="nav-left">
               <RodeoIcon name="audit" size={16} className="nav-icon" />
-              System
-            </div>
+              {uiText('System')}</div>
             <div id="system-pages">
-              {([
-                ['system', 'Overview', <Gauge size={15} className="nav-icon" />],
-                ['usage', 'Usage', <ChartColumn size={15} className="nav-icon" />],
-                ['upgrades', 'Upgrades', <RodeoIcon name="spark" size={15} className="nav-icon" />],
-                ['logs', 'Logs', <RodeoIcon name="terminal" size={15} className="nav-icon" />],
-              ] as const).map(([id, label, icon]) => (
+              {SYSTEM_PAGES.map(([id, label, icon]) => (
                 <button
                   key={id}
                   className={`nav-item ${view === id ? 'active' : ''}`}
                   aria-current={view === id ? 'page' : undefined}
+                  title={railTitle(uiText(label))}
                   onClick={() => {
                     if (!inSystem) {
                       setUpgradePrompt('');
@@ -985,7 +1375,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                     setView(id);
                   }}
                 >
-                  <span className="nav-left">{icon}{label}</span>
+                  <span className="nav-left">{icon}<span>{uiText(label)}</span></span>
                   {id === 'upgrades' && snapshot?.systemVersion && (
                     <span className="nav-count">v{snapshot.systemVersion}</span>
                   )}
@@ -993,26 +1383,34 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
               ))}
             </div>
           </nav>
-
-          <div className="sidebar-footer">
-            <div className="daemon-row">
-              <span className="live-dot" />
-              <span>{device ? 'Remote daemon' : 'Local daemon active'}</span>
-              <span className="version-chip" title={`Rodeo v${appVersion} · Built ${import.meta.env.VITE_BUILD_UTC}`}>v{appVersion}</span>
-            </div>
-            <a href={`https://github.com/lsgrep/rodeo/tree/${sourceRef}`} target="_blank" rel="noreferrer">
-              Source code · AGPL-3.0
-            </a>
-          </div>
         </div>
+        <SidebarBuild rail={sidebarCollapsed} />
       </aside>
 
       {/* ROW 1: TOPBAR */}
       <header className="topbar-v2">
+        <Button
+          variant="ghost"
+          size="icon-lg"
+          className="sidebar-toggle"
+          aria-controls="workspace-sidebar"
+          aria-expanded={!sidebarCollapsed}
+          aria-label={sidebarLabel}
+          title={sidebarLabel}
+          onClick={toggleSidebar}
+        >
+          {sidebarCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+        </Button>
         {snapshot && (
           <WorkspaceSearch
             snapshot={snapshot}
+            olderItems={olderItems}
+            currentKey={currentItemId ? view + ':' + currentItemId : undefined}
             jump={({ view: page, id, project, highlight }) => {
+              const targetCard = id && (page === 'projects' || page === 'routines')
+                ? cardRoute('#' + page + '/' + encodeURIComponent(id))
+                : undefined;
+              setCard(targetCard);
               if (page === 'pipelines') {
                 if (activeProject !== 'all' && project && project !== activeProject) {
                   setActiveProject('all');
@@ -1031,14 +1429,17 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                 return;
               }
               if (project) setActiveProject(project);
-              if (page === 'problems' || page === 'results') setProblemId(id);
               if (page === 'goals') setGoalPath(id);
-              if (page === 'routines') setRoutineFilter('all');
+              if (page === 'routines') {
+                setRoutineFilter('all');
+                setExpandedRoutineId(id ?? null);
+              }
               if (!inSystem && !id) {
                 setUpgradePrompt('');
                 setUpgradeScope(undefined);
               }
               setView(page);
+              if (targetCard) return;
               requestAnimationFrame(() => {
                 const target =
                   page === 'inbox'
@@ -1052,23 +1453,30 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             }}
           />
         )}
-        <MachineStatus device={device} />
+        <MachineStatus device={device} platform={snapshot?.machinePlatform} />
+        <WorkspaceAppearance><ReadySoundMenu /></WorkspaceAppearance>
       </header>
 
       {/* ROW 3: MAIN CONTENT */}
-      <main tabIndex={-1} className={inSystem ? 'main-v2 system-main' : 'main-v2'} key={inSystem ? 'system' : view} ref={mainRef}>
+      <main tabIndex={-1} className={inSystem ? 'main-v2 system-main' : 'main-v2'} key={inSystem ? 'system' : activeWorkPage ?? navView} ref={mainRef}>
         {!snapshot ? (
           <div className="workspace-loading" role="status">
             {snapshotFailed ? (
               <>
-                Could not load your workspace.
-                <Button variant="outline" onClick={() => void refreshSnapshot()}>Retry</Button>
+                {uiText('Could not load your workspace.')}<Button variant="outline" onClick={() => void refreshSnapshot()}>{uiText('Retry')}</Button>
               </>
-            ) : <LoadingScene>Loading workspace…</LoadingScene>}
+            ) : <LoadingScene>{uiText('Loading workspace…')}</LoadingScene>}
           </div>
-        ) : <>
-        {view === 'usage' && <TokenUsage />}
+        ) : <ErrorBoundary resetKey={`${view}:${activeProject}:${goalId ?? ''}`}>
+          <Suspense fallback={<div className="workspace-loading" role="status"><LoadingScene>{uiText('Loading workspace…')}</LoadingScene></div>}>
+        {view === 'memory' && (selectedProject ?
+          <MemoryLibrary key={selectedProject.id} project={selectedProject} projects={projects} onProject={changeProject}/>
+          : <p className="view-container">Add a project to use Memory.</p>)}
         {view === 'logs' && <SystemLogs projects={snapshot.projects}/>}
+        {view === 'usage' && <TokenUsage />}
+        {view === 'integrations' && (
+          <IntegrationSettings queue={snapshot.workQueue} refreshSnapshot={refreshSnapshot} />
+        )}
         {view === 'system' && (
           <SystemOverview snapshot={snapshot} refreshSnapshot={refreshSnapshot} pushToast={pushToast}
             navigate={(to) => {
@@ -1094,38 +1502,42 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
           />
           </div>
         )}
-        {goalViews && (view === 'goals' || view === 'problems' || view === 'results') && (
+        {goalViews && view === 'goals' && (
           <goalViews.Page
-            view={view} snapshot={snapshot} project={activeProject} goalId={goalId} problemId={problemId}
+            snapshot={snapshot} project={activeProject} goalId={goalId}
             engineRun={engineRun} runView={runView} goalSection={goalSection}
             onGoalSection={section => setGoalPath(section ? goalId + '/' + section : goalId)}
-            openProblem={openProblem} openGoal={openGoal} refresh={refreshSnapshot}
+            openGoal={openGoal} refresh={refreshSnapshot}
             projectFilter={projectFilter} createGoal={() => setEditor({ kind: 'goal' })}
             editGoal={id => openUpgrades({ kind: 'goal', id })} openRun={openRunInStudio} progress={liveProgressMap}
           />
         )}
         {/* ==================== VIEW 1: INBOX & COMMAND COMPOSER ==================== */}
-        {view === 'inbox' && (
-          <div className="view-container inbox-home">
-            <div className="inbox-hero">
-              {/* INBOX */}
-              <div className="section-bar inbox-head">
-                <div className="section-title">
-                  <RodeoIcon name="inbox" size={16} style={{ color: 'var(--accent-bright)' }} />
-                  <span>Waiting on You ({filteredInbox.length})</span>
-                </div>
-                <span className="section-hint">
-                  Verified CI patches, plan gates, Goal scorecards & check anomalies
-                </span>
-              </div>
-
+        {inboxTab && (
+          <div className={`view-container ${inboxTab === 'inbox' ? 'inbox-home' : 'briefings'}`}>
+            <header className="inbox-head">
+              <h1>{uiText('Inbox')}</h1>
+              <Segments<'inbox' | 'briefings' | 'briefings/archive'>
+                label={uiText('Inbox')} value={inboxTab} onChange={setView}
+                options={[
+                  { value: 'inbox', label: `${uiText('Actions')} (${filteredInbox.length})` },
+                  { value: 'briefings', label: `${uiText('Briefings')} (${unreadBriefings})` },
+                  { value: 'briefings/archive', label: uiText('Archive') },
+                ]}
+              />
+            </header>
+            {inboxTab !== 'inbox' ? (
+              <Briefings key={inboxTab} archived={inboxTab === 'briefings/archive'}
+                items={briefings} refresh={refreshSnapshot} openRun={openRunInStudio}
+                openRoutines={() => setView('routines')} openBriefings={() => setView('briefings')} />
+            ) : <>
+            <FileDropZone className="inbox-hero" drafts={drafts} draftKey="inbox" notify={pushToast}>
               <div className="inbox-stack inbox-scroll">
                 {filteredInbox.length === 0 ? (
                   <div className="inbox-clear">
                     <RodeoIcon name="checkCircle" size={15} />
                     <span>
-                      Your inbox is clear. CI alerts, scheduled runs and approval requests will appear here.
-                    </span>
+                      {uiText('No pending actions. Approvals and run alerts will appear here.')}</span>
                   </div>
                 ) : (
                   filteredInbox.map((item) => {
@@ -1139,7 +1551,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                             ? { cls: 'tile-goal', ico: 'goal' as IconName }
                             : { cls: 'tile-check', ico: 'check' as IconName };
                     return (
-                      <div className="inbox-item" key={item.id}>
+                      <div className="inbox-item" tabIndex={-1} id={'inbox-' + item.id} key={item.id}>
                         <div className="inbox-left">
                           <div className={`inbox-icon-tile ${tile.cls}`}>
                             <RodeoIcon name={tile.ico} size={18} />
@@ -1169,7 +1581,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         <div className="inbox-actions">
                           <Button
                             size="sm" variant={item.primaryAction === 'ship_commit_push' ? 'ship' : 'success'}
-                            onClick={() => void handleInboxPrimary(item)}
+                            onClick={() => void handleInboxPrimary(item).catch(err => pushToast(err.message))}
                           >
                             <RodeoIcon
                               name={
@@ -1186,18 +1598,31 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                                 openRunInStudio((item.runId || item.sessionId)!, 'transcript')
                               }
                             >
-                              Inspect
-                            </Button>
+                              {uiText('Inspect')}</Button>
+                          )}
+                          {item.kind === 'routine_failed' && item.routineId && (
+                            <Button
+                              variant="outline" size="sm"
+                              onClick={() => { location.hash = referenceHref({ kind: 'routine', id: item.routineId })!; }}
+                            >
+                              {uiText('Inspect')}</Button>
+                          )}
+                          {item.goalId && item.primaryAction !== 'open_goal' && !item.runId && !item.sessionId && (
+                            <Button
+                              variant="outline" size="sm"
+                              onClick={() => openGoal(item.goalId)}
+                            >
+                              {uiText('Open Goal')}</Button>
                           )}
                           <Button
                             variant="ghost" size="sm"
-                            title="Dismiss"
+                            title={item.categoryLabel === 'ACP permission' ? uiText('Deny') : uiText('Dismiss')}
                             onClick={async () => {
                               await api.resolveInboxItem(item.id, 'dismiss');
                               await refreshSnapshot();
                             }}
                           >
-                            <RodeoIcon name="close" size={14} />
+                            {item.categoryLabel === 'ACP permission' ? uiText('Deny') : <RodeoIcon name="close" size={14} />}
                           </Button>
                         </div>
                       </div>
@@ -1210,27 +1635,17 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                 <button type="button" className="inbox-suggestion-hint" onClick={() => setView('projects')}>
                   <RodeoIcon name="project" size={14} />
                   <span>
-                    {snapshot.projectSuggestions.length} repositories from your past sessions have no project yet
-                  </span>
-                  <span className="inbox-suggestion-link">Review <RodeoIcon name="arrowRight" size={12} /></span>
+                    {snapshot.projectSuggestions.length} {uiText('repositories from your past sessions have no project yet')}</span>
+                  <span className="inbox-suggestion-link">{uiText('Review')} <RodeoIcon name="arrowRight" size={12} /></span>
                 </button>
               )}
-              {snapshot.workQueue?.enabled.map((source) => {
-                const items = snapshot.workQueue!.items.filter((item) => item.source === source && !item.dismissed);
-                const review = items.filter((item) => item.kind === 'review').length;
-                return (
-                  <button type="button" key={source} className="inbox-suggestion-hint" onClick={() => setView(source)}>
-                    <RodeoIcon name={source === 'gitlab' ? 'branch' : 'check'} size={14} />
-                    <span>
-                      {source === 'gitlab'
-                        ? `${review} merge ${review === 1 ? 'request waits' : 'requests wait'} for your review · ${items.length - review} assigned to you`
-                        : `${items.length} open Jira ${items.length === 1 ? 'issue' : 'issues'}`}
-                      {snapshot.workQueue!.errors[source] && ' · last refresh failed'}
-                    </span>
-                    <span className="inbox-suggestion-link">Open <RodeoIcon name="arrowRight" size={12} /></span>
-                  </button>
-                );
-              })}
+              {workEntries.map(({ id, target, summary, failed }) => (
+                <button type="button" key={id} className="inbox-suggestion-hint" onClick={() => setView(target)}>
+                  <RodeoIcon name={workApps[id].icon} size={14} />
+                  <span>{summary}{failed && (' ' + uiText('· last refresh failed'))}</span>
+                  <span className="inbox-suggestion-link">{uiText('Open')} <RodeoIcon name="arrowRight" size={12} /></span>
+                </button>
+              ))}
               <div className="composer-shell">
                 <UpgradeMentions
                   inputId="launch-task"
@@ -1239,17 +1654,30 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                   value={qlInput}
                   disabled={launching}
                   placeholder={
-                    qlImages.attached
-                      ? 'Describe what to do with the attachments…'
-                      : 'Describe everything you want done — Rodeo will plan a Solo run or a multi-agent Pipeline (with an Approve Gate before launching)…'
+                    qlAttachments.attached
+                      ? uiText('Describe what to do with the attachments…')
+                      : qlMode === 'solo' || isAcp(qlProvider)
+                        ? uiText('Direct run') + '…'
+                        : uiText('Describe your task and drop files here. Rodeo will plan a Solo run or propose a Pipeline for approval…')
                   }
-                  onChange={setQlInput}
+                  onChange={value => {
+                    // Replacing the draft must not carry a GitHub write into an unrelated run.
+                    qlDraft.edit({
+                      text: value,
+                      issue: qlIssue && value.split(/\s+/).includes(qlIssue.url) ? qlIssue : undefined,
+                    });
+                  }}
                   onPreview={() => void handleQuickLaunch()}
                   composer={{
                     message: qlMentions.message,
-                    onPaste: qlImages.onPaste,
-                    accessory: (
-                      <LaunchModelMenu
+                    onPaste: qlAttachments.onPaste,
+                    accessory: (recall.control || !isAcp(qlProvider)) && (<>
+                      {recall.control}
+                      {!isAcp(qlProvider) && (qlAgent === 'claude' || qlAgent === 'codex') && <AgentLibrary projects={projects} draft={{
+                        projectId: qlProjectId || (activeProject !== 'all' ? activeProject : projects[0]?.id),
+                        instruction: launchText, worktree: qlWorktree, agent: qlAgent, selected: recall.selectedCount, review: recall.review,
+                      }} />}
+                      {!isAcp(qlProvider) && <LaunchModelMenu
                         provider={qlAgent}
                         defaults={qlDefaults}
                         models={agentModels[qlAgent] ?? []}
@@ -1260,16 +1688,48 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           setQlAgentOptions(agentOptions);
                           saveLaunchPreferences({ agentOptions });
                         }}
-                      />
-                    ),
+                      />}
+                    </>),
                   }}
                 />
                 {qlMentions.unresolved && !qlMentions.message && (
-                  <p className="section-hint" role="alert">Remove the incomplete reference and select it again with @.</p>
+                  <p className="section-hint" role="alert">{uiText('Remove the incomplete reference and select it again with @.')}</p>
                 )}
-                {qlImages.previews}
+                {acpReason && <p className="section-hint" role="alert">{acpReason}</p>}
+                {qlAttachments.previews}
+                {qlIssue && (
+                  <div className="launch-ticket">
+                    {qlIssue.source === 'github' ? (
+                      <>
+                        {githubViewer ? <GithubAvatar user={githubViewer} size={20} /> : <RodeoIcon name="github" size={14} />}
+                        <span>
+                          {uiText('When work starts, assign')} <TicketAnchor ticket={qlIssue} /> {uiText('to')} {githubViewer ? '@' + githubViewer.login : uiText('me')} {uiText('and mark it in progress on GitHub.')}</span>
+                      </>
+                    ) : (
+                      <>{uiText('Linked ticket')} <TicketAnchor ticket={qlIssue} /></>
+                    )}
+                    <Button variant="ghost" size="sm" disabled={launching} onClick={() => qlDraft.edit({ issue: undefined })}>
+                      {uiText('Unlink')}</Button>
+                  </div>
+                )}
                 <div className="composer-footer">
                   <div className="composer-controls">
+                    {!isAcp(qlProvider) && (
+                      <Picker<'auto' | 'solo'>
+                        className="compact-select"
+                        label={uiText('Planning options')}
+                        value={qlMode}
+                        disabled={launching}
+                        onChange={(next) => {
+                          setQlMode(next);
+                          saveLaunchPreferences({ mode: next, pipeline: next === 'auto' });
+                        }}
+                        options={[
+                          { value: 'auto', label: uiText('Auto'), detail: 'Solo / Pipeline' },
+                          { value: 'solo', label: 'Solo', detail: uiText('Direct run') },
+                        ]}
+                      />
+                    )}
                     <Picker
                       className="compact-select"
                       value={qlProjectId}
@@ -1277,27 +1737,28 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         setQlProjectId(next);
                         saveLaunchPreferences({ projectId: next });
                       }}
-                      label="Project"
+                      label={uiText('Project')}
                       options={projectOptions(projects)}
                     />
 
                     <Picker
                       className="compact-select"
-                      label="Quick Launch agent"
+                      label={uiText('Quick Launch agent')}
                       value={qlProvider ?? ''}
                       onChange={(next) => {
-                        const prov = (next as ProviderId) || undefined;
+                        const prov = (next as RunProvider) || undefined;
                         setQlProvider(prov);
-                        saveLaunchPreferences({ pipeline: false, provider: (prov ?? '') as ProviderId | '' });
+                        saveLaunchPreferences({ pipeline: false, provider: prov ?? '' });
                       }}
                       options={[
                         {
                           value: '',
                           label: 'Default · ' + agentNames[defaultAgent],
                           icon: agentOptions.find((agent) => agent.value === defaultAgent)?.icon,
-                          detail: 'Follows your choice in System → Overview. Rodeo still auto-plans a Pipeline when needed.',
+                          detail: uiText('Follows your choice in System → Overview. Rodeo still auto-plans a Pipeline when needed.'),
                         },
                         ...agentOptions.filter((agent) => agent.value !== defaultAgent),
+                        ...acpOptions(snapshot.acpAgents, qlAttachments.imageAttached),
                       ]}
                     />
 
@@ -1308,13 +1769,13 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         setQlGate(next as RoutineGateMode);
                         saveLaunchPreferences({ gateMode: next as RoutineGateMode });
                       }}
-                      label="Inbox review"
+                      label={uiText('Inbox review')}
                       options={gateOptions}
                     />
 
                     <Picker
                       className="compact-select"
-                      label="Workspace"
+                      label={uiText('Workspace')}
                       options={workspaceOptions}
                       value={qlWorktree ? 'worktree' : 'in-place'}
                       onChange={(v) => {
@@ -1324,41 +1785,49 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                     />
                   </div>
 
-                  <Button
-                    variant="default"
-                    size="sm"
-                    className="studio-send"
-                    aria-label="Run"
-                    busyLabel={launching && 'Analyzing…'}
-                    disabled={!(qlMentions.hasRequest || qlImages.textAttached) || qlMentions.unresolved}
-                    title="Press ⌘P or Ctrl+P anywhere to open Quick Launch. Rodeo decides Solo vs Pipeline (Pipelines always go through the Approve Gate first)."
-                    onClick={() => void handleQuickLaunch()}
-                  >
-                    <RunWord />
-                  </Button>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginLeft: 'auto' }}>
+                    <Dictation inputId="launch-task" value={qlInput} disabled={launching}
+                      busy={setDictating} notify={pushToast}
+                      edit={text => qlDraft.edit({ text, issue: qlIssue && text.split(/\s+/).includes(qlIssue.url) ? qlIssue : undefined })} />
+                    {launching && <LaunchElapsed />}
+                    <Button
+                      variant="default"
+                      size="sm"
+                      className="studio-send"
+                      aria-label={uiText('Run')}
+                      busyLabel={launching && uiText('Starting…')}
+                      disabled={dictating || !(qlMentions.hasRequest || qlAttachments.textAttached) || qlMentions.unresolved || !!acpReason}
+                      title={isAcp(qlProvider) ? uiText('Start a Solo run with this ACP agent') :
+                        qlMode === 'solo' ? uiText('Direct run') :
+                        uiText('Press ⌘P or Ctrl+P anywhere to open Quick Launch. Rodeo decides Solo vs Pipeline (Pipelines always go through the Approve Gate first).')}
+                      onClick={() => void handleQuickLaunch()}
+                    >
+                      <RunWord />
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
+            </FileDropZone>
 
             {/* RECENT RUNS & LINKED CLI SESSIONS */}
             <div className="section-bar" style={{ marginTop: 34 }}>
               <div className="section-title">
                 <RodeoIcon name="run" size={16} style={{ color: 'var(--text-secondary)' }} />
-                <span>Recent Runs & Linked CLI Sessions</span>
+                <span>{uiText('Recent Runs & Linked CLI Sessions')}</span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Segments
-                  label="Run origin"
+                  label={uiText('Run origin')}
                   value={runOriginFilter}
                   onChange={setRunOriginFilter}
                   options={[
-                    { value: 'all', label: 'All' },
-                    { value: 'rodeo', label: 'Rodeo runs' },
-                    { value: 'discovered', label: 'CLI discovered' },
+                    { value: 'all', label: uiText('All') },
+                    { value: 'rodeo', label: uiText('Rodeo runs') },
+                    { value: 'discovered', label: uiText('CLI discovered') },
                   ]}
                 />
                 <Button variant="ghost" size="sm" onClick={() => setView('runs')}>
-                  Open Studio <RodeoIcon name="arrowRight" size={13} />
+                  {uiText('Open Studio')} <RodeoIcon name="arrowRight" size={13} />
                 </Button>
               </div>
             </div>
@@ -1398,8 +1867,8 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           </>
                         )}
                         <span className="meta-dot">·</span>
-                        <span style={{ color: 'var(--text-muted)', fontSize: 11 }}>
-                          {r.originLabel}
+                        <span title={r.originLabel} style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                          {runOriginTag(r)}
                         </span>
                       </div>
                       <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -1435,242 +1904,74 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           </>
                         )}
                       </span>
+                      {r.ticket && <TicketAnchor ticket={r.ticket} />}
                       {goal ? (
                         <span className="tag-soft tag-goal">
                           <RodeoIcon name="goal" size={12} /> {goal.title}
                         </span>
-                      ) : (
-                        <span>One-off</span>
+                      ) : !r.ticket && (
+                        <span>{uiText('One-off')}</span>
                       )}
                     </div>
                   </div>
                 );
               })}
             </div>
+            </>}
           </div>
         )}
 
-        {(view === 'gitlab' || view === 'jira') && (
+        {isIntegrationId(view) && (
           <WorkItemsPage
-            key={view}
             source={view}
             queue={snapshot.workQueue}
+            projects={projects}
+            activeProject={activeProject}
+            onProjectChange={changeProject}
             mrReview={snapshot.mrReview}
             systemVersion={snapshot.systemVersion}
             ask={askAboutWorkItem}
             notify={pushToast}
-            openSettings={() => setView('system')}
+            openSettings={() => setView('integrations')}
             openRun={(runId, tab = 'transcript') => openRunInStudio(runId, tab)}
-            openUpgrade={view === 'gitlab' ? () => openUpgrades({ kind: 'mr_review', id: 'defaults' }) : undefined}
+            openUpgrade={isReviewSource(view) ? () => openUpgrades({ kind: 'mr_review', id: 'defaults' }) : undefined}
             refreshSnapshot={refreshSnapshot}
           />
         )}
 
         {/* ==================== VIEW 3: ROUTINES ==================== */}
         {view === 'routines' && (
-          <div className="view-container">
-            <div className="page-head">
-              <div>
-                <h2 className="page-title">
-                  <RodeoIcon name="routine" size={19} style={{ color: 'var(--accent-bright)' }} />
-                  <span>Routines</span>
-                </h2>
-                <p className="page-sub">
-                  Run tasks manually, on a schedule, or when a CI or health check fails.
-                </p>
-              </div>
-              <div className="page-actions">
-                {projectFilter}
-                <Button variant="default" onClick={() => setEditor({ kind: 'routine' })}>
-                  <RodeoIcon name="plus" size={14} /> New Routine
-                </Button>
-              </div>
-            </div>
-
-            <div style={{ marginBottom: 14 }}>
-              <Segments
-                label="Routine trigger"
-                value={routineFilter}
-                onChange={setRoutineFilter}
-                options={[
-                  { value: 'all', label: 'All' },
-                  { value: 'event', label: 'GitHub CI', icon: <RodeoIcon name="ci" size={13} /> },
-                  {
-                    value: 'schedule',
-                    label: 'Cron schedule',
-                    icon: <RodeoIcon name="cron" size={13} />,
-                  },
-                  {
-                    value: 'check',
-                    label: 'Health check',
-                    icon: <RodeoIcon name="check" size={13} />,
-                  },
-                  { value: 'manual', label: 'Manual', icon: <RodeoIcon name="manual" size={13} /> },
-                ]}
-              />
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-              {filteredRoutines.map((rt) => {
-                const proj = projectMap.get(rt.projectId);
-                const goal = rt.goalId ? goalMap.get(rt.goalId) : undefined;
-                const isExpanded = expandedRoutineId === rt.id;
-                const status = routineStatus(rt);
-
-                return (
-                  <div className="card" tabIndex={-1} id={'routines-' + rt.id} key={rt.id}>
-                    <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: 18,
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          className="meta-inline"
-                          style={{ marginBottom: 6, flexWrap: 'wrap' }}
-                        >
-                          <ProviderTag
-                            provider={rt.shape === 'saved_check' ? 'shell' : rt.provider}
-                          />
-                          {proj ? (
-                            <>
-                              <ProjectEmblemIcon emblem={proj.emblem} icon={proj.icon} size={13} />
-                              <span>{proj.name}</span>
-                            </>
-                          ) : (
-                            <span>All Projects</span>
-                          )}
-                          <span className="meta-dot">·</span>
-                          <RoutineTrigger
-                            routine={rt}
-                            toggle={async () => {
-                              try {
-                                await api.toggleRoutine(rt.id);
-                                await refreshSnapshot();
-                              } catch (error) {
-                                pushToast(error instanceof Error ? error.message : 'Could not change schedule.');
-                              }
-                            }}
-                          />
-                          <span className="tag-soft">{rt.shape}</span>
-                          {goal && (
-                            <span className="tag-soft tag-goal">
-                              <RodeoIcon name="goal" size={12} /> {goal.title}
-                            </span>
-                          )}
-                        </div>
-                        <div className="card-title">{rt.title}</div>
-                        <div className="card-desc">{rt.description}</div>
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--text-muted)',
-                            marginTop: 7,
-                            display: 'flex',
-                            gap: 12,
-                          }}
-                        >
-                          <span>{rt.runCount === 0 ? 'No runs yet' : `${rt.runCount} ${rt.runCount === 1 ? 'run' : 'runs'}`}</span>
-                          {status && <span style={{ color: 'var(--text-secondary)' }}>{status}</span>}
-                        </div>
-                      </div>
-
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          flexShrink: 0,
-                        }}
-                      >
-                        <Button variant="outline" size="sm" onClick={() => openUpgrades({ kind: 'routine', id: rt.id })}>
-                          Edit
-                        </Button>
-                        <Button
-                          variant="ghost" size="sm"
-                          onClick={() =>
-                            setExpandedRoutineId(isExpanded ? null : rt.id)
-                          }
-                        >
-                          {isExpanded ? 'Hide Spec' : 'Inspect Spec'}
-                        </Button>
-
-                        <ActionButton
-                          variant="default" size="sm"
-                          busyLabel="Starting…"
-                          onFailure={pushToast}
-                          action={async () => {
-                            const res = await api.invokeRoutine(rt.id);
-                            await refreshSnapshot();
-                            pushToast(`Invoked "${rt.title}"`);
-                            const nextId = res.run?.id || res.solo?.id;
-                            if (nextId) openRunInStudio(nextId);
-                          }}
-                        >
-                          <RodeoIcon name="run" size={13} /> Run Now
-                        </ActionButton>
-                      </div>
-                    </div>
-
-                    {isExpanded && (
-                      <div
-                        style={{
-                          marginTop: 12,
-                          paddingTop: 12,
-                          borderTop: '1px solid var(--border-subtle)',
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            marginBottom: 8,
-                          }}
-                        >
-                          <span
-                            className="mono"
-                            style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
-                          >
-                            Repo: {rt.targetRepo || proj?.primaryRepo} · Workspace:{' '}
-                            {rt.workspaceMode} · Gate: {rt.gateMode}
-                            {rt.triggerKind === 'event' && rt.dedupeCursor && ` · Last CI run #${rt.dedupeCursor}`}
-                          </span>
-                          <DeleteItem
-                            kind="routine"
-                            description="This routine will no longer be available for new runs."
-                            title={rt.title}
-                            remove={async () => {
-                              await api.deleteRoutine(rt.id);
-                              await refreshSnapshot();
-                              pushToast(`Deleted "${rt.title}"`);
-                            }}
-                          />
-                        </div>
-                        <pre className="diff-box" style={{ maxHeight: 280, overflowY: 'auto' }}>
-                          {rt.shape === 'saved_check' ? rt.checkCommand : rt.promptTemplate}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+          <Routines
+            routines={routines} projects={projects} goals={goals} runs={runs} inbox={inbox}
+            project={activeProject} projectFilter={projectFilter}
+            filter={routineFilter} setFilter={setRoutineFilter}
+            clearFilters={() => {
+              setRoutineFilter('all');
+              changeProject('all');
+            }}
+            open={openRoutine?.id} setOpen={setExpandedRoutineId} linked={card?.view === 'routines' ? card.id : undefined}
+            create={() => setEditor({ kind: 'routine' })}
+            edit={id => setEditor({ kind: 'routine', id })}
+            remove={removeRoutine}
+            openRun={openRunInStudio} refresh={refreshSnapshot} notify={pushToast}
+          />
         )}
 
         {/* ==================== VIEW: DEDICATED MULTI-AGENT PIPELINES ==================== */}
         {view === 'pipelines' && (
           <PipelinesPage
+            acpAgents={snapshot.acpAgents}
+            agentDefaults={snapshot.agentDefaults}
+            agentModels={agentModels}
             pipelines={pipelines}
+            workItems={snapshot.workQueue?.items}
             projects={projects}
             activeProject={activeProject}
             projectFilter={projectFilter}
             selectedId={activePipelineId}
             onSelect={setActivePipelineId}
+            onOlderPipeline={rememberPipeline}
+            onDelete={id => setOlderItems(items => items.filter(item => item.view !== 'pipelines' || item.id !== id))}
             liveProgressMap={liveProgressMap}
             defaultProvider={defaultAgent}
             refreshSnapshot={refreshSnapshot}
@@ -1684,76 +1985,100 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
         {view === 'runs' && (
           <div className="view-flush">
             <div
-              className={showRunDetails && activeRunRecord ? 'studio-layout with-details' : 'studio-layout'}
+              className={
+                'studio-layout' +
+                (showRunDetails && activeRunRecord ? ' with-details' : '') +
+                (runsListCollapsed ? ' list-collapsed' : '')
+              }
               onKeyDown={(e) => {
                 if (e.key === 'Escape' && !e.defaultPrevented) setShowRunDetails(false);
               }}
             >
-              <div className="studio-list">
+              <div className="studio-list" id="runs-list-rail" hidden={runsListCollapsed}>
                 <div className="run-search">
                   <div className="run-list-head">
-                    <h2>Runs <span>{runsCountLabel}</span></h2>
+                    <h2>{uiText('Runs')} <span>{runsCountLabel}</span></h2>
+                    {projectFilter}
                     {shipMenu}
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="runs-rail-toggle"
+                      aria-controls="runs-list-rail"
+                      aria-expanded={!runsListCollapsed}
+                      aria-label={uiText('Collapse runs list')}
+                      title={uiText('Collapse runs list')}
+                      onClick={toggleRunsList}
+                    >
+                      <PanelLeftClose size={14} />
+                    </Button>
                   </div>
-                  {projectFilter}
                   <label>
                     <RodeoIcon name="search" size={14} />
                     <Input
                       type="search"
                       value={studioSearch}
                       onChange={(e) => setStudioSearch(e.target.value)}
-                      aria-label="Filter runs and CLI sessions"
-                      placeholder="Filter runs and sessions"
+                      aria-label={uiText('Filter runs and CLI sessions')}
+                      placeholder={uiText('Filter runs and sessions')}
                     />
                   </label>
                 </div>
-                {!filteredRuns.length && <p className="transcript-empty">No matching runs</p>}
-                {filteredRuns.map((r) => {
-                  const proj = projectMap.get(r.projectId);
-                  const isSel = activeRunRecord?.id === r.id || activeRunRecord?.sessionId === r.id;
-                  const phase = phaseFor(r);
-                  return (
-                    <button
-                      key={r.id}
-                      className="run-item"
-                      aria-current={isSel}
-                      onClick={() => openRunInStudio(r.id, studioTab)}
-                    >
-                      <span className="run-source">
-                        <ProviderTag provider={r.provider} />
-                        {proj && <span title={proj.name}>{proj.name}</span>}
-                        <time dateTime={r.updatedAt} title={formatMessageTimestamp(r.updatedAt)}>
-                          {formatRelativeOnly(r.updatedAt) || '—'}
-                        </time>
-                      </span>
-                      <strong title={r.title}>{r.title}</strong>
-                      <span className="run-caption">
-                        <span>{r.originLabel}</span>
-                        {phase ? <RunActivity label={phase} /> : <span data-status={r.status}>{r.status}</span>}
-                      </span>
-                    </button>
-                  );
-                })}
+                {!filteredRuns.length && <p className="transcript-empty">{uiText('No matching runs')}</p>}
+                {sidebarRows.map(({ run: r, phase }) => (
+                  <RunListItem
+                    key={r.id}
+                    run={r}
+                    project={projectMap.get(r.projectId)}
+                    selected={activeRunRecord?.id === r.id || activeRunRecord?.sessionId === r.id}
+                    phase={phase}
+                    onSelect={() => openRunInStudio(r.id, studioTab)}
+                  />
+                ))}
               </div>
 
               {/* CENTER PANE: TRANSCRIPT / DIFF / LIVE TUI */}
-              <div className="studio-center">
+              <FileDropZone className="studio-center" drafts={drafts} notify={pushToast}
+                draftKey={showSoloComposer ? `solo:${soloComposerId}` : undefined}>
                 {activeRunRecord ? (
                   <>
                     <div className="studio-header">
+                      {runsListCollapsed && (
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          className="runs-rail-toggle"
+                          aria-controls="runs-list-rail"
+                          aria-expanded={false}
+                          aria-label={uiText('Show runs list')}
+                          title={uiText('Show runs list')}
+                          onClick={toggleRunsList}
+                        >
+                          <PanelLeftOpen size={15} />
+                        </Button>
+                      )}
                       <div className="studio-identity">
-                        <div>
+                        <div className="session-meta">
                           <ProviderTag provider={activeRunRecord.provider} />
                           {activePhase ? <RunActivity label={activePhase} /> : (
                             <span className="studio-state" data-status={activeRunRecord.status}>
                               {activeRunRecord.status.replaceAll('_', ' ')}
                             </span>
                           )}
+                          {activeDetail?.kind === 'solo' && activeDetail.solo.provider === 'agy' &&
+                            activeDetail.solo.autonomyMode === 'supervised' && (
+                              <span title={uiText('Commands that need approval must be retried in Live TUI.')}>{uiText('Supervised')}</span>
+                            )}
                           {projectMap.get(activeRunRecord.projectId)?.name}
-                          <span className="run-branch" title={workspaceBranch}>
-                            <RodeoIcon name="branch" size={12} />{' '}
-                            {workspaceBranch || 'Local'}
-                          </span>
+                          <RunWorkspace branch={workspaceBranch} path={workspacePath} notify={pushToast} />
+                          {activeRunRecord.sessionKind === 'solo' && activeRunRecord.sessionId && (
+                            <SessionTicket key={activeRunRecord.id} compact ticket={activeRunRecord.ticket} items={snapshot.workQueue?.items}
+                              save={async url => {
+                                await api.setRunTicket(activeRunRecord.id, url);
+                                await refreshSnapshot();
+                                if (!runs.includes(activeRunRecord)) await loadRunDetail(activeRunId, transcriptHighlight);
+                              }} />
+                          )}
                           {activeRunRecord.goalId && goalMap.get(activeRunRecord.goalId) && (
                             <span className="run-goal">
                               <RodeoIcon name="goal" size={12} />{' '}
@@ -1765,37 +2090,23 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       </div>
                       <div className="studio-actions">
                         <Segments
-                          label="Run details"
+                          label={uiText('Run details')}
                           value={studioTab}
                           onChange={setStudioTab}
                           options={[
                             {
                               value: 'transcript',
-                              label:
-                                activeRunRecord.sessionKind === 'pipeline' ||
-                                activeDetail?.kind === 'pipeline'
-                                  ? 'Pipeline'
-                                  : 'Transcript',
-                              icon: (
-                                <RodeoIcon
-                                  name={
-                                    activeRunRecord.sessionKind === 'pipeline' ||
-                                    activeDetail?.kind === 'pipeline'
-                                      ? 'routine'
-                                      : 'run'
-                                  }
-                                  size={13}
-                                />
-                              ),
+                              label: uiText('Transcript'),
+                              icon: <RodeoIcon name="run" size={13} />,
                             },
                             {
                               value: 'diff',
-                              label: 'Diff',
+                              label: uiText('Diff'),
                               icon: <RodeoIcon name="diff" size={13} />,
                             },
                             {
                               value: 'tui',
-                              label: 'Live TUI',
+                              label: isAcp(activeRunRecord.provider) ? 'Shell' : uiText('Live TUI'),
                               icon: <RodeoIcon name="terminal" size={13} />,
                             },
                           ]}
@@ -1805,13 +2116,26 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           variant="ghost" size="sm"
                           aria-expanded={showRunDetails}
                           aria-controls={showRunDetails ? 'run-details' : undefined}
-                          onClick={() => setShowRunDetails((shown) => !shown)}
+                          onMouseDown={(event) => {
+                            // Keep the transcript selection available for Save to Memory.
+                            if (!showRunDetails && window.getSelection()?.isCollapsed === false) event.preventDefault();
+                          }}
+                          onClick={() => setShowRunDetails(!showRunDetails)}
                         >
-                          <PanelRight size={14} /> Details
-                        </Button>
+                          <PanelRight size={14} /> {uiText('Details')}</Button>
                       </div>
                     </div>
 
+                    {setupBlocked && (
+                      <div className="worktree-state" role="status" data-status={setup.status}>
+                        <span>{setup.message}</span>
+                        {setup.status === 'failed' && activeDetail?.kind === 'solo' &&
+                          <ActionButton size="sm" busyLabel="Retrying…" onFailure={pushToast} action={async () => {
+                            await api.retryWorktreeSetup(activeDetail.solo.id);
+                            await loadRunDetail(activeRunId, transcriptHighlight);
+                          }}>{uiText('Retry setup')}</ActionButton>}
+                      </div>
+                    )}
                     <div className="studio-body" ref={studioBodyRef} onScroll={event => {
                       if (studioTab !== 'transcript') return;
                       const body = event.currentTarget;
@@ -1819,100 +2143,72 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       setShowLatest(!followLatest.current);
                     }}>
                       {studioTab === 'diff' && (
-                        workspacePath && (activeDetail || detailError) ? (
-                          <WorkspaceDiff
-                            key={JSON.stringify([activeRunId, workspacePath])}
-                            path={workspacePath}
-                            base={
-                              activeDetail?.kind === 'pipeline'
-                                ? activeDetail.pipeline.baseCommit || activeDetail.pipeline.baseBranch
-                                : 'main'
-                            }
-                            updatedAt={activeRunRecord.updatedAt}
-                          />
+                        workspacePath && setup?.status !== 'removed' && (activeDetail || detailError) ? (
+                          <Suspense fallback={<p className="transcript-empty" role="status"><LoadingScene>{uiText('Loading workspace…')}</LoadingScene></p>}>
+                            <WorkspaceDiff
+                              key={JSON.stringify([activeRunId, workspacePath])}
+                              path={workspacePath}
+                              base="main"
+                              updatedAt={activeRunRecord.updatedAt}
+                            />
+                          </Suspense>
                         ) : (
                           <p className="transcript-empty" role="status">
-                            {activeDetail || detailError ? 'No workspace for this run.' : <LoadingScene>Loading workspace…</LoadingScene>}
+                            {activeDetail || detailError ? uiText('No workspace for this run.') : <LoadingScene>{uiText('Loading workspace…')}</LoadingScene>}
                           </p>
                         )
                       )}
 
-                      {studioTab === 'tui' && activeDetail && (
+                      {studioTab === 'tui' && activeDetail && !setupBlocked && (
                         <div className="terminal-window">
                           <div className="terminal-topbar">
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <RodeoIcon name="terminal" size={14} />
-                              <span className="mono">
+                              <span className="mono" title={ptyMode === 'agent' ? undefined : shellPath}>
                                 {ptyMode === 'agent'
                                   ? `${activeRunRecord.provider} --resume ${
-                                      activeDetail.kind === 'solo'
-                                        ? activeDetail.solo.nativeId || activeDetail.solo.id
-                                        : activeDetail.pipeline.id
+                                      activeDetail.solo.nativeId || activeDetail.solo.id
                                     }`
-                                  : `zsh (${activeRunRecord.worktreePath || activeRunRecord.repoPath})`}
+                                  : `zsh (${shellPath.split('/').filter(Boolean).at(-1) ?? shellPath})`}
                               </span>
                             </div>
                             <div style={{ display: 'flex', gap: 6 }}>
-                              <Button
+                              {!isAcp(activeRunRecord.provider) && <Button
                                 size="sm" variant={ptyMode === 'agent' ? 'default' : 'outline'}
                                 onClick={() => setPtyMode('agent')}
                               >
-                                Agent TUI
-                              </Button>
+                                {uiText('Agent TUI')}</Button>}
                               <Button
                                 size="sm" variant={ptyMode === 'zsh' ? 'default' : 'outline'}
                                 onClick={() => setPtyMode('zsh')}
                               >
-                                Workspace Shell (zsh)
-                              </Button>
+                                {uiText('Workspace Shell (zsh)')}</Button>
                               <Button
                                 variant="ghost" size="sm"
                                 onClick={() => setPtyEpoch((e) => e + 1)}
                               >
-                                Reconnect
-                              </Button>
+                                {uiText('Reconnect')}</Button>
                             </div>
                           </div>
-                          <PtyTerminal
-                            minHeight={0}
-                            key={`${activeSessionTargetId}-${ptyMode}-${ptyEpoch}`}
-                            ptyKey={`${activeSessionTargetId}:${ptyMode}`}
-                            provider={
-                              ptyMode === 'zsh' || activeRunRecord.provider === 'shell'
-                                ? 'zsh'
-                                : activeRunRecord.provider
-                            }
-                            cwd={
-                              activeDetail.kind === 'solo'
-                                ? activeDetail.solo.worktreePath || activeDetail.solo.cwd
-                                : activeDetail.pipeline.promotedWorktreePath || activeDetail.pipeline.repoPath
-                            }
-                            nativeSessionId={
-                              ptyMode === 'agent' && activeDetail.kind === 'solo'
-                                ? activeDetail.solo.nativeId
-                                : undefined
-                            }
-                            autonomyMode="autonomous"
-                          />
+                          <Suspense fallback={<LoadingScene>{uiText('Loading terminal…')}</LoadingScene>}>
+                            <PtyTerminal
+                              minHeight={0}
+                              key={`${activeSessionTargetId}-${ptyMode}-${ptyEpoch}`}
+                              ptyKey={`${activeSessionTargetId}:${ptyMode}`}
+                              provider={
+                                ptyMode === 'zsh' || activeRunRecord.provider === 'shell' || isAcp(activeRunRecord.provider)
+                                  ? 'zsh'
+                                  : activeRunRecord.provider
+                              }
+                              cwd={activeDetail.solo.worktreePath || activeDetail.solo.cwd}
+                              nativeSessionId={ptyMode === 'agent' ? activeDetail.solo.nativeId : undefined}
+                              autonomyMode={activeDetail.solo.autonomyMode}
+                            />
+                          </Suspense>
                         </div>
                       )}
 
-                      {studioTab === 'transcript' &&
-                        (activeDetail?.kind === 'pipeline' ? (
-                          <PipelineWorkspace
-                            pipeline={activeDetail.pipeline}
-                            liveProgressMap={liveProgressMap}
-                            defaultProvider={defaultAgent}
-                            onUpdated={async () => {
-                              await refreshSnapshot();
-                              await loadRunDetail(activeRunId, transcriptHighlight);
-                            }}
-                            onSwitchedToSolo={(nextId) => {
-                              openRunInStudio(nextId, 'transcript');
-                            }}
-                            notify={pushToast}
-                          />
-                        ) : (
+                      {studioTab === 'transcript' && (
                         <div className="reading-column">
                           <div className="transcript-toolbar">
                             <span title={activeRunRecord.repoPath}>
@@ -1921,66 +2217,65 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                             </span>
                             {totalTurns && totalTurns > (transcriptRows?.length ?? 0) ? (
                               <Button size="sm" variant="outline" onClick={() => setFullHistory(activeRunId)}>
-                                Load all {totalTurns} entries
-                              </Button>
+                                {uiText('Load all')} {totalTurns} {uiText('entries')}</Button>
                             ) : null}
                             <Picker
                               className="compact-select"
                               value={stepExpandMode}
                               onChange={setStepExpandMode}
-                              label="Step display"
+                              label={uiText('Step display')}
                               options={[
-                                { value: 'compact', label: 'Grouped activity' },
-                                { value: 'messages', label: 'Messages only' },
-                                { value: 'recent', label: 'Recent steps' },
-                                { value: 'all', label: 'All steps' },
+                                { value: 'compact', label: uiText('Grouped activity') },
+                                { value: 'messages', label: uiText('Messages only') },
+                                { value: 'recent', label: uiText('Recent steps') },
+                                { value: 'all', label: uiText('All steps') },
                               ]}
                             />
                           </div>
                           {activeDetail?.kind === 'solo' && activeDetail.solo.provider === 'agy' &&
                             activeDetail.solo.transcriptPath?.endsWith('/transcript.jsonl') && (
                             <p className="transcript-empty" role="status">
-                              Only Antigravity’s short log is available. Some messages may be incomplete.
-                            </p>
+                              {uiText('Only Antigravity’s short log is available. Some messages may be incomplete.')}</p>
                           )}
                           {activeDetail ? (
                             <Transcript
-                              key={JSON.stringify([activeRunId, stepExpandMode, transcriptHighlight])}
+                              key={activeRunId}
                               messages={activeDetail.solo.messages || []}
+                              session={activeDetail.solo}
                               highlight={transcriptHighlight}
                               mode={stepExpandMode}
                               live={liveProgress}
                             />
                           ) : (
                             <p className="transcript-empty" role="status">
-                              {detailError ? 'Transcript unavailable for this run.' : <LoadingScene>Loading transcript…</LoadingScene>}
+                              {detailError ? uiText('Transcript unavailable for this run.') : <LoadingScene>{uiText('Loading transcript…')}</LoadingScene>}
                             </p>
                           )}
                         </div>
-                      ))}
+                      )}
                     </div>
 
                     {studioTab === 'transcript' && showLatest && (
                       <div className="studio-latest">
                         <Button variant="outline" size="sm" onClick={jumpToLatest}>
-                          <ChevronDown size={14} /> Jump to latest
-                        </Button>
+                          <ChevronDown size={14} /> {uiText('Jump to latest')}</Button>
                       </div>
                     )}
-                    {/* STUDIO FOLLOW-UP COMPOSER */}
-                    {activeRunRecord.sessionKind !== 'ship' &&
-                      activeRunRecord.sessionKind !== 'check' &&
-                      activeRunRecord.sessionKind !== 'pipeline' &&
-                      activeDetail?.kind !== 'pipeline' && (
+                    {/* STUDIO FOLLOW-UP COMPOSER: Diff and Live TUI keep the full height. The draft outlives the tab. */}
+                    {showSoloComposer && studioTab === 'transcript' && (
                         <RunComposer
-                          key={activeRunId}
-                          targetId={activeSessionTargetId}
+                          key={soloComposerId}
+                          drafts={drafts}
+                          targetId={soloComposerId}
                           solo={activeDetail?.solo}
                           live={liveProgress}
-                          models={soloProvider ? [...(agentModels[soloProvider] ?? []), snapshot?.agentDefaults?.[soloProvider].model ?? ''] : []}
+                          models={soloProvider && !isAcp(soloProvider)
+                            ? [...(agentModels[soloProvider] ?? []), snapshot?.agentDefaults?.[soloProvider].model ?? '']
+                            : []}
                           onSettingsSaved={settings => setActiveDetail(current =>
-                            current?.kind === 'solo' && current.solo.id === activeSessionTargetId
+                            current?.kind === 'solo' && current.solo.id === soloComposerId
                               ? { ...current, solo: { ...current.solo, settings } } : current)}
+                          changingAutonomy={changingAutonomy}
                           projectId={activeRunRecord.projectId}
                           onCancel={activeDetail?.kind === 'solo' && activeDetail.solo.status === 'running'
                             ? async () => {
@@ -1993,75 +2288,38 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       )}
                   </>
                 ) : (
-                  <div style={{ padding: 32, color: 'var(--text-muted)' }}>
-                    Select a Run on the left to inspect its transcript, diff, or live TUI.
-                  </div>
+                  <div style={{ padding: 32, color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 10 }}>
+                    {runsListCollapsed && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-controls="runs-list-rail"
+                        aria-expanded={false}
+                        onClick={toggleRunsList}
+                      >
+                        <PanelLeftOpen size={14} /> {uiText('Show runs')}
+                      </Button>
+                    )}
+                    {uiText('Select a Run on the left to inspect its transcript, diff, or live TUI.')}</div>
                 )}
-              </div>
+              </FileDropZone>
 
               {/* RIGHT PANE: RUN METADATA, GOAL LINK & ZERO-AI SHIP */}
               {activeRunRecord && showRunDetails && (
                 <div className="studio-right" id="run-details">
                   <Button variant="ghost" size="sm" className="details-close" onClick={() => setShowRunDetails(false)}>
-                    <RodeoIcon name="close" size={14}/> Close details
-                  </Button>
-                  {snapshot.workQueue?.items.some((item) => item.reviewRuns?.some((run) => run.runId === activeRunRecord.id)) && (
-                    <ActionButton
-                      variant="outline" size="sm"
-                      disabled={['running', 'collaborating'].includes(activeRunRecord.status)}
-                      title={['running', 'collaborating'].includes(activeRunRecord.status)
-                        ? 'Wait for the current pass to finish'
-                        : 'Review the merge request again in this session, with the current instructions'}
-                      busyLabel="Starting…"
-                      onFailure={pushToast}
-                      action={async () => {
-                        await api.reviewMergeRequest({ runId: activeRunRecord.id });
-                        pushToast('Reviewing the merge request again in this session');
-                      }}
-                    >
-                      <RodeoIcon name="refresh" size={13} /> Review again
-                    </ActionButton>
+                    <RodeoIcon name="close" size={14}/> {uiText('Close details')}</Button>
+                  {showSoloComposer && (!setupBlocked ||
+                    (setup.status === 'running' && activeDetail?.kind === 'solo' && activeDetail.solo.status === 'running')) && (
+                    <SoloCommands key={soloComposerId} id={soloComposerId} drafts={drafts}
+                      onInsert={() => {
+                        if (!wideStudio) setShowRunDetails(false);
+                        // The composer only exists on the Transcript tab.
+                        setStudioTab('transcript');
+                        requestAnimationFrame(() => document.getElementById('run-follow-up')?.focus());
+                      }} />
                   )}
-                  {activeRunRecord.sessionKind === 'solo' && (
-                    <ActionButton
-                      variant="outline"
-                      size="sm"
-                      title="Ask Rodeo to re-plan this request as a multi-agent Pipeline (stops at Approve Gate first)"
-                      busyLabel="Planning…"
-                      onFailure={pushToast}
-                      action={async () => {
-                        const drafted = await api.createPipelineDraft({
-                          projectId: activeRunRecord.projectId,
-                          goalId: activeRunRecord.goalId,
-                          title: activeRunRecord.title,
-                          objective: activeRunRecord.instruction,
-                          repoPath: activeRunRecord.repoPath,
-                        });
-                        await refreshSnapshot();
-                        openRunInStudio(drafted.run.id, 'transcript');
-                        pushToast('Drafted Pipeline plan — approve the gate to launch');
-                      }}
-                    >
-                      <RodeoIcon name="routine" size={13} /> Re-plan as Pipeline
-                    </ActionButton>
-                  )}
-                  {activeRunRecord.sessionKind === 'solo' && (
-                    <Button
-                      variant="outline" size="sm"
-                      title="Save this request as a reusable Routine"
-                      onClick={() => setEditor({
-                        kind: 'routine',
-                        seed: {
-                          title: activeRunRecord.title,
-                          prompt: activeRunRecord.instruction || activeRunRecord.title,
-                          repoPath: activeRunRecord.repoPath,
-                        },
-                      })}
-                    >
-                      <RodeoIcon name="routine" size={13} /> Save as Routine
-                    </Button>
-                  )}
-                  <div className="card">
+                  <div className={showSoloComposer ? "solo-facts" : "card"}>
                     <div
                       style={{
                         fontSize: 11.5,
@@ -2070,8 +2328,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         marginBottom: 10,
                       }}
                     >
-                      Run Record
-                    </div>
+                      {uiText('Run Record')}</div>
                     <div
                       style={{
                         display: 'flex',
@@ -2080,23 +2337,66 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         fontSize: 12,
                       }}
                     >
+                      {!showSoloComposer && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>{uiText('Origin')}</span>
+                          <span>{activeRunRecord.originLabel}</span>
+                        </div>
+                      )}
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Origin</span>
-                        <span>{activeRunRecord.originLabel}</span>
-                      </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Status</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{uiText('Status')}</span>
                         <strong>{activePhase || activeRunRecord.status}</strong>
                       </div>
-                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Metric</span>
-                        <span className="mono" style={{ color: 'var(--accent-bright)' }}>
-                          {activeRunRecord.measuredValue || '—'}
-                        </span>
-                      </div>
+                      {activeRunRecord.sessionKind === 'solo' && activeDetail?.kind === 'solo' && (
+                        <SessionCost key={activeDetail.solo.id} session={activeDetail.solo} liveUsd={liveProgress?.costUsd} />
+                      )}
+                      {activeDetail?.kind === 'solo' && activeDetail.solo.canChangeAutonomy && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>{uiText('Permissions')}</span>
+                          <Picker<AutonomyMode>
+                            className="compact-select"
+                            label={uiText('Session permissions')}
+                            value={activeDetail.solo.autonomyMode ?? 'autonomous'}
+                            disabled={changingAutonomy}
+                            options={[
+                              { value: 'supervised', label: uiText('Supervised'), detail: activeDetail.solo.provider === 'agy'
+                                ? uiText('Use Live TUI for commands that need approval.') : uiText('Use the agent’s supervised mode.') },
+                              { value: 'autonomous', label: uiText('Autonomous'), detail: uiText('Run commands and tools without approval.') },
+                            ]}
+                            onChange={async mode => {
+                              const id = activeDetail.solo.id;
+                              setChangingAutonomy(true);
+                              try {
+                                await api.setSoloAutonomy(id, mode);
+                                setActiveDetail(current => current?.kind === 'solo' && current.solo.id === id
+                                  ? { ...current, solo: { ...current.solo, autonomyMode: mode } } : current);
+                                pushToast('Session is now ' + mode + '.');
+                              } catch (error) {
+                                pushToast((error as Error).message);
+                              } finally {
+                                setChangingAutonomy(false);
+                              }
+                            }}
+                          />
+                        </div>
+                      )}
+                      {(!showSoloComposer || activeRunRecord.measuredValue) && (
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: 'var(--text-muted)' }}>{uiText('Metric')}</span>
+                          <span className="mono" style={{ color: 'var(--accent-bright)' }}>
+                            {activeRunRecord.measuredValue || '—'}
+                          </span>
+                        </div>
+                      )}
+                      {!showSoloComposer && activeRunRecord.ticket && (
+                        <div className="ticket-record">
+                          <span>{uiText('Ticket')}</span>
+                          <TicketAnchor ticket={activeRunRecord.ticket} />
+                        </div>
+                      )}
                       {activeRunRecord.prUrl && (
                         <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                          <span style={{ color: 'var(--text-muted)' }}>Code review</span>
+                          <span style={{ color: 'var(--text-muted)' }}>{uiText('Code review')}</span>
                           <a
                             href={/^https?:\/\//i.test(activeRunRecord.prUrl) ? activeRunRecord.prUrl : undefined}
                             target="_blank"
@@ -2104,215 +2404,143 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                             className="md-link mono"
                             style={{ fontSize: 11 }}
                           >
-                            {mergeRequestNumber ? 'Open MR !' + mergeRequestNumber : 'Open PR'}
+                            {mergeRequestNumber ? 'Open MR !' + mergeRequestNumber : pullRequestNumber ? 'Open PR #' + pullRequestNumber : uiText('Open PR')}
                           </a>
                         </div>
                       )}
                     </div>
 
-                    {goalViews && (
+                  </div>
+
+                  <RunActions key={`actions:${activeRunRecord.id}`} solo={activeRunRecord.sessionKind === 'solo'}>
+                    {reviewSource && isReviewSource(reviewSource) && (
+                      <ActionButton
+                        variant="outline" size="sm"
+                        disabled={['running', 'collaborating'].includes(activeRunRecord.status)}
+                        title={['running', 'collaborating'].includes(activeRunRecord.status)
+                          ? uiText('Wait for the current pass to finish')
+                          : uiText('Review again in this session with the current instructions')}
+                        busyLabel="Starting…"
+                        onFailure={pushToast}
+                        action={async () => {
+                          await api.reviewRequest(reviewSource, { runId: activeRunRecord.id });
+                          pushToast('Reviewing again in this session');
+                        }}
+                      >
+                        <RodeoIcon name="refresh" size={13} /> {uiText('Review again')}</ActionButton>
+                    )}
+                    {activeRunRecord.sessionKind === 'solo' && (
+                      <ActionButton
+                        variant="outline"
+                        size="sm"
+                        title={uiText('Ask Rodeo to re-plan this request as a multi-agent Pipeline (stops at Approve Gate first)')}
+                        busyLabel="Planning…"
+                        onFailure={pushToast}
+                        action={async () => {
+                          const drafted = await api.createPipelineDraft({
+                            sourceRunId: activeRunRecord.id,
+                            projectId: activeRunRecord.projectId,
+                            goalId: activeRunRecord.goalId,
+                            title: activeRunRecord.title,
+                            objective: activeRunRecord.instruction,
+                            repoPath: activeRunRecord.repoPath,
+                          });
+                          await refreshSnapshot();
+                          openRunInStudio(drafted.run.id, 'transcript');
+                          pushToast('Drafted Pipeline plan — approve the gate to launch');
+                        }}
+                      >
+                        <RodeoIcon name="routine" size={13} /> {uiText('Re-plan as Pipeline')}</ActionButton>
+                    )}
+                    {activeRunRecord.sessionKind === 'solo' && (
+                      <Button
+                        variant="outline" size="sm"
+                        title={uiText('Save this request as a reusable Routine')}
+                        onClick={() => setEditor({
+                          kind: 'routine',
+                          seed: {
+                            title: activeRunRecord.title,
+                            prompt: activeRunRecord.instruction || activeRunRecord.title,
+                            repoPath: activeRunRecord.repoPath,
+                          },
+                        })}
+                      >
+                        <RodeoIcon name="routine" size={13} /> {uiText('Save as Routine')}</Button>
+                    )}
+                    {studioTab === 'transcript' && projectMap.has(activeRunRecord.projectId) && (
+                      <SaveFromRun
+                        key={activeRunRecord.id}
+                        project={projectMap.get(activeRunRecord.projectId)!}
+                        runId={activeRunRecord.id}
+                        body={studioBodyRef}
+                        notify={pushToast}
+                      />
+                    )}
+                    {activeRunRecord.sessionKind !== 'solo' && goalViews && (
                       <goalViews.Metrics key={activeRunRecord.id + '-' + activeRunRecord.goalId}
                         runId={activeRunRecord.id} goal={goalMap.get(activeRunRecord.goalId || '')}
                         refresh={refreshSnapshot} toast={pushToast} />
                     )}
-                  </div>
+                    {activeRunRecord.sessionKind !== 'solo' && goalViews && (
+                      <goalViews.Link run={activeRunRecord} goals={goals} refresh={refreshSnapshot} toast={pushToast} />
+                    )}
 
-                  {goalViews && (
-                    <goalViews.Link run={activeRunRecord} goals={goals} refresh={refreshSnapshot} toast={pushToast} />
-                  )}
+                    {activeRunRecord.sessionKind !== 'solo' && !!projectMap.get(activeRunRecord.projectId)?.shipCommands.length && (
+                      <div className="card">
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            color: 'var(--text-secondary)',
+                            marginBottom: 8,
+                          }}
+                        >
+                          {uiText('Zero-AI Ship ·')} {projectMap.get(activeRunRecord.projectId)!.name}
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          {projectMap.get(activeRunRecord.projectId)!.shipCommands.map((sc) => (
+                            <Button
+                              key={sc.id}
+                              variant="ship"
+                              style={{ justifyContent: 'space-between' }}
+                              onClick={() =>
+                                void openShipModal(
+                                  projectMap.get(activeRunRecord.projectId)!,
+                                  sc,
+                                  undefined,
+                                  activeRunRecord.worktreePath || activeRunRecord.repoPath
+                                )
+                              }
+                            >
+                              <span
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
+                              >
+                                <RodeoIcon name={sc.icon as IconName} size={13.5} />
+                                <span>{sc.label}</span>
+                              </span>
+                              <span className="mono" style={{ fontSize: 10.5, opacity: 0.8 }}>
+                                {uiText('0 tokens')}</span>
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
-                  {!!projectMap.get(activeRunRecord.projectId)?.shipCommands.length && (
-                    <div className="card">
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: 600,
-                          color: 'var(--text-secondary)',
-                          marginBottom: 8,
+                    {activeSessionTargetId && (
+                      <Button
+                        variant="outline" size="sm"
+                        onClick={async () => {
+                          pushToast('Distilling reusable rule from session…');
+                          const res = await api.distillRule(activeSessionTargetId);
+                          await refreshSnapshot();
+                          pushToast(`Proposed rule: "${res.rule.title}"`);
                         }}
                       >
-                        Zero-AI Ship · {projectMap.get(activeRunRecord.projectId)!.name}
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {projectMap.get(activeRunRecord.projectId)!.shipCommands.map((sc) => (
-                          <Button
-                            key={sc.id}
-                            variant="ship"
-                            style={{ justifyContent: 'space-between' }}
-                            onClick={() =>
-                              void openShipModal(
-                                projectMap.get(activeRunRecord.projectId)!,
-                                sc,
-                                undefined,
-                                activeRunRecord.worktreePath || activeRunRecord.repoPath
-                              )
-                            }
-                          >
-                            <span
-                              style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}
-                            >
-                              <RodeoIcon name={sc.icon as IconName} size={13.5} />
-                              <span>{sc.label}</span>
-                            </span>
-                            <span className="mono" style={{ fontSize: 10.5, opacity: 0.8 }}>
-                              0 tokens
-                            </span>
-                          </Button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {activeSessionTargetId && (
-                    <Button
-                      variant="outline" size="sm"
-                      onClick={async () => {
-                        pushToast('Distilling reusable rule from session…');
-                        const res = await api.distillRule(activeSessionTargetId);
-                        await refreshSnapshot();
-                        pushToast(`Proposed rule: "${res.rule.title}"`);
-                      }}
-                    >
-                      <RodeoIcon name="rules" size={13.5} /> Distill Lesson to Shared Rules
-                    </Button>
-                  )}
+                        <RodeoIcon name="rules" size={13.5} /> {uiText('Distill Lesson to Shared Rules')}</Button>
+                    )}
+                  </RunActions>
                 </div>
               )}
-            </div>
-          </div>
-        )}
-
-        {/* ==================== VIEW 5: SAVED CHECKS ==================== */}
-        {view === 'checks' && (
-          <div className="view-container">
-            <div className="page-head">
-              <div>
-                <h2 className="page-title">
-                  <RodeoIcon name="check" size={19} style={{ color: 'var(--agy)' }} />
-                  <span>Saved Checks</span>
-                </h2>
-                <p className="page-sub">
-                  Track repository health and product metrics over time. Run one check or the whole project.
-                </p>
-              </div>
-              <div className="upgrade-buttons">
-                {projectFilter}
-                <Button variant="outline" busyLabel={runningCheck === 'all' && 'Running…'} disabled={!!runningCheck} onClick={()=>void runChecks()}>
-                  <RodeoIcon name="routine" size={14} /> Run Project Checks
-                </Button>
-                <Button variant="default" onClick={()=>openUpgrades(activeProject==='all'?undefined:{kind:'project',id:activeProject},'Add a saved check ')}>
-                  <RodeoIcon name="plus" size={14}/> New Check
-                </Button>
-              </div>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-              {savedChecks
-                .filter((s) => matchesActiveProject(s.projectId))
-                .sort((a,b) => Number(!!b.reportSources) - Number(!!a.reportSources))
-                .map((series) => {
-                  const proj = projectMap.get(series.projectId);
-                  const linked = routines.find((r) => r.id === series.routineId && r.projectId === series.projectId && r.shape === 'saved_check');
-                  return (
-                    <div className="card" tabIndex={-1} id={'checks-' + series.id} key={series.id}>
-                      <div
-                        style={{
-                          display: 'flex',
-                          justifyContent: 'space-between',
-                          alignItems: 'center',
-                          marginBottom: 10,
-                          gap: 12,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 9, flexWrap: 'wrap' }}>
-                          {proj && <ProjectEmblemIcon emblem={proj.emblem} icon={proj.icon} size={15} />}
-                          <span className="card-title">{series.title}</span>
-                          <Button variant="outline" size="sm" busyLabel={runningCheck === series.id && 'Running…'} disabled={!!runningCheck} onClick={()=>void runChecks(series.id)}>
-                            Run check
-                          </Button>
-                          <Button
-                            variant="outline" size="sm"
-                            onClick={() => openUpgrades(linked
-                              ? { kind: 'routine', id: linked.id }
-                              : { kind: 'check', id: series.id })}
-                          >
-                            {linked ? 'Edit Routine' : 'Edit Check'}
-                          </Button>
-                          <DeleteItem
-                            kind="check"
-                            compact
-                            title={series.title}
-                            description={linked
-                              ? `Its routine “${linked.title}” will also be deleted. You can restore both from Version history in System Upgrades.`
-                              : 'You can restore it from Version history in System Upgrades.'}
-                            remove={async () => {
-                              await api.deleteCheck(series.id);
-                              await refreshSnapshot();
-                              pushToast(`Deleted "${series.title}"`);
-                            }}
-                          />
-                        </div>
-                        {!series.reportSources && <span className="mono" style={{ fontSize: 11.5, color: series.entries[0]?.status==='warn'?'var(--warn)':'var(--text-secondary)' }}>
-                          {series.trendSummary||'Not run yet'}
-                        </span>}
-                      </div>
-
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        {series.reportSources && <CheckReport key={series.reportView || 'default'} series={series}/>}
-                        {!!series.setupNeeded?.length && <details className="report-setup">
-                          <summary>Set up {series.setupNeeded.join(', ')} for {series.projectId}</summary>
-                          <p>Add these project settings to <code>reporting.json</code> in your data directory (<code>~/.rodeo-core</code> for the packaged CLI, <code>~/.rodeo</code> for source builds, or <code>RODEO_DATA_DIR</code> if set). Replace the example values and keep other projects in the same file.</p>
-                          <pre>{JSON.stringify({[series.projectId]:{
-                            pgService:series.reportSources?.includes('supabase')?'read-only-service-name':undefined,
-                            chatEvent:series.reportSources?.includes('chatSessions')?'chat_message_sent':undefined,
-                            ga4Property:series.reportSources?.some(s=>s==='ga4'||s==='chatSessions')?'123456789':undefined,
-                            searchSite:series.reportSources?.includes('searchConsole')?'sc-domain:example.com':undefined
-                          }},null,2)}</pre>
-                          <p>Rodeo uses local Google MCP servers when available. You can also use psql services and gcloud. Keep passwords and tokens out of this file.</p>
-                        </details>}
-                        {!series.reportSources && series.entries.map((e) => (
-                          <div
-                            key={e.id}
-                            style={{
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              padding: '8px 11px',
-                              borderRadius: 8,
-                              background: 'var(--bg-input)',
-                              border: '1px solid var(--border-subtle)',
-                              fontSize: 12,
-                              gap: 12,
-                            }}
-                          >
-                            <span>
-                              <strong
-                                className="mono"
-                                style={{
-                                  color: 'var(--text-secondary)',
-                                  marginRight: 10,
-                                  fontWeight: 500,
-                                }}
-                              >
-                                {formatRelativeAndDate(e.createdAt)}
-                              </strong>
-                              {e.summary}
-                            </span>
-                            <span
-                              className="tag-soft"
-                              style={{
-                                color: e.status === 'warn' ? 'var(--warn)' : 'var(--success)',
-                              }}
-                            >
-                              {e.status === 'warn' ? 'Anomaly' : 'Healthy'}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
             </div>
           </div>
         )}
@@ -2324,20 +2552,16 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
               <div>
                 <h2 className="page-title">
                   <RodeoIcon name="project" size={19} style={{ color: 'var(--accent-bright)' }} />
-                  <span>Projects & Shipping Pipelines</span>
+                  <span>{uiText('Projects & Shipping Pipelines')}</span>
                 </h2>
                 <p className="page-sub">
-                  Multi-repository mapping, GitHub Actions CI remotes, data sources, zero-token
-                  shipping commands, and shared agent rules.
-                </p>
+                  {uiText('See Git remotes and branches for each repository, manage shipping commands, and share rules across agents.')}</p>
               </div>
               <div style={{ display: 'flex', gap: 8 }}>
                 <Button variant="outline" onClick={() => setEditor({ kind: 'rule' })}>
-                  <RodeoIcon name="rules" size={14} /> New Shared Rule
-                </Button>
+                  <RodeoIcon name="rules" size={14} /> {uiText('New Shared Rule')}</Button>
                 <Button variant="default" onClick={() => setEditor({ kind: 'project' })}>
-                  <RodeoIcon name="plus" size={14} /> Add Project
-                </Button>
+                  <RodeoIcon name="plus" size={14} /> {uiText('Add Project')}</Button>
               </div>
             </div>
 
@@ -2350,7 +2574,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fill, minmax(430px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fill, minmax(min(430px, 100%), 1fr))',
                 gap: 14,
               }}
             >
@@ -2372,15 +2596,14 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                         {p.name}
                       </span>
                       <Button variant="outline" size="sm" onClick={() => openUpgrades({ kind: 'project', id: p.id })}>
-                        Edit
-                      </Button>
+                        {uiText('Edit')}</Button>
                       <ActionButton
                         variant="ghost"
                         size="sm"
                         title={
                           p.icon?.source === 'repo'
                             ? `Discovered from ${p.icon.relPath ?? 'repository'} · Click to rescan`
-                            : 'Discover repo icon or generate a new custom icon'
+                            : uiText('Discover repo icon or generate a new custom icon')
                         }
                         busyLabel="Designing…"
                         onFailure={pushToast}
@@ -2394,13 +2617,42 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           );
                         }}
                       >
-                        <RodeoIcon name="spark" size={13} /> Icon
-                      </ActionButton>
+                        <RodeoIcon name="spark" size={13} /> {uiText('Icon')}</ActionButton>
                     </div>
-                    <span className="tag-soft mono">
-                      {p.githubRemote ? `${p.githubRemote} · ${p.ciStatus}` : p.ciStatus}
-                    </span>
+                    <div className="project-links">
+                      <ProjectWorktreeButton project={p} />
+                      {snapshot.systemVersion !== undefined && (
+                        <DeleteItem
+                          compact
+                          kind="project"
+                          title={p.name}
+                          text={uiText('Delete project')}
+                          description={uiText('This removes the project, its routines, MCP settings and worktree settings from Rodeo. Repository files, worktrees and run history stay intact.')}
+                          remove={async () => {
+                            await api.deleteProject(p.id, snapshot.systemVersion!);
+                            await refreshSnapshot();
+                            pushToast(`Deleted project · ${p.name}`);
+                          }}
+                        />
+                      )}
+                      {githubIssues?.has(p) && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          aria-label={`Open GitHub issues for ${p.name}`}
+                          onClick={() => { changeProject(p.id); setView('github'); }}
+                        >
+                          <RodeoIcon name="github" size={13} />
+                          {githubIssues.get(p)?.length} {githubIssues.get(p)?.length === 1 ? uiText('issue') : uiText('issues')}
+                        </Button>
+                      )}
+                      <span className="tag-soft mono">
+                        {p.githubRemote ? `CI · ${p.githubRemote} · ${p.ciStatus}` : p.ciStatus}
+                      </span>
+                    </div>
                   </div>
+
+                  <ProjectRepositories repos={p.repos} vcs={vcs} />
 
                   <div
                     style={{
@@ -2410,44 +2662,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       marginBottom: 5,
                     }}
                   >
-                    Repositories ({p.repos.length})
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                      marginBottom: 12,
-                    }}
-                  >
-                    {p.repos.map((r) => (
-                      <code
-                        key={r}
-                        className="mono"
-                        style={{
-                          fontSize: 11.5,
-                          padding: '5px 9px',
-                          background: 'var(--bg-input)',
-                          border: '1px solid var(--border-subtle)',
-                          borderRadius: 7,
-                          color: 'var(--text-secondary)',
-                        }}
-                      >
-                        {r}
-                      </code>
-                    ))}
-                  </div>
-
-                  <div
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: 'var(--text-muted)',
-                      marginBottom: 5,
-                    }}
-                  >
-                    Telemetry & Discovery
-                  </div>
+                    {uiText('Telemetry & Discovery')}</div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 12 }}>
                     {p.dataSources.map((d) => (
                       <span key={d} className="tag-soft">
@@ -2455,8 +2670,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       </span>
                     ))}
                     <span className="tag-soft">
-                      <RodeoIcon name="terminal" size={12} /> {p.sessionCount || 0} runs linked
-                    </span>
+                      <RodeoIcon name="terminal" size={12} /> {p.sessionCount || 0} {uiText('runs linked')}</span>
                   </div>
 
                   <div
@@ -2467,8 +2681,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                       marginBottom: 6,
                     }}
                   >
-                    Zero-AI Shipping Commands
-                  </div>
+                    {uiText('Zero-AI Shipping Commands')}</div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                     {p.shipCommands.map((sc) => (
                       <Button
@@ -2489,27 +2702,25 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             <div className="section-bar" style={{ marginTop: 28 }}>
               <div className="section-title">
                 <RodeoIcon name="rules" size={16} style={{ color: 'var(--accent-bright)' }} />
-                <span>Shared Agent Rules (CLAUDE.md · AGENTS.md · .gemini)</span>
+                <span>{uiText('Shared Agent Rules (CLAUDE.md · AGENTS.md · .gemini)')}</span>
               </div>
               <span className="section-hint">
-                Sync conventions across Claude Code, Codex, and Antigravity
-              </span>
+                {uiText('Sync conventions across Claude Code, Codex, and Antigravity')}</span>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {rules.map((r) => (
-                <div className="card" key={r.id}>
+                <div className="card" tabIndex={-1} id={'rules-' + r.id} key={r.id}>
                   <div className="card-top">
                     <div>
                       <div className="card-title">{r.title}</div>
                       <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                        {r.source} · Repo: <span className="mono">{r.targetRepo}</span>
+                        {r.source} {uiText('· Repo:')} <span className="mono">{r.targetRepo}</span>
                       </div>
                     </div>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <Button variant="outline" size="sm" onClick={() => openUpgrades({ kind: 'rule', id: r.id })}>
-                        Edit
-                      </Button>
+                        {uiText('Edit')}</Button>
                       <Button
                         variant="success" size="sm"
                         onClick={async () => {
@@ -2518,7 +2729,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           pushToast(`Synced rule to ${res.writtenFiles.length} instruction files`);
                         }}
                       >
-                        {r.status === 'synced' ? 'Re-sync Files' : 'Sync to Repo Files'}
+                        {r.status === 'synced' ? uiText('Re-sync Files') : uiText('Sync to Repo Files')}
                       </Button>
                       <Button
                         variant="ghost" size="sm"
@@ -2527,8 +2738,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           await refreshSnapshot();
                         }}
                       >
-                        Dismiss
-                      </Button>
+                        {uiText('Dismiss')}</Button>
                     </div>
                   </div>
                   <div className="rule-snippet">{r.ruleContent}</div>
@@ -2537,18 +2747,24 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             </div>
           </div>
         )}
-        </>}
+        </Suspense>
+        </ErrorBoundary>}
       </main>
 
       {/* ==================== MODAL 1: ZERO-AI SMART SHIP ==================== */}
       {shipModalOpen && shipProject && shipCommand && (
-        <div
-          className="modal-backdrop"
+        <dialog
+          ref={shipDialogRef}
+          className="modal"
+          aria-labelledby="ship-modal-title"
+          onCancel={(e) => {
+            e.preventDefault();
+            if (!shippingBusy) setShipModalOpen(false);
+          }}
           onClick={(e) => {
-            if (e.target === e.currentTarget) setShipModalOpen(false);
+            if (e.target === e.currentTarget && !shippingBusy) setShipModalOpen(false);
           }}
         >
-          <div className="modal">
             <div
               style={{
                 display: 'flex',
@@ -2559,13 +2775,12 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
                 <ProviderTag provider="shell" label="Zero-AI Ship" />
-                <h3 style={{ fontSize: 15, fontWeight: 600 }}>
+                <h3 id="ship-modal-title" style={{ fontSize: 15, fontWeight: 600 }}>
                   {shipProject.name} · {shipCommand.label}
                 </h3>
               </div>
-              <Button variant="ghost" size="sm" onClick={() => setShipModalOpen(false)}>
-                Close
-              </Button>
+              <Button variant="ghost" size="sm" disabled={shippingBusy} onClick={() => setShipModalOpen(false)}>
+                {uiText('Close')}</Button>
             </div>
 
             {shipCommand.kind === 'git_commit_push' ? (
@@ -2577,20 +2792,16 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                     marginBottom: 12,
                   }}
                 >
-                  Executes deterministically via local <code className="mono">git</code> with{' '}
-                  <strong>0 agent tokens</strong>. Untracked credential files are automatically
-                  blocked.
-                </div>
+                  {uiText('Executes deterministically via local')} <code className="mono">git</code> {uiText('with')}{' '}
+                  <strong>{uiText('0 agent tokens')}</strong>{uiText('. Untracked credential files are automatically blocked.')}</div>
 
                 {!shipPreview ? (
                   <div className="card" style={{ marginBottom: 12 }}>
-                    <Orbit /> Inspecting repository status…
-                  </div>
+                    <Orbit /> {uiText('Inspecting repository status…')}</div>
                 ) : shipPreview.files.length === 0 ? (
                   <div className="card" style={{ marginBottom: 12, color: 'var(--text-secondary)' }}>
-                    Working tree at <code className="mono">{shipPreview.repoPath}</code> (
-                    <code className="mono">{shipPreview.branch}</code>) has no uncommitted files.
-                  </div>
+                    {uiText('Working tree at')} <code className="mono">{shipPreview.repoPath}</code> (
+                    <code className="mono">{shipPreview.branch}</code>{uiText(') has no uncommitted files.')}</div>
                 ) : (
                   <>
                     <div
@@ -2612,7 +2823,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           marginBottom: 8,
                         }}
                       >
-                        Files on branch {shipPreview.branch} ({shipPreview.repoPath})
+                        {uiText('Files on branch')} {shipPreview.branch} ({shipPreview.repoPath})
                       </div>
                       {shipPreview.files.map((f) => (
                         <label
@@ -2643,10 +2854,10 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                               style={{
                                 marginLeft: 'auto',
                                 color: 'var(--warn)',
-                                borderColor: 'rgba(245, 166, 35, 0.35)',
+                                borderColor: 'color-mix(in srgb, var(--warn) 35%, transparent)',
                               }}
                             >
-                              Blocked · {f.blockedReason}
+                              {uiText('Blocked ·')} {f.blockedReason}
                             </span>
                           ) : (
                             <span
@@ -2669,8 +2880,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                           marginBottom: 5,
                         }}
                       >
-                        Commit Message
-                      </label>
+                        {uiText('Commit Message')}</label>
                       <Input
                         className="mono"
                         style={{ width: '100%' }}
@@ -2683,8 +2893,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <Button variant="ghost" onClick={() => setShipModalOpen(false)}>
-                    Cancel
-                  </Button>
+                    {uiText('Cancel')}</Button>
                   <Button
                     variant="ship"
                     busyLabel={shippingBusy && 'Pushing…'}
@@ -2695,7 +2904,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                     onClick={() => void handleConfirmShip()}
                   >
                     <RodeoIcon name="ship" size={13.5} />
-                    <span>Confirm Commit & Push</span>
+                    <span>{uiText('Confirm Commit & Push')}</span>
                   </Button>
                 </div>
               </div>
@@ -2708,46 +2917,51 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
                     marginBottom: 12,
                   }}
                 >
-                  Confirm deterministic project command (0 AI tokens, full output logged to Runs):
-                </div>
+                  {uiText('Confirm deterministic project command (0 AI tokens, full output logged to Runs):')}</div>
                 <div className="diff-box" style={{ marginBottom: 14 }}>
                   {`$ cd ${shipCommand.cwd || shipProject.primaryRepo}\n$ ${shipCommand.command}`}
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
                   <Button variant="ghost" onClick={() => setShipModalOpen(false)}>
-                    Cancel
-                  </Button>
+                    {uiText('Cancel')}</Button>
                   <Button
                     variant="ship"
                     busyLabel={shippingBusy && 'Executing…'}
                     onClick={() => void handleConfirmShip()}
                   >
                     <RodeoIcon name="deploy" size={13.5} />
-                    <span>Execute Now (0 tokens)</span>
+                    <span>{uiText('Execute Now (0 tokens)')}</span>
                   </Button>
                 </div>
               </div>
             )}
-          </div>
-        </div>
+        </dialog>
       )}
 
-      {editor && (
+      {editor?.kind === 'routine' && (
+        <RoutineEditor
+          routine={routines.find(r => r.id === editor.id)}
+          seed={editor.seed}
+          projects={projects}
+          goals={goals}
+          defaultProject={selectedProject}
+          defaultAgent={defaultAgent}
+          close={() => setEditor(null)}
+          saved={(routine, created) => void routineSaved(routine, created)}
+        />
+      )}
+      {editor && editor.kind !== 'routine' && (
         <DefinitionEditor
           target={editor}
           projects={projects}
           goals={goals}
-          defaultProject={selectedShipProject}
+          defaultProject={selectedProject}
           defaultAgent={defaultAgent}
           onClose={() => setEditor(null)}
           onSaved={(projectId, newGoalId) => {
             setEditor(null);
             if (projectId && !matchesActiveProject(projectId)) setActiveProject(projectId);
             if (editor.kind === 'goal') openGoal(newGoalId);
-            if (editor.kind === 'routine') {
-              setRoutineFilter('all');
-              setView('routines');
-            }
             void refreshSnapshot();
             pushToast('Created successfully');
           }}
@@ -2759,7 +2973,7 @@ export function App({ goalViews }: { goalViews?: GoalViews }) {
         {toasts.map((t) => (
           <div key={t.id} className="toast">
             <span>{t.text}</span>
-            <button aria-label="Dismiss notification" onClick={() => setToasts(prev => prev.filter(item => item.id !== t.id))}>
+            <button aria-label={uiText('Dismiss notification')} onClick={() => setToasts(prev => prev.filter(item => item.id !== t.id))}>
               <RodeoIcon name="close" size={14} />
             </button>
           </div>

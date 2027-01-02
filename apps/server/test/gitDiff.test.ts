@@ -64,6 +64,33 @@ test('workspace diff matches text changes to the right files after a rename', (t
   assert.match(patches[summary.files.find((f) => f.path === 'z file')!.patchIndex!], /\+new/);
 });
 
+test('a branch started at the fetched origin tip reports only its own changes', (t) => {
+  const { git, write, diff } = repo(t);
+  write('base.md', 'one\n');
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  // Rodeo starts a task at origin's tip, which the local branch may trail.
+  git('switch', '-qc', 'rodeo/task');
+  write('upstream.md', 'a\nb\n');
+  git('add', '.');
+  git('commit', '-qm', 'upstream');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  assert.equal(diff().diffStat, 'Clean');
+  write('base.md', 'one\ntwo\n');
+  assert.deepEqual(diff().files.map((f) => f.path), ['base.md']);
+  assert.equal(diff().diffStat, '+1 -0');
+  git('commit', '-qam', 'work');
+  assert.equal(diff().diffStat, '+1 -0');
+  // Later commits on the local branch are not deletions made by the task.
+  git('switch', '-q', 'main');
+  write('local.md', 'x\n');
+  git('add', '.');
+  git('commit', '-qm', 'local');
+  git('switch', '-q', 'rodeo/task');
+  assert.deepEqual(diff().files.map((f) => f.path), ['base.md']);
+  assert.equal(diff().diffStat, '+1 -0');
+});
+
 test('staged content before the first commit and capped previews do not look clean', (t) => {
   const { git, write, diff } = repo(t);
   write('file', 'hello\n');
@@ -91,4 +118,85 @@ test('SmartShip lists individual files and refuses directories, secrets and unse
   for (const name of ['.', 'docs/', 'docs/.env']) await assert.rejects(execute(name), /Review the selected files/);
   git('add', 'docs/.env');
   await assert.rejects(execute('docs/notes.md'), /Unstage/);
+});
+
+test('SmartShip records a commit whose push failed instead of reporting that nothing happened', async t => {
+  const { SmartShipService } = await import('../src/services/smartShipService.js');
+  const { cwd, git, write } = repo(t);
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.com');
+  const runs: import('@rodeo/protocol').RunRecord[] = [];
+  const resolved: string[] = [];
+  const db = {
+    defaultRepoPath: cwd, getProject: () => undefined, listProjects: () => [],
+    upsertRun: (run: import('@rodeo/protocol').RunRecord) => runs.push(run),
+    resolveInboxItem: (id: string) => resolved.push(id),
+  };
+  const service = new SmartShipService(db as unknown as import('../src/db/database.js').RodeoDb, new GitService(), () => {});
+  write('notes.md', 'safe');
+  // There is no origin, so the push fails after the commit succeeds.
+  await assert.rejects(
+    service.executeCommitAndPush({ projectId: 'test', files: ['notes.md'], commitMessage: 'Add notes', inboxId: 'inbox-1' }),
+    /Committed on main, but the push failed\. The commit is saved locally\./,
+  );
+  assert.equal(git('log', '--format=%s').toString().trim(), 'Add notes');
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].status, 'error');
+  assert.match(runs[0].outcomeSummary, /push failed/);
+  assert.match(runs[0].instruction, /git commit[\s\S]*git push -u origin main/);
+  assert.deepEqual(resolved, []);
+});
+
+test('review shows numbered additions for untracked docs without staging them', async t => {
+  const { cwd, git, write } = repo(t);
+  write('tracked', 'before\n');
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  write('tracked', 'after\n');
+  fs.mkdirSync(path.join(cwd, 'docs'));
+  write('docs/promotion plan.md', '# Plan\n\nReview me');
+  write('docs/.env', 'sensitive');
+  write('docs/image.png', '\0binary');
+  fs.symlinkSync('.env', path.join(cwd, 'docs/link.md'));
+  const before = git('status', '--porcelain', '-uall');
+  const summary = await new GitService().getReviewDiff(cwd, 'main');
+  assert.equal(summary.error, undefined);
+  assert.equal(summary.truncated, false);
+  assert.equal(summary.diffStat, '+4 -1');
+  const doc = summary.files.find(f => f.path === 'docs/promotion plan.md')!;
+  assert.equal(doc.status, '??');
+  assert.equal(doc.additions, 3);
+  const patches = summary.rawDiff.split(/^(?=diff --git )/m);
+  assert.match(patches[doc.patchIndex!], /@@ -0,0 \+1,3 @@\n\+# Plan\n\+\n\+Review me/);
+  assert.match(patches[0], /\+after/);
+  assert.equal(summary.files.find(f => f.binary)?.path, 'docs/image.png');
+  assert.doesNotMatch(summary.rawDiff, /sensitive|link.md/);
+  assert.deepEqual(git('status', '--porcelain', '-uall'), before);
+});
+
+test('review shows whole patches past the summary cap and every untracked file', async t => {
+  const { cwd, git, write } = repo(t);
+  write('plan.md', 'x'.repeat(90000));
+  const first = await new GitService().getReviewDiff(cwd, 'main');
+  assert.equal(first.truncated, false);
+  assert.match(first.rawDiff, /\+x{90000}\n/);
+  assert.equal(first.files[0].additions, 1);
+
+  git('add', '.');
+  git('commit', '-qm', 'initial');
+  write('plan.md', 'y'.repeat(90000));
+  for (let i = 0; i < 70; i++) write('new-' + i + '.md', 'file ' + i + '\n');
+  const summary = await new GitService().getReviewDiff(cwd, 'main');
+  assert.equal(summary.error, undefined);
+  assert.equal(summary.truncated, false);
+  assert.equal(summary.diffStat, '+71 -1');
+  const patches = summary.rawDiff.split(/^(?=diff --git )/m);
+  assert.equal(patches.length, 71);
+  assert.match(patches[summary.files.find(f => f.path === 'plan.md')!.patchIndex!], /\+y{90000}\n/);
+  for (let i = 0; i < 70; i++) {
+    const file = summary.files.find(f => f.path === 'new-' + i + '.md')!;
+    assert.match(patches[file.patchIndex!], new RegExp('\\+file ' + i + '\n'));
+  }
+  // Summaries that feed prompts keep their cap.
+  assert.equal(new GitService().getDiffSummary(cwd).rawDiff.length, 80000);
 });

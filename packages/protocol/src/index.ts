@@ -1,11 +1,20 @@
+export * from './worktrees.js';
+import type { WorktreeSetup } from './worktrees.js';
 export * from './launchReferences.js';
+export * from './fileLinks.js';
 import type { MetricTarget, Measurement, MetricReading } from './goalMetrics.js';
 export * from './goalMetrics.js';
-export * from './goalProblems.js';
-export * from './goalWorkflow.js';
 export * from './pipeline.js';
 import type { Pipeline } from './pipeline.js';
-export type ProviderId = 'claude' | 'codex' | 'agy';
+import type { AcpAgent, ProviderId, RunProvider } from './agents.js';
+export * from './agents.js';
+export * from './contextWindow.js';
+export * from './qr.js';
+export * from './adminHealth.js';
+
+// The existing 'images' field also carries videos. Keeping named files in this
+// array makes older hosts reject unfamiliar attachments instead of silently omitting them.
+export type LaunchAttachment = string | { name: string; base64: string };
 
 export const launchImageLimits = {
   types: ['image/png', 'image/jpeg', 'image/webp'],
@@ -41,15 +50,40 @@ export interface SwarmMessage {
   id: string;
   targetId: string;
   author: string;
-  provider: ProviderId | 'user' | 'system';
+  provider: RunProvider | 'user' | 'system';
   roleKind?: 'user' | 'assistant' | 'tool';
   turnNumber?: number;
   text: string;
   toolSummary?: string;
+  steps?: LiveStepItem[];
   createdAt: string;
 }
 
+// While a turn is active, the runner reuses its reply row for status until the first delta.
+export function isReplyPlaceholder(message: SwarmMessage, setup?: WorktreeSetup) {
+  if (message.provider === 'user' || message.provider === 'system' ||
+      message.roleKind === 'user' || message.roleKind === 'tool') return false;
+  return message.text === '…' || message.text === 'Running tools…' ||
+    ((setup?.status === 'running' || setup?.status === 'ready') && message.text === setup.message);
+}
+
 export type SessionSortMode = 'latest_activity' | 'recent_used' | 'relevance' | 'oldest';
+
+export type ContextCategory = 'instructions' | 'skills' | 'files' | 'toolOutput' | 'conversation';
+
+/** One model request or window report. Missing measurements are never zero-filled. */
+export interface ContextWindow {
+  model?: string;
+  basis?: 'input' | 'response' | 'reported';
+  usedTokens?: number;
+  maxTokens?: number;
+  /** A model capacity fallback. The agent may compact earlier. */
+  maxSource?: 'model';
+  remainingTokens?: number;
+  /** Approximate shares of usedTokens from visible transcript text only. */
+  estimates?: Partial<Record<ContextCategory, number>>;
+  unknownTokens?: number;
+}
 
 export interface SessionTelemetry {
   nativeId?: string;
@@ -62,6 +96,7 @@ export interface SessionTelemetry {
   projectRootCwd: string;
   lastSubdirCwd?: string;
   contextTokens?: number;
+  contextWindow?: ContextWindow;
   outputTokens?: number;
   totalCostUsd?: number;
   totalDurationSec?: number;
@@ -73,18 +108,29 @@ export interface SessionTelemetry {
   transcriptPath?: string;
 }
 
+// Session detail only. Pending prompts aren't part of the agent's history yet.
+export interface QueuedSoloMessage {
+  id: string;
+  text: string;
+  interrupted?: boolean;
+}
+
 export interface SoloSession {
   id: string;
-  provider: ProviderId;
-  /** Blank fields leave this chat's model or effort to the CLI. */
+  ticket?: TicketLink;
+  provider: RunProvider;
+  /** This chat's model and effort. Blank fields leave the choice to the CLI. */
   settings?: AgentOptions;
+  autonomyMode?: AutonomyMode;
+  canChangeAutonomy?: boolean;
   nativeId?: string;
   title: string;
   summary: string;
-  origin: 'rodeo' | 'playbook' | 'watchdog' | 'discovered';
+  origin: 'rodeo' | 'playbook' | 'discovered';
   isInternalSubrun?: boolean;
   cwd: string;
   worktreePath?: string;
+  worktreeSetup?: WorktreeSetup;
   branchName?: string;
   leaseMode: LeaseMode;
   status: AgentRunStatus;
@@ -92,16 +138,28 @@ export interface SoloSession {
   transcriptPath?: string;
   telemetry?: SessionTelemetry;
   messages?: SwarmMessage[];
+  queuedMessages?: QueuedSoloMessage[];
   createdAt?: string;
   updatedAt: string;
   lastUsedAt?: string;
+}
+
+// Guest-only projection. Never send device paths, native IDs or local session metadata.
+export const guestQueueLimit = 3;
+export interface GuestSoloState {
+  providers: ProviderId[];
+  provider: ProviderId;
+  queue: { id: string; provider: ProviderId; text: string }[];
+  status: SoloSession['status'];
+  messages: SwarmMessage[];
+  progress: string;
 }
 
 export interface PendingApproval {
   id: string;
   targetType: 'solo';
   targetId: string;
-  provider: ProviderId;
+  provider: RunProvider;
   agentLabel: string;
   title: string;
   command: string;
@@ -114,38 +172,6 @@ export interface PlaybookStep {
   provider: ProviderId;
   role: string;
   instruction: string;
-}
-
-export interface Playbook {
-  id: string;
-  title: string;
-  tag: string;
-  description: string;
-  defaultRepoPath?: string;
-  workspaceMode?: WorkspaceMode;
-  autonomyMode?: AutonomyMode;
-  steps: PlaybookStep[];
-  cronSchedule?: string;
-  lastRunAt?: string;
-  lastRunSummary?: string;
-  createdAt: string;
-}
-
-export interface ActiveMonitor {
-  id: string;
-  title: string;
-  triggerType: 'command' | 'cron' | 'git_status';
-  triggerConfig: string;
-  checkCommand?: string;
-  targetRepo: string;
-  dispatchProvider: ProviderId;
-  dispatchLabel: string;
-  playbookId?: string;
-  promptTemplate: string;
-  enabled: boolean;
-  lastCheckedAt?: string;
-  lastStatus: string;
-  triggerCount: number;
 }
 
 export type RuleTargetFile = 'CLAUDE.md' | 'AGENTS.md' | '.gemini/rules/rodeo-learned.md';
@@ -180,22 +206,6 @@ export interface RsiBlueprint {
   fitnessGates: string;
   promotionGate: string;
   focusPresets?: RsiFocusPreset[];
-}
-
-export interface RsiLoop {
-  id: string;
-  title: string;
-  tag: string;
-  description: string;
-  provider: ProviderId;
-  targetRepo: string;
-  workspaceMode: WorkspaceMode;
-  blueprint: RsiBlueprint;
-  promptTemplate: string;
-  runCount: number;
-  lastRunAt?: string;
-  lastSessionId?: string;
-  createdAt: string;
 }
 
 export function compileRsiBlueprint(
@@ -233,7 +243,7 @@ export function compileRsiBlueprint(
 }
 
 // ============================================================================
-// RODEO V2 DOMAIN MODEL: PROJECTS, GOALS, ROUTINES, RUNS, INBOX & SAVED CHECKS
+// RODEO V2 DOMAIN MODEL: PROJECTS, GOALS, ROUTINES, RUNS & INBOX
 // ============================================================================
 
 export type ProjectEmblem = 'overlay' | 'segue' | 'nuance' | 'babylon' | 'rodeo' | 'generic';
@@ -287,7 +297,6 @@ export interface Project {
   repos: string[];
   primaryRepo: string;
   githubRemote?: string;
-  ciBranches: string[];
   ciStatus: string;
   dataSources: string[];
   shipCommands: ShipCommand[];
@@ -296,29 +305,85 @@ export interface Project {
   updatedAt: string;
 }
 
-export type IntegrationId = 'gitlab' | 'jira';
+// Live checkout details keyed by registered repository path, independent of GitHub Actions settings.
+export type ProjectVcs = Record<string,
+  | { kind: 'none' | 'unavailable' }
+  | { kind: 'git'; branch?: string; commit?: string; remote?: { name: string; webUrl?: string } }
+>;
 
+export const integrationIds = ['gitlab', 'github-pr', 'github', 'jira'] as const;
+export type IntegrationId = (typeof integrationIds)[number];
+export type ReviewSource = 'gitlab' | 'github-pr';
+
+export function isReviewSource(source: string): source is ReviewSource {
+  return source === 'gitlab' || source === 'github-pr';
+}
+
+export function isIntegrationId(id: string): id is IntegrationId {
+  return integrationIds.some(source => source === id);
+}
+
+export const defaultGithubQuery = 'assignee:@me';
 export const defaultJiraJql = 'assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC';
 
 export interface IntegrationSettings {
   gitlab: { enabled: boolean; host: string };
+  'github-pr': { enabled: boolean };
+  github: { enabled: boolean; query: string };
   // The Jira API token stays on the server. The browser only learns whether one is saved.
   jira: { enabled: boolean; site: string; email: string; jql: string; tokenSet: boolean };
+}
+
+export interface GithubUser {
+  login: string;
+  avatarUrl?: string;
+}
+
+// A local association, independent of code reviews and permission to update GitHub.
+export interface TicketLink {
+  id: string;
+  source: 'github' | 'jira' | 'external';
+  reference: string;
+  url: string;
+  title?: string;
+}
+
+export function parseTicketUrl(value: unknown) {
+  if (typeof value !== 'string') return;
+  const text = value.trim();
+  if (text.length > 2048 || !/^https?:\/\//i.test(text) || /[\s\\]/.test(text)) return;
+  try {
+    const url = new URL(text);
+    if (!url.username && !url.password) return url;
+  } catch {
+    return;
+  }
 }
 
 export interface WorkItem {
   id: string;
   source: IntegrationId;
-  kind: 'review' | 'assigned' | 'issue';
+  kind: 'review' | 'assigned' | 'authored' | 'issue';
   reference: string;
   title: string;
   url: string;
   project: string;
+  // GitHub keeps owner/repo in project even when the local project has a different name.
+  projectId?: string;
+  matchesGithubSearch?: boolean;
+  assignees?: GithubUser[];
+  labels?: string[];
+  createdAt?: string;
+  // Independent Solo sessions and Pipelines for this issue, newest first.
+  issueRuns?: IssueRun[];
   author?: string;
+  authorAvatarUrl?: string;
   status?: string;
   draft?: boolean;
   updatedAt: string;
+  // Shared review details for GitLab merge requests and GitHub pull requests.
   mr?: {
+    github?: { id: string; headOid: string; viewerDidAuthor: boolean };
     host: string;
     projectPath: string;
     iid: string;
@@ -341,6 +406,14 @@ export interface WorkItem {
   dismissed?: boolean;
 }
 
+export function isClosedGithubIssue(item: WorkItem) {
+  return item.source === 'github' && item.status === 'Closed';
+}
+
+export function isGithubProgressLabel(name: string) {
+  return /^(?:status\s*[:/]\s*)?(?:work[ _-]+)?in[ _-]+progress$/i.test(name.trim());
+}
+
 export interface WorkItemRun {
   runId: string;
   status: AgentRunStatus;
@@ -348,8 +421,16 @@ export interface WorkItemRun {
   provider?: string;
 }
 
+export interface IssueRun extends WorkItemRun {
+  title: string;
+  sessionId: string;
+  sessionKind: 'solo' | 'pipeline';
+  provider: RunProvider;
+}
+
 export interface WorkQueue {
   enabled: IntegrationId[];
+  githubViewer?: GithubUser;
   items: WorkItem[];
   errors: Partial<Record<IntegrationId, string>>;
   fetchedAt?: string;
@@ -402,9 +483,12 @@ export interface Goal extends MetricTarget {
   updatedAt: string;
 }
 
-export type RoutineTriggerKind = 'event' | 'schedule' | 'check' | 'manual';
-export type RoutineShape = 'prompt' | 'pipeline' | 'blueprint' | 'saved_check';
+export type RoutineTriggerKind = 'event' | 'schedule' | 'manual';
+/** What a routine does: run a command, read metrics, or ask an agent (the other three). */
+export type RoutineShape = 'command' | 'metrics' | 'prompt' | 'pipeline' | 'blueprint';
 export type RoutineGateMode = 'auto' | 'plan_inbox' | 'worktree_inbox';
+/** What a failed command or an incomplete metrics report leads to. */
+export type RoutineOnFail = 'save' | 'inbox' | 'agent';
 
 export interface Routine {
   id: string;
@@ -417,13 +501,17 @@ export interface Routine {
   cronExpr?: string;
   catchUpOnWake: boolean;
   checkCommand?: string;
-  checkIntervalMin?: number;
+  reportSources?: ReportSource[];
+  reportPeriod?: ReportPeriod;
+  reportView?: ReportView;
+  onFail?: RoutineOnFail;
   dedupeCursor?: string;
   lastScheduledSlot?: string;
   shape: RoutineShape;
   provider: ProviderId;
   workspaceMode: WorkspaceMode;
   gateMode: RoutineGateMode;
+  /** The agent's instruction. For commands and metrics it applies when onFail is agent. */
   promptTemplate: string;
   steps?: PlaybookStep[];
   blueprint?: RsiBlueprint;
@@ -475,21 +563,23 @@ export function hasCronSchedule(routine: Pick<Routine, 'triggerKind' | 'cronExpr
 export type RunOrigin =
   | 'problem'
   | 'quick_launch'
+  | 'live'
   | 'routine_ci'
   | 'routine_cron'
-  | 'routine_check'
+  | 'routine_fix'
   | 'routine_manual'
   | 'ship_command'
   | 'discovered_cli';
 
 export interface RunRecord {
   id: string;
+  ticket?: TicketLink;
   projectId: string;
   goalId?: string;
   routineId?: string;
   sessionId?: string;
-  sessionKind: 'solo' | 'pipeline' | 'ship' | 'check';
-  provider: ProviderId | 'shell';
+  sessionKind: 'solo' | 'pipeline' | 'ship';
+  provider: RunProvider | 'shell';
   origin: RunOrigin;
   originLabel: string;
   title: string;
@@ -501,7 +591,6 @@ export interface RunRecord {
   diffStat: string;
   outcomeSummary: string;
   measuredValue?: string;
-  costUsd?: number;
   prUrl?: string;
   externalEventId?: string;
   nativeId?: string;
@@ -511,17 +600,33 @@ export interface RunRecord {
   updatedAt: string;
 }
 
+export type InboxEntry =
+  | ({ type: 'action' } & InboxItem)
+  | ({ type: 'briefing' } & Briefing);
+
+export interface Briefing {
+  id: string;
+  projectId: string;
+  routineId: string;
+  sessionId: string;
+  title: string;
+  preview: string;
+  createdAt: string;
+  status: 'unread' | 'read' | 'archived';
+}
+
 export type InboxItemKind =
   | 'ci_fix_ready'
   | 'plan_approval'
   | 'goal_scorecard'
-  | 'check_digest';
+  | 'routine_failed';
 
 export type InboxPrimaryAction =
   | 'ship_commit_push'
   | 'resume_approve'
   | 'open_draft_pr'
   | 'spawn_fix_run'
+  | 'open_goal'
   | 'acknowledge';
 
 export interface InboxItem {
@@ -538,6 +643,10 @@ export interface InboxItem {
   primaryAction: InboxPrimaryAction;
   primaryLabel: string;
   measuredValue?: string;
+  choices?: string[];
+  gatePartId?: string;
+  gateKind?: string;
+  gateRevision?: number;
   repoPath?: string;
   status: 'open' | 'resolved' | 'dismissed';
   createdAt: string;
@@ -555,35 +664,33 @@ export interface ReportSnapshot {
   notices: string[];
 }
 
-export interface SavedCheckEntry {
-  report?: ReportSnapshot;
+export type ReportSource = 'supabase' | 'ga4' | 'searchConsole' | 'chatSessions';
+export type ReportPeriod = 'previousWeek' | 'last7Days';
+
+/** One result of a routine. */
+export interface RoutineReading {
   id: string;
-  seriesId: string;
+  routineId: string;
+  /** The agent run that produced this result, or that a failed one started. */
   runId?: string;
   summary: string;
   measuredValue?: string;
   status: 'ok' | 'warn';
   rawOutput?: string;
+  report?: ReportSnapshot;
   createdAt: string;
 }
 
-export type ReportSource = 'supabase' | 'ga4' | 'searchConsole' | 'chatSessions';
-export type ReportPeriod = 'previousWeek' | 'last7Days';
-
-export interface SavedCheckSeries {
-  targetRepo?: string;
-  reportSources?: ReportSource[];
-  reportPeriod?: ReportPeriod;
-  reportView?: ReportView;
+export interface RoutineView extends Routine {
+  /** Latest first. */
+  readings: RoutineReading[];
+  running?: boolean;
   setupNeeded?: string[];
-  id: string;
-  projectId: string;
-  routineId?: string;
-  title: string;
-  command?: string;
-  trendSummary: string;
-  lastRunAt?: string;
-  entries: SavedCheckEntry[];
+}
+
+/** Commands and metrics save readings. Every other shape starts an agent. */
+export function savesReadings(routine: Pick<Routine, 'shape'>) {
+  return routine.shape === 'command' || routine.shape === 'metrics';
 }
 
 export interface SmartShipFileCandidate {
@@ -639,7 +746,7 @@ export interface SearchHit {
   nativeId?: string;
   title: string;
   subtitle: string;
-  provider?: ProviderId;
+  provider?: RunProvider;
   cwd?: string;
   gitBranch?: string;
   createdAt?: string;
@@ -668,7 +775,6 @@ export interface BootstrapStatus {
   defaultAutonomy: AutonomyMode;
 }
 
-export const agentNames = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity' } as const;
 export const agentEfforts = {
   claude: ['low', 'medium', 'high', 'xhigh', 'max'],
   codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
@@ -731,8 +837,9 @@ export const initialAgents: AgentDefaults = {
 // Blank agent options keep the model and effort saved in System → Overview.
 export interface LaunchPreferences {
   projectId: string;
-  provider: ProviderId | '';
+  provider: RunProvider | '';
   pipeline: boolean;
+  mode?: 'auto' | 'solo';
   gateMode: RoutineGateMode;
   worktree: boolean;
   agentOptions: Partial<Record<ProviderId, AgentOptions>>;
@@ -746,223 +853,31 @@ export const initialLaunchPreferences: LaunchPreferences = {
   agentOptions: {},
 };
 
-export interface DesignOption {
-  name: string;
-  tradeoff: string;
-  steps?: { title: string; deliverable: string }[];
+export interface WorkSignal {
+  state: 'live' | 'review' | 'waiting' | 'error';
+  label: string;
 }
 
-export interface DesignComparison {
-  reviewer: 'claude';
-  authors: { A: 'claude' | 'codex'; B: 'claude' | 'codex' };
-  recommendation: 'A' | 'B' | 'combined';
-  rationale: string;
-  assessments: { preference: 'A' | 'B' | 'tie'; reason: string }[];
-  synthesis?: { fromA: string; fromB: string; resolution: string };
-  activity?: UpgradeActivity[];
+const signalPriority = { live: 4, review: 3, error: 2, waiting: 1 };
+export function leadingSignal(items: (WorkSignal | undefined)[]) {
+  return items.reduce<WorkSignal | undefined>(
+    (best, item) => (item && (!best || signalPriority[item.state] > signalPriority[best.state]) ? item : best),
+    undefined
+  );
 }
 
-export interface ProblemPlan {
-  title: string;
-  objective: string;
-  approaches: DesignOption[];
-  comparison?: DesignComparison;
-  steps: { title: string; deliverable: string }[];
-  criteria: string[];
-}
-
-export type ProblemStreamEvent =
-  | { type: 'activity'; event: UpgradeActivity }
-  | { type: 'problem'; problem: ExecutionPlan }
-  | { type: 'discovery'; discovery: number }
-  | { type: 'error'; message: string };
-
-export interface ProblemReview {
-  reviewer?: ProviderId;
-  evaluationId?: string;
-  activity?: UpgradeActivity[];
-  summary: string;
-  checks: { status: 'pass' | 'fail' | 'unknown'; evidence: string }[];
-  nextStep: string;
-  reviewedAt: string;
-  evidenceId: string;
-  diffStat: string;
-  partial: boolean;
-}
-
-export interface EvaluationRule {
-  stage: 'review' | 'observe';
-  checks: string[];
-}
-
-export interface EvaluationContract {
-  baseCommit: string;
-  rules: EvaluationRule[]; // Same order as plan.criteria
-}
-
-export interface ProblemEvaluation {
-  id: string;
-  evidenceId: string;
-  startedAt: string;
-  finishedAt: string;
-  checks: {
-    command: string;
-    status: 'pass' | 'fail' | 'unknown';
-    exitCode: number | null;
-    durationMs: number;
-    output: string;
-  }[];
-  invalidated?: boolean;
-}
-
-export interface ProblemObservation {
-  criterion: number;
-  status: 'pass' | 'fail';
-  source: string;
-  evidence: string;
-  observedAt: string;
-  evidenceId: string;
-}
-
-export interface ProblemAttempt {
-  automaticRevision?: boolean;
-  evaluations?: ProblemEvaluation[];
-  observations?: ProblemObservation[];
-  activity?: UpgradeActivity[];
-  sessionId: string;
-  runId: string;
-  provider: ProviderId;
-  startedAt: string;
-  direction: string;
-  result?: string;
-  review?: ProblemReview;
-  earlierReviews?: ProblemReview[];
-}
-
-export function requiredChecks(contract?: EvaluationContract) {
-  return [...new Set(contract?.rules.flatMap((rule) => rule.checks))];
-}
-
-export function evaluationState(
-  contract: EvaluationContract | undefined,
-  attempt?: ProblemAttempt,
-  stale = false
-) {
-  const evaluation = attempt?.evaluations?.at(-1);
-  const review = attempt?.review;
-  const commands = requiredChecks(contract);
-  const verified =
-    !commands.length ||
-    (!stale &&
-      !!evaluation &&
-      !evaluation.invalidated &&
-      commands.every((command) =>
-        evaluation.checks.some((c) => c.command === command && c.status === 'pass')
-      ));
-  const reviewed =
-    !stale &&
-    verified &&
-    !!review &&
-    (!commands.length ||
-      (review.evaluationId === evaluation?.id && review.evidenceId === evaluation?.evidenceId));
-  const ready =
-    reviewed &&
-    review.checks.every((c, i) => contract?.rules[i].stage === 'observe' || c.status === 'pass');
-  const grades = (reviewed ? review.checks : []).map<
-    ProblemReview['checks'][number] & { observation?: ProblemObservation }
-  >((c, i) => {
-    if (contract?.rules[i].stage !== 'observe') return c;
-    const observation = attempt?.observations?.findLast(
-      (o) => o.criterion === i && o.evidenceId === review?.evidenceId
-    );
-    return observation
-      ? { ...observation, observation }
-      : { status: 'unknown', evidence: 'Waiting for observed results.' };
-  });
-  const passed = grades.filter((c) => c.status === 'pass').length;
-  return {
-    commands,
-    evaluation,
-    verified,
-    ready,
-    grades,
-    passed,
-    complete: ready && passed === grades.length,
-  };
-}
-
-export * from './investigation.js';
-export * from './investigationKnowledge.js';
-export * from './actions.js';
-export * from './goalResults.js';
-export * from './goalGraph.js';
-
-// Dashboard envelope shared by questions, action workspaces and execution plans.
-export interface WorkSummary {
-  actionOrigin?: import('./actions.js').ActionOrigin;
-  actionState?: import('./actions.js').GoalActionState;
-  lastCheck?: { at: string; summary: string; hasEarlier: boolean; stage?: string };
-  actionPlanId?: string;
-  latestSessionId?: string;
-  reviewed?: boolean;
-  goalId?: string;
-  priority?: number;
-  dropReason?: string;
-  effect?: import('./goalProblems.js').GoalEffect;
-  kind?: import('./goalProblems.js').ProblemSuggestion['kind'];
-  suggestionId?: string;
-  investigation?: 'Answered' | 'Supervising' | 'Answer ready' | 'Partial answer' | 'Input needed' | 'Paused' | 'Next step' | 'Open' | 'Investigating' | 'Review' | 'Decided' | 'New evidence' | 'Retry' | 'Proposals';
-  origin?: {id: string; round: number; actionPlanId?: string};
-  attemptCount?: number;
-  id: string;
-  projectId: string;
-  title: string;
-  revision: number;
-  acceptedAt?: string;
-}
-
-export interface TrashedProblem extends Pick<WorkSummary, 'id' | 'projectId' | 'title' | 'revision'> {
-  collection: 'investigations' | 'problems';
-  deletedAt: string;
-}
-
-export interface ExecutionPlan extends WorkSummary {
-  originSuperseded?: boolean;
-  evidenceStale?: boolean;
-  availableChecks?: string[];
-  contract?: EvaluationContract;
-  planActivity?: UpgradeActivity[];
-  prompt: string;
-  repo: string;
-  plan: ProblemPlan;
-  approach?: number;
-  attempts: ProblemAttempt[];
-  status?: AgentRunStatus;
-  latestResult?: string;
-}
-
-export type ProblemAction = { revision: number } & (
-  | {
-      action: 'start';
-      provider: ProviderId;
-      approach: number;
-      direction: string;
-      contract?: EvaluationContract;
-    }
-  | ({ action: 'observe' } & Pick<ProblemObservation, 'criterion' | 'status' | 'source' | 'evidence'>)
-  | { action: 'review' | 'accept' | 'compare' | 'verify' }
-);
+export type * from './investigation.js';
+export type * from './goalGraph.js';
+export type * from './claims.js';
+export type * from './goalParts.js';
 
 export interface DashboardSnapshot {
-  goalChecks?: Record<string, import('./goalProblems.js').GoalCheck>;
-  workSignals?: Record<string,import('./goalProblems.js').WorkSignal>;
+  /** Session host OS and architecture, e.g. "macOS arm64". Older hosts omit it. */
+  machinePlatform?: string;
+  goalParts?: Record<string, import('./goalParts.js').GoalPartsSummary>;
+  workSignals?: Record<string, import('./goalParts.js').WorkSignal>;
   investigationsEnabled?: boolean;
-  problems?: WorkSummary[];
-  goalResults?: import('./goalResults.js').GoalResult[];
-  goalActions?: import('./actions.js').GoalActionSummary[];
-  suggestions?: import('./goalProblems.js').ProblemSuggestion[];
-  problemTrash?: TrashedProblem[];
-  independentInvestigationSteps?: boolean;
+  acpAgents?: AcpAgent[];
   agentDefaults?: AgentDefaults;
   mrReview?: MrReviewSettings;
   launchPreferences?: LaunchPreferences;
@@ -971,19 +886,15 @@ export interface DashboardSnapshot {
   projectSuggestions?: ProjectSuggestion[];
   workQueue?: WorkQueue;
   goals: Goal[];
-  routines: Routine[];
+  routines: RoutineView[];
   runs: RunRecord[];
   /** Total non-pipeline runs; `runs` is only the most recent window. */
   runsTotal?: number;
-  inbox: InboxItem[];
-  savedChecks: SavedCheckSeries[];
+  inbox: InboxEntry[];
   pipelines?: Pipeline[];
   solos: SoloSession[];
   approvals: PendingApproval[];
-  playbooks: Playbook[];
-  monitors: ActiveMonitor[];
   rules: LearnedRule[];
-  rsiLoops?: RsiLoop[];
   runtimes: {
     claude: { installed: boolean; path?: string; activeCount: number; vmAuthConfigured?: boolean };
     codex: { installed: boolean; path?: string; activeCount: number; vmAuthConfigured?: boolean };
@@ -994,6 +905,7 @@ export interface DashboardSnapshot {
 }
 
 export type ClientWsMessage =
+  | { type: 'session.watch'; mode: 'summary' | 'delta' }
   | {
       type: 'pty.attach';
       ptyKey: string;
@@ -1006,6 +918,7 @@ export type ClientWsMessage =
       rows?: number;
     }
   | { type: 'pty.replay'; ptyKey: string }
+  | { type: 'pty.detach'; ptyKey: string }
   | { type: 'pty.input'; ptyKey: string; data: string }
   | { type: 'pty.resize'; ptyKey: string; cols: number; rows: number }
   | { type: 'pty.kill'; ptyKey: string }
@@ -1024,10 +937,11 @@ export interface LiveStepItem {
 export interface LiveRunProgress {
   targetId: string;
   messageId?: string;
-  provider: ProviderId;
+  provider: RunProvider;
   pid?: number;
   model?: string;
   contextTokens?: number;
+  contextWindow?: ContextWindow;
   outputTokens?: number;
   costUsd?: number;
   phase: 'starting' | 'thinking' | 'tool_running' | 'tool_result' | 'responding' | 'waiting_api' | 'done';
@@ -1041,16 +955,24 @@ export interface LiveRunProgress {
 }
 
 export type ServerWsMessage =
+  | { type: 'memory.changed' }
   | { type: 'state.updated' }
+  // Work finished or waits for its owner. Pages play a sound, even hidden ones that skip refreshes.
+  | { type: 'work.ready' }
   | { type: 'message.created'; targetId: string; message: SwarmMessage }
   | { type: 'message.delta'; targetId: string; messageId: string; delta: string }
-  | { type: 'session.progress'; progress: LiveRunProgress }
+  // Delta clients prepend this many trailing steps from the previous frame for
+  // the same target. Initial delivery and reconnect always carry a full window.
+  | { type: 'session.progress'; progress: LiveRunProgress; retainedSteps?: number }
   | { type: 'pty.output'; ptyKey: string; data: string }
   | { type: 'pty.exit'; ptyKey: string; exitCode: number }
+  | { type: 'live.item'; threadId: string; item: LiveItem }
+  // What the host is doing for the latest Live question. No step means the turn ended without an answer.
+  | { type: 'live.activity'; threadId: string; step?: string }
   | { type: 'toast'; message: string; level?: 'info' | 'success' | 'warn' };
 
 // System configuration history is independent of application releases and run telemetry.
-export type DefinitionKind = 'agent' | 'mr_review' | 'project' | 'goal' | 'routine' | 'rule' | 'check';
+export type DefinitionKind = 'agent' | 'mr_review' | 'project' | 'goal' | 'routine' | 'rule';
 
 export interface DefinitionRef {
   kind: DefinitionKind;
@@ -1066,7 +988,7 @@ export interface DefinitionChange extends DefinitionRef {
 export interface SystemLogEntry {
   id: number;
   createdAt: string;
-  source: 'Server' | 'Scheduler' | 'Runs' | 'Checks' | 'Upgrades' | 'History';
+  source: 'Server' | 'Scheduler' | 'Runs' | 'Upgrades' | 'History';
   level: 'info' | 'warning' | 'error';
   message: string;
   projectId: string | null;
@@ -1135,6 +1057,10 @@ export interface AgentQuota {
   provider: ProviderId;
   checkedAt: string;
   groups: { name: string; windows: QuotaWindow[] }[];
+  /** Account-wide balance, separate from included usage and rate-limit resets. */
+  credits?: { balance: number; currency?: string } | 'unlimited' | 'available' | 'none' | 'unavailable';
+  resetCredits?: number;
+  extraUsage?: { used: number; limit?: number; currency: string } | 'disabled';
   notice?: string;
 }
 
@@ -1169,8 +1095,9 @@ export interface TokenUsageHistory {
 export type DefinitionDraft =
   | ({ kind: 'goal' } & Pick<Goal,
       'title' | 'metricLabel' | 'baselineValue' | 'targetValue' | 'direction' | 'brief' | 'additionalMetrics'>)
-  | ({ kind: 'routine'; shape: 'prompt' | 'saved_check' } & Pick<Routine,
-      'title' | 'triggerKind' | 'cronExpr' | 'catchUpOnWake' | 'checkCommand' | 'provider' | 'promptTemplate'>);
+  | ({ kind: 'routine'; shape: 'prompt' | 'command' | 'metrics' } & Pick<Routine,
+      | 'title' | 'triggerKind' | 'cronExpr' | 'catchUpOnWake' | 'checkCommand' | 'reportSources'
+      | 'onFail' | 'provider' | 'promptTemplate'>);
 
 export type VmAccountProvider = 'claude' | 'agy';
 export type VmAccountAction = 'connect' | 'test' | 'disconnect' | 'cancel';
@@ -1182,3 +1109,37 @@ export interface VmAccount {
   busy: boolean;
   message?: string;
 }
+
+export interface TransferExport {
+  folder: string;
+  providers: ProviderId[];
+  history: boolean;
+}
+
+export interface TransferPreview {
+  fingerprint: string;
+  projects: { name: string; existing: boolean }[];
+  repos: { source: string; destination: string; project: string; remote?: string; existing: boolean }[];
+  files: string[];
+  historyFiles: number;
+  runs: number;
+}
+
+export interface TransferImport {
+  file: string;
+  fingerprint: string;
+  repos: { source: string; destination: string; clone: boolean }[];
+}
+
+export interface TransferResult {
+  projects: number;
+  runs: number;
+  files: number;
+  skipped: string[];
+  cloned: number;
+  file?: string;
+}
+import type { LiveItem } from './live.js';
+export * from './memory.js';
+export * from './library.js';
+export * from './live.js';

@@ -1,30 +1,49 @@
+import { homeCopy, homePath, languages } from '../homeLanguages';
+import { useHomeText } from '../homeLocales/context';
 import React, { useEffect, useState } from 'react';
-import { Dialog } from '@base-ui/react/dialog';
-import { Github, LayoutGrid, X } from 'lucide-react';
+import { Button } from './ui/button';
+import { Github, LayoutGrid } from 'lucide-react';
 import type { User } from '@supabase/auth-js';
-import { currentUser, identity, signInWithGitHub, type Identity } from '../cloud/supabase';
+import { currentUser, identity, signIn, type Identity, type SignInProvider } from '../cloud/supabase';
+import { sitePaths } from '../siteLinks';
 
 export function Avatar({ who }: { who: Identity }) {
-  if (who.avatar) return <img className="account-avatar" src={who.avatar} alt="" referrerPolicy="no-referrer" />;
+  const [failed, setFailed] = useState<string>();
+  if (who.avatar && who.avatar !== failed) {
+    return <img className="account-avatar" src={who.avatar} alt="" referrerPolicy="no-referrer" onError={() => setFailed(who.avatar)} />;
+  }
+  const initials = who.name.split(/\s+/).slice(0, 2).map(part => Array.from(part)[0]).join('').toUpperCase();
   return (
     <span className="account-avatar" aria-hidden="true">
-      {who.name.slice(0, 1).toUpperCase()}
+      {initials}
     </span>
   );
 }
 
-export function SignInPanel({ next, title, notice }: { next: string; title: React.ReactNode; notice?: string }) {
-  const [busy, setBusy] = useState(false);
+export function SignInPanel({ next, title, notice, description }: { description?: string; next: string; title: React.ReactNode; notice?: string }) {
+  const t = useHomeText();
+  const prefix = homePath(languages.find(code => homeCopy[code] === t) ?? 'en').slice(0, -1);
+  const [busy, setBusy] = useState<SignInProvider>();
   const [error, setError] = useState<string>();
 
-  async function start() {
-    setBusy(true);
+  // Back from the provider can restore this page with both buttons still disabled.
+  useEffect(() => {
+    const reset = (event: PageTransitionEvent) => {
+      if (event.persisted) setBusy(undefined);
+    };
+    window.addEventListener('pageshow', reset);
+    return () => window.removeEventListener('pageshow', reset);
+  }, []);
+
+  async function start(provider: SignInProvider) {
+    if (busy) return;
+    setBusy(provider);
     setError(undefined);
     try {
-      await signInWithGitHub(next);
+      await signIn(provider, next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not reach GitHub sign-in.');
-      setBusy(false);
+      setError(e instanceof Error ? e.message : t.signError);
+      setBusy(undefined);
     }
   }
 
@@ -37,26 +56,34 @@ export function SignInPanel({ next, title, notice }: { next: string; title: Reac
           {notice}
         </p>
       )}
-      <p>
-        Pair your Macs, reach them from anywhere and connect them to runners. Local Rodeo stays free and never needs an
-        account.
-      </p>
-      <button type="button" className="account-button primary large" onClick={start} disabled={busy}>
-        <Github size={16} aria-hidden="true" />
-        {busy ? 'Opening GitHub…' : 'Continue with GitHub'}
-      </button>
+      <p>{description || t.signIntro}</p>
+      <div className="signin-providers">
+        <Button variant="outline" type="button" className="account-button" onClick={() => start('google')} disabled={!!busy}>
+          <img src="/google-g.png" alt="" width="20" height="20" />
+          {busy === 'google' ? t.openingGoogle : t.signGoogle}
+        </Button>
+        <Button variant="outline" type="button" className="account-button" onClick={() => start('github')} disabled={!!busy}>
+          <Github size={20} aria-hidden="true" />
+          {busy === 'github' ? t.openingGithub : t.signGithub}
+        </Button>
+      </div>
       {error && (
         <p className="signin-error" role="alert">
           {error}
         </p>
       )}
-      <p className="signin-fine">Rodeo reads your GitHub name, avatar and email. It gets no access to your repositories.</p>
+      <p className="signin-fine">{t.signPrivacy}</p>
+      <nav className="signin-links" aria-label={t.policies}>
+        <a href={prefix + sitePaths.terms}>{t.termsTitle}</a>
+        <a href={prefix + sitePaths.privacy}>{t.policyTitle}</a>
+      </nav>
     </div>
   );
 }
 
 // Header control for the public homepage. The local app renders HomePage without it.
 export function AccountButton() {
+  const t = useHomeText();
   const [user, setUser] = useState<User | null>();
 
   useEffect(() => {
@@ -70,26 +97,15 @@ export function AccountButton() {
       <span className="account-actions">
         <a className="account-button" href="/dashboard">
           <LayoutGrid size={15} aria-hidden="true" />
-          Dashboard
+          {t.dashboard}
         </a>
-        <a href="/dashboard" aria-label={'Signed in as ' + who.name}>
+        <a href="/dashboard" aria-label={t.signedAs.replace('{name}', () => who.name)}>
           <Avatar who={who} />
         </a>
       </span>
     );
   }
   return (
-    <Dialog.Root>
-      <Dialog.Trigger className="account-button primary">Sign in</Dialog.Trigger>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="signin-backdrop" />
-        <Dialog.Popup className="signin-dialog">
-          <Dialog.Close className="signin-close" aria-label="Close">
-            <X size={16} aria-hidden="true" />
-          </Dialog.Close>
-          <SignInPanel next="/dashboard" title={<Dialog.Title>Sign in to Rodeo</Dialog.Title>} />
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <a className="account-button primary" href="/login">{t.signIn}</a>
   );
 }

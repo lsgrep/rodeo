@@ -3,32 +3,35 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { initialAgents, type DashboardSnapshot } from '@rodeo/protocol';
+import { initialAgents, type AgentQuota, type DashboardSnapshot } from '@rodeo/protocol';
 import { AgentSettings, VmConnection } from '../src/components/AgentSettings.tsx';
 import { LaunchModelMenu, launchOptions } from '../src/components/LaunchOptions.tsx';
 
-test('Apple VM settings show read-only readiness for a remote Mac', t => {
+test('remote agent settings show snapshot readiness and keep container sign-in on the host', (t) => {
   const runtime = { installed: true, activeCount: 0, vmAuthConfigured: true };
   const snapshot = {
     systemVersion: 1,
-    runtimes: { codex: runtime, claude: { ...runtime, vmAuthConfigured: false }, agy: runtime },
+    runtimes: { claude: runtime, codex: runtime, agy: { ...runtime, vmAuthConfigured: false } },
   } as DashboardSnapshot;
-  const render = (hostname: string) => {
-    const window = { location: { hostname }, sessionStorage: { getItem: () => 'local' } };
-    Object.assign(globalThis, { window });
+  const render = (origin: string) => {
+    Object.assign(globalThis, { window: { location: new URL(origin), sessionStorage: { getItem: () => 'token' } } });
     return renderToStaticMarkup(React.createElement(AgentSettings, {
-      snapshot, revision: 1, refreshSnapshot: async () => {}, children: () => null,
+      snapshot, revision: 0, refreshSnapshot: async () => {}, children: () => null,
     }));
   };
   t.after(() => { Reflect.deleteProperty(globalThis, 'window'); });
-  const remote = render('mac.remote.rdo.run');
-  assert.equal(remote.match(/>Configured</g)?.length, 2);
-  assert.equal(remote.match(/>Not ready</g)?.length, 1);
-  assert.match(remote, /Manage VM accounts on the Mac running Rodeo/);
-  assert.doesNotMatch(remote, /Checking VM account|Retrying|vm-actions/);
-  const local = render('localhost');
-  assert.match(local, /Checking VM account/);
-  assert.doesNotMatch(local, /Manage VM accounts/);
+
+  const remote = render('https://cedar-ridge.remote.rdo.run');
+  const cards = remote.split('<article');
+  assert.match(cards.find(card => card.includes('quota-claude'))!, />Configured<\/span>/);
+  assert.match(cards.find(card => card.includes('quota-agy'))!, />Not ready<\/span>/);
+  assert.match(remote, /Manage container sign-in on the host computer/);
+  assert.doesNotMatch(remote, /Checking container account|Retrying|vm-actions/);
+  assert.match(remote, /Use Claude by default/);
+
+  const local = render('http://127.0.0.1:4310');
+  assert.match(local, /Checking container account/);
+  assert.doesNotMatch(local, /Manage container sign-in on the host computer/);
 });
 
 test('Antigravity shows browser handoff and quota failure separately from sign-in failure', () => {
@@ -57,6 +60,7 @@ test('Antigravity highlights the chosen model family without hiding the other qu
       quota: {
         provider: 'agy',
         checkedAt: '2026-12-15T01:00:00Z',
+        credits: { balance: 2500 },
         groups: [
           { name: 'Gemini Models', windows: [{ label: 'Weekly', remainingPercent: 60 }] },
           { name: 'Claude and GPT models', windows: [{ label: 'Weekly', remainingPercent: 0 }] },
@@ -65,8 +69,45 @@ test('Antigravity highlights the chosen model family without hiding the other qu
     })
   );
   const [visible, extra] = html.split('<details');
-  assert.match(visible, /Mac quota.*Claude and GPT.*0% left/);
+  assert.ok(visible.includes('AI credits') && visible.includes((2500).toLocaleString() + ' left'));
+  assert.doesNotMatch(extra, /AI credits/);
+  assert.match(visible, /Host quota.*Claude and GPT.*0% left/);
   assert.match(extra, /Gemini Models.*60% left/);
+});
+
+function renderCredits(fields: Partial<AgentQuota>) {
+  return renderToStaticMarkup(React.createElement(QuotaUsage, {
+    quota: { provider: 'codex', checkedAt: '2026-12-15T01:00:00Z', groups: [], ...fields },
+  }));
+}
+
+test('credit balances stay visible without meters and distinguish zero, unknown and unlimited', () => {
+  const html = renderCredits({ credits: { balance: 0 }, resetCredits: 2 });
+  assert.match(html, />Credits<.*>0 left<.*>Reset credits<.*>2 left</);
+  assert.doesNotMatch(html, /meter|No limits/);
+  assert.match(renderCredits({ credits: 'unlimited', resetCredits: 0 }), /Unlimited.*Reset credits.*0 left/);
+  assert.match(renderCredits({ credits: 'unavailable' }), /Credits.*Not reported/);
+  assert.doesNotMatch(renderCredits({ notice: 'CLI not installed.' }), /Credits|0 left/);
+});
+
+test('Claude shows actual credit amounts or a link to check, independently of extra usage', () => {
+  const money = (n: number) => n.toLocaleString(undefined, { style: 'currency', currency: 'USD' });
+  const html = renderCredits({
+    provider: 'claude',
+    credits: 'unavailable',
+    extraUsage: { used: 3.9, limit: 50, currency: 'USD' },
+  });
+  assert.ok(html.includes('href="https://claude.ai/settings/usage"'));
+  assert.ok(html.includes(money(3.9) + ' of ' + money(50) + ' used'));
+  assert.doesNotMatch(html, /left|No limits/);
+  const balance = renderCredits({
+    provider: 'claude',
+    credits: { balance: 1.25, currency: 'USD' },
+    extraUsage: 'disabled',
+  });
+  assert.ok(balance.includes(money(1.25) + ' left'));
+  assert.match(balance, /Extra usage.*Disabled/);
+  assert.doesNotMatch(balance, /Check in Claude/);
 });
 
 test('the agent header chooses a default, with model, effort and quota on each card', () => {
@@ -159,15 +200,4 @@ test('the Inbox composer shows the current model and effort and only keeps choic
   const antigravity = render('agy', agy, { model: 'gemini-4-carbon-high', effort: '' });
   assert.match(antigravity, />gemini-4-carbon-high</);
   assert.match(antigravity, /aria-label="Antigravity model, currently gemini-4-carbon-high"/);
-});
-
-test('the chat menu shows CLI reports until the user overrides them', () => {
-  const render = (model: string, effort: string) => renderToStaticMarkup(
-    React.createElement(LaunchModelMenu, {
-      provider: 'codex', defaults: initialAgents.codex, models: ['first', 'second'],
-      reported: { model: 'first', effort: 'high' }, value: { model, effort }, onChange() {},
-    })
-  );
-  assert.match(render('', ''), /currently first · High/);
-  assert.match(render('second', 'xhigh'), /currently second · Extra high/);
 });

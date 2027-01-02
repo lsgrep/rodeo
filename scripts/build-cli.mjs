@@ -9,6 +9,9 @@ const server = JSON.parse(await readFile('apps/server/package.json', 'utf8'));
 const cli = JSON.parse(await readFile('apps/cli/package.json', 'utf8'));
 const dependencies = { ...server.dependencies };
 delete dependencies['@rodeo/protocol'];
+// Semantic memory matching needs about 450 MB and a model download. Without it, recall matches words.
+const external = Object.keys(dependencies);
+delete dependencies['@huggingface/transformers'];
 
 await rm(out, { recursive: true, force: true });
 await mkdir(out, { recursive: true });
@@ -23,8 +26,11 @@ await build({
   target: 'node24',
   format: 'esm',
   bundle: true,
-  alias: { '@rodeo/protocol': resolve('packages/protocol/src/index.ts') },
-  external: Object.keys(dependencies),
+  alias: {
+    '@rodeo/protocol/pro': resolve('packages/protocol/src/pro.ts'),
+    '@rodeo/protocol': resolve('packages/protocol/src/index.ts'),
+  },
+  external,
 });
 
 // The bundled PTY and Apple launchers resolve helpers relative to import.meta.url.

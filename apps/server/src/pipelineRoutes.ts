@@ -1,32 +1,41 @@
+import { runProviderSchema as providerSchema } from './acpRoutes.js';
 import { workspaceRoot } from './services/workspaceAccess.js';
 import { runInBackground } from './runtime/work.js';
-import fs from 'node:fs';
-import path from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import { previewFile } from './services/filePreview.js';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import type { PipelinePlanPatch, ProviderId, RunRecord, SoloSession } from '@rodeo/protocol';
+import { maxPipelineStages } from '@rodeo/protocol';
+import type { AgentOptions, Pipeline, PipelinePlanPatch, RunProvider, ProviderId, RunRecord, SoloSession } from '@rodeo/protocol';
 import type { RodeoDb } from './db/database.js';
 import type { PipelineOrchestrator } from './orchestrator/pipelineOrchestrator.js';
 
-const providerSchema = z.enum(['claude', 'codex', 'agy']);
-const taskProviderSchema = z.enum(['claude', 'codex', 'agy', 'deferred']);
+const taskProviderSchema = providerSchema.or(z.literal('deferred'));
+const agentOptionsSchema = z
+  .object({
+    model: z.string().max(128).default(''),
+    effort: z.string().max(32).default(''),
+  })
+  .optional();
 
 export type SoloFallbackLauncher = (params: {
-  provider: ProviderId;
+  provider: RunProvider;
   title: string;
   prompt: string;
   imagePaths?: string[];
   repoPath: string;
   projectId: string;
+  ticket?: RunRecord['ticket'];
   goalId?: string;
   useWorktree: boolean;
+  settings?: AgentOptions;
 }) => Promise<{ solo: SoloSession; run?: RunRecord }>;
 
 export function registerPipelineRoutes(
   app: FastifyInstance,
   db: RodeoDb,
   pipelines: PipelineOrchestrator,
-  launchSoloFallback?: SoloFallbackLauncher
+  launchSoloFallback?: SoloFallbackLauncher,
+  beforeStart?: (pipeline: Pipeline, req: FastifyRequest) => Promise<void>
 ) {
   app.get('/api/pipelines', async () => ({
     pipelines: db.listPipelines(),
@@ -43,6 +52,7 @@ export function registerPipelineRoutes(
   app.post('/api/pipelines', async (req, reply) => {
     const schema = z.object({
       projectId: z.string().optional(),
+      sourceRunId: z.string().optional(),
       goalId: z.string().optional(),
       problemId: z.string().optional(),
       title: z.string().max(200).optional(),
@@ -60,10 +70,14 @@ export function registerPipelineRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid pipeline draft payload.' });
     }
+    // Re-planning carries over the local association, never a GitHub write.
+    const ticket = parsed.data.sourceRunId ? db.getRun(parsed.data.sourceRunId)?.ticket : undefined;
     const proj =
-      (parsed.data.projectId && parsed.data.projectId !== 'all'
+      parsed.data.projectId && parsed.data.projectId !== 'all'
         ? db.getProject(parsed.data.projectId)
-        : undefined) || db.listProjects(false)[0];
+        : db.listProjects(false)[0];
+    if (parsed.data.projectId && parsed.data.projectId !== 'all' && !proj)
+      return reply.code(409).send({ error: 'Project unavailable. Choose another project.' });
     const repoPath = workspaceRoot(db, parsed.data.repoPath || proj?.primaryRepo || db.defaultRepoPath);
     if (!repoPath) return reply.code(403).send({ error: 'Choose a registered repository.' });
 
@@ -76,6 +90,7 @@ export function registerPipelineRoutes(
     ) {
       const intake = await pipelines.intakeRequest({
         projectId: proj?.id,
+        ticket,
         goalId: parsed.data.goalId,
         problemId: parsed.data.problemId,
         title: parsed.data.title,
@@ -94,6 +109,7 @@ export function registerPipelineRoutes(
 
     const { pipeline, run } = pipelines.createDraft({
       projectId: proj?.id,
+      ticket,
       goalId: parsed.data.goalId,
       problemId: parsed.data.problemId,
       title: parsed.data.title,
@@ -125,6 +141,7 @@ export function registerPipelineRoutes(
           id: z.string().min(1).max(120),
           label: z.string().min(1).max(200),
           provider: taskProviderSchema.optional(),
+          agentOptions: agentOptionsSchema,
           instruction: z.string().max(50000),
         }).passthrough()).min(1).max(12),
       }).passthrough();
@@ -135,7 +152,7 @@ export function registerPipelineRoutes(
         strategySummary: z.string().max(500).optional(),
         criteria: z.array(z.string().max(600)).max(20).optional(),
         checkCommands: z.array(z.string().max(200)).max(15).optional(),
-        stages: z.array(stageSchema).min(1).max(12).optional(),
+        stages: z.array(stageSchema).min(1).max(maxPipelineStages).optional(),
         note: z.string().max(500).optional(),
       });
       const parsed = patchSchema.safeParse(req.body ?? {});
@@ -190,75 +207,117 @@ export function registerPipelineRoutes(
     Params: { id: string };
     Body: {
       approveGateForStageId?: string;
-      judgeProvider?: ProviderId;
+      judgeProvider?: RunProvider;
+      judgeAgentOptions?: AgentOptions;
       judgeInstruction?: string;
     };
   }>('/api/pipelines/:id/execute', async (req, reply) => {
     const existing = db.getPipeline(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Pipeline not found' });
     const jp = req.body?.judgeProvider;
-    if (jp && jp !== 'claude' && jp !== 'codex' && jp !== 'agy') {
+    if (jp && !providerSchema.safeParse(jp).success) {
       return reply.code(400).send({ error: 'Invalid judge provider.' });
     }
+    const judgeOpts = agentOptionsSchema.safeParse(req.body?.judgeAgentOptions);
+    if (!judgeOpts.success) {
+      return reply.code(400).send({ error: 'Invalid judge model options.' });
+    }
+    if (beforeStart) await beforeStart(existing, req);
     runInBackground(db.activity, 'Pipeline execution', pipelines.execute(existing.id, {
       approveGateForStageId: req.body?.approveGateForStageId,
       judgeProvider: jp,
+      judgeAgentOptions: judgeOpts.data,
       judgeInstruction: req.body?.judgeInstruction,
     }));
     return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
   });
 
   // Escape hatch at the Approval Gate: discard draft Pipeline and run directly as a Solo job
+  const switchingToSolo = new Set<string>();
+  const stageMutating = new Set<string>();
+
   app.post<{
     Params: { id: string };
-    Body: { provider?: ProviderId; useWorktree?: boolean };
+    Body: { provider?: RunProvider; useWorktree?: boolean; agentOptions?: AgentOptions };
   }>('/api/pipelines/:id/switch-to-solo', async (req, reply) => {
     const existing = db.getPipeline(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Pipeline not found' });
     if (existing.status !== 'draft') {
       return reply.code(400).send({ error: 'Only unstarted draft pipelines can be switched to Solo.' });
     }
+    if (switchingToSolo.has(existing.id)) {
+      return reply.code(409).send({ error: 'This draft is already being switched to Solo.' });
+    }
     if (!launchSoloFallback) {
       return reply.code(501).send({ error: 'Solo launcher unavailable.' });
     }
     const prov = req.body?.provider || db.versions.agents().provider;
-    if (prov !== 'claude' && prov !== 'codex' && prov !== 'agy') {
+    if (!prov || !providerSchema.safeParse(prov).success) {
       return reply.code(400).send({ error: 'Invalid Solo provider.' });
     }
-    pipelines.discardDraft(existing.id);
-    const { solo, run } = await launchSoloFallback({
-      provider: prov,
-      title: existing.title,
-      prompt: existing.objective,
-      imagePaths: existing.imagePaths,
-      repoPath: existing.repoPath,
-      projectId: existing.projectId,
-      goalId: existing.goalId,
-      useWorktree: req.body?.useWorktree ?? true,
-    });
-    return { ok: true, solo, run, targetId: solo.id, targetKind: 'solo' as const };
+    const opts = agentOptionsSchema.safeParse(req.body?.agentOptions);
+    if (!opts.success) {
+      return reply.code(400).send({ error: 'Invalid Solo model options.' });
+    }
+    switchingToSolo.add(existing.id);
+    try {
+      if (beforeStart) await beforeStart(existing, req);
+      const { solo, run } = await launchSoloFallback({
+        provider: prov,
+        title: existing.title,
+        prompt: existing.objective,
+        imagePaths: existing.imagePaths,
+        repoPath: existing.repoPath,
+        projectId: existing.projectId,
+        ticket: existing.ticket,
+        goalId: existing.goalId,
+        useWorktree: req.body?.useWorktree ?? true,
+        settings: opts.data,
+      });
+      pipelines.discardDraft(existing.id);
+      return { ok: true, solo, run, targetId: solo.id, targetKind: 'solo' as const };
+    } finally {
+      switchingToSolo.delete(existing.id);
+    }
   });
 
   app.post<{
     Params: { id: string };
     Body: {
-      provider?: ProviderId;
+      provider?: RunProvider;
+      agentOptions?: AgentOptions;
       instruction?: string;
       addAsSecondOpinion?: boolean;
     };
   }>('/api/pipelines/:id/judge', async (req, reply) => {
     const existing = db.getPipeline(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Pipeline not found' });
-    const prov = req.body?.provider;
-    if (prov !== 'claude' && prov !== 'codex' && prov !== 'agy') {
-      return reply.code(400).send({ error: 'Select a valid Judge agent (claude, codex, or agy).' });
+    if (stageMutating.has(existing.id)) {
+      return reply.code(409).send({ error: 'A stage transition is already starting on this pipeline.' });
     }
-    runInBackground(db.activity, 'Pipeline review', pipelines.runJudgeWithProvider(existing.id, {
-      provider: prov,
-      instruction: req.body?.instruction,
-      addAsSecondOpinion: Boolean(req.body?.addAsSecondOpinion),
-    }));
-    return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
+    const prov = req.body?.provider;
+    if (!prov || !providerSchema.safeParse(prov).success) {
+      return reply.code(400).send({ error: 'Select a valid Judge agent.' });
+    }
+    const opts = agentOptionsSchema.safeParse(req.body?.agentOptions);
+    if (!opts.success) {
+      return reply.code(400).send({ error: 'Invalid Judge model options.' });
+    }
+    stageMutating.add(existing.id);
+    try {
+      if (beforeStart) await beforeStart(existing, req);
+      const job = pipelines.runJudgeWithProvider(existing.id, {
+        provider: prov,
+        agentOptions: opts.data,
+        instruction: req.body?.instruction,
+        addAsSecondOpinion: Boolean(req.body?.addAsSecondOpinion),
+      });
+      runInBackground(db.activity, 'Pipeline review', job.finally(() => stageMutating.delete(existing.id)));
+      return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
+    } catch (err) {
+      stageMutating.delete(existing.id);
+      throw err;
+    }
   });
 
   app.post<{
@@ -280,7 +339,8 @@ export function registerPipelineRoutes(
   app.post<{
     Params: { id: string };
     Body: {
-      provider?: ProviderId;
+      provider?: RunProvider;
+      agentOptions?: AgentOptions;
       sourceTaskIds?: string[];
       instruction?: string;
       autoExecute?: boolean;
@@ -289,22 +349,39 @@ export function registerPipelineRoutes(
     const existing = db.getPipeline(req.params.id);
     if (!existing) return reply.code(404).send({ error: 'Pipeline not found' });
     const prov = req.body?.provider || db.versions.agents().provider;
-    if (prov !== 'claude' && prov !== 'codex' && prov !== 'agy') {
+    if (!prov || !providerSchema.safeParse(prov).success) {
       return reply.code(400).send({ error: 'Invalid synthesis provider.' });
     }
+    const opts = agentOptionsSchema.safeParse(req.body?.agentOptions);
+    if (!opts.success) {
+      return reply.code(400).send({ error: 'Invalid synthesis model options.' });
+    }
     const autoExecute = req.body?.autoExecute !== false;
+    if (stageMutating.has(existing.id)) {
+      return reply.code(409).send({ error: 'A stage transition is already starting on this pipeline.' });
+    }
     if (autoExecute) {
-      runInBackground(db.activity, 'Pipeline synthesis', pipelines.appendSynthesisStage(existing.id, {
-        provider: prov,
-        sourceTaskIds: req.body?.sourceTaskIds,
-        instruction: req.body?.instruction,
-        autoExecute: true,
-      }));
-      return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
+      stageMutating.add(existing.id);
+      try {
+        if (beforeStart) await beforeStart(existing, req);
+        const job = pipelines.appendSynthesisStage(existing.id, {
+          provider: prov,
+          agentOptions: opts.data,
+          sourceTaskIds: req.body?.sourceTaskIds,
+          instruction: req.body?.instruction,
+          autoExecute: true,
+        });
+        runInBackground(db.activity, 'Pipeline synthesis', job.finally(() => stageMutating.delete(existing.id)));
+        return { ok: true, pipeline: db.getPipeline(existing.id) || existing };
+      } catch (err) {
+        stageMutating.delete(existing.id);
+        throw err;
+      }
     }
     try {
       const updated = await pipelines.appendSynthesisStage(existing.id, {
         provider: prov,
+        agentOptions: opts.data,
         sourceTaskIds: req.body?.sourceTaskIds,
         instruction: req.body?.instruction,
         autoExecute: false,
@@ -323,85 +400,9 @@ export function registerPipelineRoutes(
     if (!pipeline) return reply.code(404).send({ error: 'Pipeline not found' });
     const task = pipeline.stages.flatMap((s) => s.tasks).find((t) => t.id === req.params.taskId);
     if (!task) return reply.code(404).send({ error: 'Task not found' });
-    const relPath = String(req.query.path || '').trim().replace(/^\/+/, '');
-    if (!relPath) return reply.code(400).send({ error: 'File path is required.' });
-    const baseName = path.basename(relPath);
-    if (baseName === '.env' || baseName.startsWith('.env.')) {
-      return reply.code(403).send({ error: 'Environment files cannot be previewed.' });
-    }
-
-    const candidateRoots = [
-      task.worktreePath,
-      pipeline.promotedWorktreePath,
-      pipeline.repoPath,
-    ].filter((p): p is string => Boolean(p && fs.existsSync(p)));
-
-    for (const root of candidateRoots) {
-      const resolvedRoot = workspaceRoot(db, root, true);
-      if (!resolvedRoot) continue;
-      const resolvedFile = path.resolve(resolvedRoot, relPath);
-      if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(resolvedRoot + path.sep)) {
-        return reply.code(400).send({ error: 'Invalid relative file path.' });
-      }
-      if (!fs.existsSync(resolvedFile)) continue;
-      // Resolve symlinks to prevent escaping the worktree root (DEF-20).
-      let realRoot: string;
-      let realFile: string;
-      try {
-        realRoot = fs.realpathSync(resolvedRoot);
-        realFile = fs.realpathSync(resolvedFile);
-      } catch {
-        continue;
-      }
-      if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep)) {
-        return reply.code(403).send({ error: 'Symlink escapes workspace root.' });
-      }
-      if (path.relative(realRoot, realFile).split(path.sep).some(part => /^\.(env($|\.)|git$|ssh$|rodeo$|aws$)/i.test(part))) {
-        return reply.code(403).send({ error: 'Private file.' });
-      }
-      const stat = fs.statSync(realFile);
-      if (stat.isDirectory()) {
-        const entries = fs
-          .readdirSync(resolvedFile)
-          .filter((n) => !n.startsWith('.'))
-          .slice(0, 60)
-          .map((n) => path.posix.join(relPath.replace(/\/+$/, ''), n));
-        return {
-          path: relPath,
-          isDirectory: true,
-          entries,
-          content: '',
-          truncated: false,
-        };
-      }
-      const maxBytes = 256 * 1024;
-      if (!stat.isFile() || stat.nlink !== 1) continue;
-      const fd = fs.openSync(realFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-      try {
-        const opened = fs.fstatSync(fd);
-        if (opened.dev !== stat.dev || opened.ino !== stat.ino) continue;
-        const len = Math.min(stat.size, maxBytes);
-        const buf = Buffer.alloc(len);
-        fs.readSync(fd, buf, 0, len, 0);
-        if (buf.subarray(0, Math.min(len, 4096)).includes(0)) {
-          return {
-            path: relPath,
-            binary: true,
-            content: '',
-            truncated: false,
-          };
-        }
-        return {
-          path: relPath,
-          content: buf.toString('utf8'),
-          truncated: stat.size > maxBytes,
-        };
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-
-    return reply.code(404).send({ error: 'Deliverable file is no longer present on disk.' });
+    return previewFile(db, reply, [
+      task.worktreePath, pipeline.promotedWorktreePath, pipeline.repoPath,
+    ], req.query.path, true);
   });
 
   app.post<{ Params: { id: string } }>('/api/pipelines/:id/stop', async (req, reply) => {

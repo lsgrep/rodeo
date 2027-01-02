@@ -8,6 +8,7 @@ export type Deps = {
   setupApple: () => void;
   startBackground: () => void;
   open: (url: string) => void;
+  confirm?: (question: string) => Promise<boolean>;
   sleep: (ms: number) => Promise<void>;
   ui: ReturnType<typeof createUI>;
 };
@@ -126,11 +127,107 @@ async function logout(rodeo: LocalRodeo, deps: Deps): Promise<number> {
   return 0;
 }
 
+const PAIR_TIMEOUT_MS = 5 * 60_000;
+
+async function pair(rodeo: LocalRodeo, deps: Deps): Promise<number> {
+  const { ui } = deps;
+  if (!(await ensureRunning(rodeo, deps))) return 1;
+  const current = await rodeo.status();
+  if (!current.signedIn || !current.device) {
+    ui.error('Sign in first with `rodeo login` for GitHub or `rodeo login --provider google` for Google.');
+    return 1;
+  }
+  const session = await ui.wait('Creating pairing code', () => rodeo.startPairing());
+  ui.pairQR(session);
+
+  const claimed = await ui.wait('Waiting for your phone to scan the QR code', async () => {
+    for (let waited = 0; waited < PAIR_TIMEOUT_MS; waited += POLL_MS) {
+      const latest = await rodeo.pairingStatus(session.sessionId);
+      if (latest.state === 'pending_confirm' || latest.state === 'completed') return latest;
+      if (latest.state === 'expired' || latest.state === 'cancelled') return latest;
+      await deps.sleep(POLL_MS);
+    }
+    return undefined;
+  });
+
+  if (!claimed || claimed.state === 'expired') {
+    ui.error('Pairing code expired. Run `rodeo pair` to generate a new one.');
+    return 1;
+  }
+  if (claimed.state === 'cancelled') {
+    ui.error('Pairing was cancelled.');
+    return 1;
+  }
+  if (claimed.state === 'pending_confirm' && claimed.claim) {
+    ui.pairClaim(claimed);
+    const approved = deps.confirm
+      ? await deps.confirm(`  Approve "${claimed.claim.deviceName}" (code ${claimed.claim.confirmCode})? [Y/n] `)
+      : true;
+    if (!approved) {
+      await rodeo.cancelPairing(session.sessionId);
+      ui.error('Pairing rejected.');
+      return 1;
+    }
+    await ui.wait('Approving device', () => rodeo.confirmPairing(session.sessionId));
+    ui.success(`Paired "${claimed.claim.deviceName}" as a trusted admin device.`);
+    return 0;
+  }
+  ui.success('Device paired.');
+  return 0;
+}
+
+async function devices(rodeo: LocalRodeo, deps: Deps, args: string[]): Promise<number> {
+  const { ui } = deps;
+  const [action, arg] = args;
+  if (action && action !== 'list' && action !== 'enforce' && action !== 'revoke' && action !== 'reset') {
+    ui.error('Usage: rodeo devices [list | enforce on|off | revoke <deviceId> | reset]');
+    return 1;
+  }
+  if (action === 'list' && args.length > 1) {
+    ui.error('Usage: rodeo devices [list | enforce on|off | revoke <deviceId> | reset]');
+    return 1;
+  }
+  if (action === 'enforce' && (args.length !== 2 || (arg !== 'on' && arg !== 'off'))) {
+    ui.error('Usage: rodeo devices enforce on|off');
+    return 1;
+  }
+  if (action === 'revoke' && (args.length !== 2 || !arg)) {
+    ui.error('Usage: rodeo devices revoke <deviceId>');
+    return 1;
+  }
+  if (action === 'reset' && args.length > 1) {
+    ui.error('Usage: rodeo devices reset');
+    return 1;
+  }
+  if (!(await ensureRunning(rodeo, deps))) return 1;
+  if (!action || action === 'list') {
+    const list = await ui.wait('Checking approved devices', () => rodeo.devices());
+    ui.devices(list);
+    return 0;
+  }
+  if (action === 'enforce') {
+    const list = await ui.wait('Updating device enforcement', () => rodeo.setDevicesEnforced(arg === 'on'));
+    ui.success(arg === 'on' ? 'Local Mac allowlist enforcement enabled.' : 'Local Mac allowlist enforcement disabled.');
+    ui.devices(list);
+    return 0;
+  }
+  if (action === 'revoke') {
+    const list = await ui.wait('Revoking device', () => rodeo.revokeDevice(arg!));
+    ui.success(`Revoked device ${arg}.`);
+    ui.devices(list);
+    return 0;
+  }
+  const list = await ui.wait('Resetting local device trust', () => rodeo.resetDevices());
+  ui.success('Cleared all locally approved devices on this Mac.');
+  ui.devices(list);
+  return 0;
+}
+
 export async function runCli(argv: string[], deps: Deps): Promise<number> {
   const [command, ...rest] = argv;
   const { ui } = deps;
   const rodeo = new LocalRodeo(deps.baseUrl, deps.localFetch);
-  if (command !== 'login' && rest.length) {
+  if (command !== 'login' && command !== 'devices' && rest.length) {
     ui.help('Expected a single command.');
     return 1;
   }
@@ -165,6 +262,10 @@ export async function runCli(argv: string[], deps: Deps): Promise<number> {
         return await connect(rodeo, deps);
       case 'disconnect':
         return await disconnect(rodeo, deps);
+      case 'pair':
+        return await pair(rodeo, deps);
+      case 'devices':
+        return await devices(rodeo, deps, rest);
       case undefined:
       case '--help':
       case '-h':

@@ -9,7 +9,6 @@ package pq
 
 import (
 	"crypto/ecdh"
-	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/mlkem"
 	"crypto/rand"
@@ -35,6 +34,7 @@ type Reply struct {
 }
 
 type Signer func(message []byte) []byte
+type Verifier func(message, sig []byte) bool
 
 // Initiator holds the secrets of an offer until the reply arrives.
 type Initiator struct {
@@ -82,9 +82,9 @@ func Start(self, peer string, epoch uint64, sign Signer) (*Initiator, Offer, err
 }
 
 // Respond verifies an offer from peer and returns the reply and the new key.
-func Respond(self, peer string, offer Offer, peerKey ed25519.PublicKey, sign Signer) (Reply, [32]byte, error) {
+func Respond(self, peer string, offer Offer, verify Verifier, sign Signer) (Reply, [32]byte, error) {
 	transcript := offerTranscript(peer, self, offer)
-	if !ed25519.Verify(peerKey, transcript, offer.Sig) {
+	if !verify(transcript, offer.Sig) {
 		return Reply{}, [32]byte{}, errors.New("offer signature does not match the peer's device key")
 	}
 	encap, err := mlkem.NewEncapsulationKey768(offer.Encap)
@@ -112,12 +112,12 @@ func Respond(self, peer string, offer Offer, peerKey ed25519.PublicKey, sign Sig
 }
 
 // Finish verifies the reply and returns the same key the responder derived.
-func (i *Initiator) Finish(reply Reply, peerKey ed25519.PublicKey) ([32]byte, error) {
+func (i *Initiator) Finish(reply Reply, verify Verifier) ([32]byte, error) {
 	if reply.Epoch != i.offer.Epoch {
 		return [32]byte{}, errors.New("reply is for another epoch")
 	}
 	full := replyTranscript(offerTranscript(i.self, i.peer, i.offer), reply)
-	if !ed25519.Verify(peerKey, full, reply.Sig) {
+	if !verify(full, reply.Sig) {
 		return [32]byte{}, errors.New("reply signature does not match the peer's device key")
 	}
 	kemSecret, err := i.decap.Decapsulate(reply.Ciphertext)

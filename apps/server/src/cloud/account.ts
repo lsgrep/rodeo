@@ -37,9 +37,7 @@ function deviceName(): string {
   return os.hostname().slice(0, 100);
 }
 
-function platform(): string {
-  return (process.platform === 'darwin' ? 'macOS' : process.platform) + ' ' + process.arch;
-}
+export const machinePlatform = (process.platform === 'darwin' ? 'macOS' : process.platform) + ' ' + process.arch;
 
 function identity(user: User) {
   const meta = user.user_metadata;
@@ -59,6 +57,7 @@ export class CloudAccount {
   private readonly auth: GoTrueClient;
   // The session is saved before this Mac is registered, so status waits for both.
   private finishing?: Promise<void>;
+  private refreshing?: Promise<{ access_token: string; expires_at?: number } | null>;
   private loginError?: string;
 
   constructor(private readonly home: string) {
@@ -126,10 +125,31 @@ export class CloudAccount {
   }
 
   // A current access token for the mesh sidecar, refreshed here if it is about to expire.
+  // Never returns an already-expired JWT (e.g. right after waking from sleep before Wi-Fi is up).
   async accessToken(): Promise<{ access_token: string; expires_at?: number } | null> {
     await this.finishing;
     const { data } = await this.auth.getSession();
-    return data.session ? { access_token: data.session.access_token, expires_at: data.session.expires_at } : null;
+    const session = data.session;
+    if (!session) return null;
+    if (session.expires_at && session.expires_at - Date.now() / 1000 < 300) {
+      if (!this.refreshing) {
+        const work = this.refreshExpiringSession(session).finally(() => {
+          if (this.refreshing === work) this.refreshing = undefined;
+        });
+        this.refreshing = work;
+      }
+      return this.refreshing;
+    }
+    return { access_token: session.access_token, expires_at: session.expires_at };
+  }
+
+  private async refreshExpiringSession(
+    fallback: { access_token: string; expires_at?: number },
+  ): Promise<{ access_token: string; expires_at?: number } | null> {
+    const refreshed = await this.auth.refreshSession().catch(() => null);
+    const latest = refreshed?.data.session ?? fallback;
+    if (latest.expires_at && latest.expires_at <= Date.now() / 1000) return null;
+    return { access_token: latest.access_token, expires_at: latest.expires_at };
   }
 
   async logout(): Promise<void> {
@@ -157,7 +177,7 @@ export class CloudAccount {
     const insert = (publicKey: string) =>
       db
         .from('devices')
-        .insert({ name: deviceName(), public_key: publicKey, platform: platform() })
+        .insert({ name: deviceName(), public_key: publicKey, platform: machinePlatform })
         .select('id, name')
         .single();
     const existing = await lookup();

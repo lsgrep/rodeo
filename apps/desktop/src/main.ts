@@ -489,6 +489,8 @@ function registerIpc(): void {
 
   ipcMain.handle('rodeo:get-version', () => app.getVersion());
 
+  ipcMain.handle('rodeo:beep', () => shell.beep());
+
   ipcMain.handle('rodeo:notify', (_event, payload: { title?: string; body?: string; view?: string }) => {
     sendDesktopNotification(String(payload?.title || 'Rodeo'), String(payload?.body || ''), payload?.view);
   });

@@ -6,8 +6,10 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/lsgrep/rodeo/mesh/proto"
+	"github.com/lsgrep/rodeo/mesh/traffic"
 	"golang.zx2c4.com/wireguard/conn"
 )
 
@@ -29,9 +31,10 @@ type received struct {
 // relayBind carries tunnel packets as relay frames. It is the only transport
 // for now; direct paths can join later as another Bind behind the same peers.
 type relayBind struct {
-	send func(frame []byte)
-	mu   sync.Mutex
-	recv chan received
+	stats *traffic.Counters
+	send  func(frame []byte)
+	mu    sync.RWMutex
+	recv  chan received
 }
 
 func (b *relayBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -61,17 +64,29 @@ func (b *relayBind) Close() error {
 	return nil
 }
 
-// deliver hands a packet from the relay to the tunnel, dropping it when busy.
-func (b *relayBind) deliver(from proto.Key, data []byte) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+// Only the reliable reader can propagate backpressure. Bound its wait so a
+// stalled tunnel cannot indefinitely block control traffic or Bind.Close.
+// Concurrent datagram reads never wait for a slot or the socket reader.
+func (b *relayBind) deliver(from proto.Key, data []byte, maxWait time.Duration) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if b.recv == nil {
 		return
 	}
+	packet := received{from, append([]byte(nil), data...)}
 	select {
-	case b.recv <- received{from, append([]byte(nil), data...)}:
+	case b.recv <- packet:
+		return
 	default:
 	}
+	if maxWait > 0 {
+		select {
+		case b.recv <- packet:
+			return
+		case <-time.After(maxWait):
+		}
+	}
+	b.stats.TunnelDrops.Add(1)
 }
 
 func (b *relayBind) Send(bufs [][]byte, ep conn.Endpoint) error {

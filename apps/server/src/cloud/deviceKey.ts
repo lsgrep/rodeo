@@ -5,10 +5,10 @@ import { join } from 'node:path';
 // The DER prefix of an Ed25519 SubjectPublicKeyInfo; the raw 32-byte key follows it.
 const ED25519_SPKI_PREFIX = 12;
 
-// This Mac's identity on Rodeo cloud. Public keys carry their algorithm so other
-// devices, such as iPhones with Secure Enclave keys, can register other types.
+// This Mac's identity on Rodeo cloud and the direct device mesh.
 export class DeviceKey {
   private constructor(
+    private readonly home: string,
     private readonly file: string,
     private readonly privateKey: KeyObject,
   ) {}
@@ -16,19 +16,19 @@ export class DeviceKey {
   static load(home: string): DeviceKey {
     const file = join(home, 'device.key');
     try {
-      return new DeviceKey(file, createPrivateKey(readFileSync(file)));
+      return new DeviceKey(home, file, createPrivateKey(readFileSync(file)));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return DeviceKey.create(file);
+      return DeviceKey.create(home, file);
     }
   }
 
-  private static create(file: string): DeviceKey {
+  private static create(home: string, file: string): DeviceKey {
     const { privateKey } = generateKeyPairSync('ed25519');
     const temp = file + '.' + randomUUID();
     writeFileSync(temp, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600, flag: 'wx' });
     renameSync(temp, file);
-    return new DeviceKey(file, privateKey);
+    return new DeviceKey(home, file, privateKey);
   }
 
   get publicKey(): string {
@@ -42,6 +42,6 @@ export class DeviceKey {
 
   // Only replace a key after the owner explicitly revoked the pairing.
   rotate(): DeviceKey {
-    return DeviceKey.create(this.file);
+    return DeviceKey.create(this.home, this.file);
   }
 }

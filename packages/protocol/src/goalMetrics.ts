@@ -23,6 +23,36 @@ export function metricKey(label: string) {
   return label.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
+const ansiPattern = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\))/g;
+
+export function stripAnsi(input: string): string {
+  return input.replace(ansiPattern, '');
+}
+
+/** Parse a numeric measurement from command stdout (`{"value": 42.5}` or last finite number), ignoring ANSI escapes. */
+export function parseMeasuredValue(output: string): number | undefined {
+  const trimmed = stripAnsi(output).trim();
+  if (!trimmed) return undefined;
+  for (const line of trimmed.split(/\r?\n/).reverse()) {
+    const clean = line.trim();
+    if (!clean) continue;
+    if (clean.startsWith('{') && clean.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(clean) as { value?: unknown };
+        if (typeof parsed.value === 'number' && Number.isFinite(parsed.value)) return parsed.value;
+      } catch {
+        // fall through to numeric match
+      }
+    }
+    const matches = clean.match(/[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?/gi);
+    if (matches?.length) {
+      const value = Number(matches.at(-1));
+      if (Number.isFinite(value)) return value;
+    }
+  }
+  return undefined;
+}
+
 export function metricNumber(value: string) {
   const match = value.replace(/,/g, '').match(/-?\d+(\.\d+)?/);
   return match ? Number(match[0]) : NaN;

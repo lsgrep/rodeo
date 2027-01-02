@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import Fastify from 'fastify';
-import type { Goal, GoalCheck, GoalCycle } from '@rodeo/protocol';
+import type { Goal } from '@rodeo/protocol';
 
 function initGitRepo(repoDir: string) {
   fs.mkdirSync(repoDir, { recursive: true });
@@ -179,6 +179,125 @@ test('DEF-02 & DEF-21: nonzero exit with error text fails stage task, and readon
   assert.equal(lastStage.autoRepairOnCheckFail, false);
 });
 
+test('a stage that branches from upstream work keeps it despite user hooks, and fails instead of starting from the base commit', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rodeo-audit-upstream-'));
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  initGitRepo(repoDir);
+  // A user's hook must not decide whether later stages see the upstream work.
+  fs.writeFileSync(join(repoDir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  process.env.HOME = dataDir;
+  process.env.RODEO_DATA_DIR = dataDir;
+  process.env.RODEO_SEEDS_PATH = join(dataDir, 'seeds.json');
+
+  const { RodeoDb } = await import('../src/db/database.js');
+  const { GitService } = await import('../src/git/gitService.js');
+  const { PipelineOrchestrator } = await import('../src/orchestrator/pipelineOrchestrator.js');
+
+  const db = new RodeoDb(repoDir);
+  t.after(async () => {
+    db.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const sawScaffold: boolean[] = [];
+  let lockIndex = false;
+  const orchestrator = new PipelineOrchestrator(db, new GitService(), () => {}, {
+    availableProviders: () => ['claude', 'codex'],
+    turnRunner: async (params) => {
+      if (params.roleLabel === 'Scaffold') {
+        fs.writeFileSync(join(params.cwd, 'scaffold.txt'), 'shared types\n');
+        const gitDir = execFileSync('git', ['rev-parse', '--absolute-git-dir'], { cwd: params.cwd, encoding: 'utf8' }).trim();
+        if (lockIndex) fs.writeFileSync(join(gitDir, 'index.lock'), '');
+      } else sawScaffold.push(fs.existsSync(join(params.cwd, 'scaffold.txt')));
+      return { exitCode: 0, text: 'Done.\nRODEO_APPROACH_JSON: {"summary":"Done","mechanism":"Edit","tradeoffs":"None"}' };
+    },
+  });
+  const plan = (title: string, pause = false) => {
+    const { pipeline } = orchestrator.createDraft({ title, objective: 'Build on a scaffold', repoPath: repoDir, pattern: 'custom' });
+    orchestrator.updatePlan(pipeline.id, {
+      stages: [
+        {
+          id: 's1', title: '1. Scaffold', kind: 'work', workspacePolicy: 'isolated_worktrees', visibility: 'shared',
+          gate: 'auto', continueRule: 'all_succeeded', status: 'pending',
+          tasks: [{ id: 's1-t1', label: 'Scaffold', provider: 'claude', instruction: 'Scaffold', status: 'draft' }],
+        },
+        {
+          id: 's2', title: '2. Build', kind: 'work', workspacePolicy: 'isolated_worktrees', visibility: 'shared',
+          gate: pause ? 'pause_before' : 'auto', continueRule: 'all_succeeded', status: 'pending', branchFromUpstream: true,
+          tasks: [
+            { id: 's2-t1', label: 'Builder 1', provider: 'claude', instruction: 'Build 1', status: 'draft' },
+            { id: 's2-t2', label: 'Builder 2', provider: 'codex', instruction: 'Build 2', status: 'draft' },
+          ],
+        },
+      ],
+    });
+    return pipeline.id;
+  };
+
+  const missing = plan('Missing worktree', true);
+  const paused = await orchestrator.execute(missing);
+  assert.equal(paused.status, 'paused_at_gate');
+  await rm(paused.stages[0].tasks[0].worktreePath!, { recursive: true });
+  const resumed = await orchestrator.execute(missing, { approveGateForStageId: 's2' });
+  assert.equal(resumed.status, 'error');
+  assert.equal(resumed.stages[1].status, 'failed');
+  assert.deepEqual(sawScaffold, []);
+
+  execFileSync('git', ['config', 'status.showUntrackedFiles', 'no'], { cwd: repoDir });
+  const built = await orchestrator.execute(plan('Hooked'));
+  assert.equal(built.stages[1].status, 'completed');
+  assert.deepEqual(sawScaffold, [true, true]);
+
+  // A held index lock stops Git from committing the snapshot. Never continue from the base commit.
+  sawScaffold.length = 0;
+  lockIndex = true;
+  const blocked = plan('Blocked');
+  const failed = await orchestrator.execute(blocked);
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.stages[0].status, 'completed');
+  assert.equal(failed.stages[1].status, 'failed');
+  assert.deepEqual(sawScaffold, []);
+  assert.match(db.getRun(blocked)!.outcomeSummary, /Could not commit the results of "1\. Scaffold"/);
+});
+
+test('merge only commits and merges a verified Rodeo worktree of the same repository', async (t) => {
+  const root = fs.realpathSync(await mkdtemp(join(tmpdir(), 'rodeo-audit-merge-')));
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  const otherDir = join(root, 'other');
+  initGitRepo(repoDir);
+  initGitRepo(otherDir);
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  process.env.HOME = dataDir;
+  process.env.RODEO_DATA_DIR = dataDir;
+  const { GitService } = await import('../src/git/gitService.js');
+  const git = new GitService();
+  const log = (dir: string) => execFileSync('git', ['log', '--format=%s'], { cwd: dir, encoding: 'utf8' }).trim().split('\n');
+
+  // Any other checkout keeps its uncommitted files and history.
+  fs.writeFileSync(join(otherDir, 'draft.txt'), 'not for commit\n');
+  const refused = git.mergeWorktree({
+    worktreePath: otherDir, repoPath: repoDir, branchName: 'main', baseBranch: 'main', commitTitle: 'Take over',
+  });
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /Not an isolated Rodeo worktree/);
+  assert.deepEqual(log(otherDir), ['chore: init']);
+  assert.deepEqual(log(repoDir), ['chore: init']);
+
+  execFileSync('git', ['config', 'status.showUntrackedFiles', 'no'], { cwd: repoDir });
+  const tree = await git.provisionWorktree(repoDir, 'merge');
+  fs.writeFileSync(join(tree.worktreePath, 'feature.txt'), 'done\n');
+  // The recorded branch must be the one checked out in that worktree.
+  assert.equal(git.mergeWorktree({ ...tree, branchName: 'rodeo/other', commitTitle: 'Feature' }).ok, false);
+  assert.deepEqual(log(tree.worktreePath), ['chore: init']);
+  const merged = git.mergeWorktree({ ...tree, commitTitle: 'Feature' });
+  assert.equal(merged.ok, true, merged.message);
+  assert.ok(fs.existsSync(join(repoDir, 'feature.txt')));
+});
+
 test('DEF-20: symlink outside worktree is blocked with 403 and invalid plan patch returns 400', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'rodeo-audit-def20-'));
   const dataDir = join(root, 'data');
@@ -310,132 +429,4 @@ test('DEF-07 & ARCH-07: assignRunGoal preserves agent provenance and never overw
   db.assignRunGoal('run-agent-1', goal2.id);
   const g2After = db.getGoal(goal2.id)!;
   assert.equal(g2After.metricReadings?.[0]?.source, 'agent');
-});
-
-test('DEF-12, DEF-18 & DEF-19: runGoalDirector catches choose errors cleanly, resets changes counter, and does not suppress failed replace', async () => {
-  const { runGoalDirector } = await import('../src/services/goalDirector.js');
-
-  const now = new Date().toISOString();
-  const baseGoal: Goal = {
-    id: 'g-dir',
-    projectId: 'p-1',
-    title: 'Director Test',
-    brief: 'Test',
-    metricLabel: 'Score',
-    baselineValue: '0',
-    currentValue: '0',
-    targetValue: '100',
-    direction: 'higher',
-    progressPct: 0,
-    trendPoints: [],
-    checklist: [],
-    links: [],
-    status: 'active',
-    ledger: [],
-    createdAt: now,
-    updatedAt: now,
-  };
-
-  // 1. Throwing choose() closes ranking with finishedAt and stoppedBy: 'error'.
-  const cycle1: GoalCycle = {
-    id: 'c1',
-    at: now,
-    budget: { limit: 3, used: 0 },
-    decisions: [],
-    events: [],
-  };
-  const state1: GoalCheck = { cadence: 'manual', running: true, cycles: [cycle1] };
-  await runGoalDirector({
-    goal: baseGoal,
-    cycle: cycle1,
-    state: state1,
-    current: () => true,
-    snapshot: () => ({
-      problems: [],
-      actions: [],
-      results: [],
-      version: 'v1',
-      options: [
-        {
-          kind: 'investigate',
-          key: 'inv-1',
-          title: 'Investigate',
-          why: 'Check root cause',
-          run: async () => ({ status: 'verified', detail: 'ok' }),
-        },
-      ],
-    }),
-    decide: (step) => cycle1.decisions!.push({ ...step, at: now }),
-    choose: async () => {
-      throw new Error('Provider network blip');
-    },
-    save: () => {},
-    gear: () => 'understand',
-    failed: () => {},
-  });
-  assert.equal(cycle1.stoppedBy, 'error');
-  assert.ok(cycle1.rankings?.[0]?.finishedAt);
-  assert.equal(cycle1.rankings?.[0]?.outcome?.status, 'failed');
-
-  // 2. Failed replace move does NOT permanently suppress the actionId in subsequent turns.
-  const cycle2: GoalCycle = {
-    id: 'c2',
-    at: now,
-    budget: { limit: 2, used: 0 },
-    decisions: [],
-    events: [],
-  };
-  const state2: GoalCheck = { cadence: 'manual', running: true, cycles: [cycle2] };
-  let turn = 0;
-  let sawActionOnTurn2 = false;
-  await runGoalDirector({
-    goal: baseGoal,
-    cycle: cycle2,
-    state: state2,
-    current: () => true,
-    snapshot: () => ({
-      problems: [],
-      actions: [],
-      results: [],
-      version: 'v1',
-      options: [
-        {
-          kind: 'replace',
-          key: 'replace/act-1',
-          actionId: 'act-1',
-          title: 'Replace failed approach',
-          why: 'Try another way',
-          run: async () => {
-            throw new Error('Discovery transient error');
-          },
-        },
-        {
-          kind: 'retry',
-          key: 'retry/act-1',
-          actionId: 'act-1',
-          title: 'Retry approach',
-          why: 'Still available if replace failed',
-          run: async () => ({ status: 'review', detail: 'retried' }),
-        },
-      ],
-    }),
-    decide: (step) => cycle2.decisions!.push({ ...step, at: now }),
-    choose: async (ctx) => {
-      turn++;
-      if (turn === 2) {
-        sawActionOnTurn2 = ctx.options.some((o) => o.actionId === 'act-1');
-      }
-      return {
-        pick: 1,
-        reason: 'Pick first option',
-        impact: 'high',
-        effort: 'low',
-        alternatives: [],
-      };
-    },
-    save: () => {},
-    gear: () => 'design',
-    failed: () => {},
-  });
-  assert.equal(sawActionOnTurn2, true);
 });

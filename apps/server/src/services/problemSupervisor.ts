@@ -1,32 +1,10 @@
-import { PassThrough } from 'node:stream';
-import type { FastifyRequest, FastifyReply } from 'fastify';
 import { parse } from 'partial-json';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import { z } from 'zod';
-import type { AgentOptions, ExecutionPlan, ProblemStreamEvent, UpgradeActivity } from '@rodeo/protocol';
+import type { z } from 'zod';
+import type { AgentOptions } from '@rodeo/protocol';
 import { fail } from '../db/systemVersions.js';
 import { requestConfiguration } from './upgradePlanner.js';
 import type { Publish } from './upgradeStream.js';
-
-const line = z.string().trim().min(1).max(1200);
-export const planSchema = z.object({
-  title: line.max(100),
-  objective: line,
-  approaches: z
-    .array(z.object({ name: line.max(100), tradeoff: line }))
-    .min(2)
-    .max(3),
-  steps: z
-    .array(z.object({ title: line.max(120), deliverable: line }))
-    .min(1)
-    .max(10),
-  criteria: z.array(line).min(1).max(10),
-});
-export const reviewSchema = z.object({
-  summary: line,
-  checks: z.array(z.object({ status: z.enum(['pass', 'fail', 'unknown']), evidence: line })),
-  nextStep: z.string().trim().max(1200),
-});
 
 // Display only public plan/review fields, never private model or tool events.
 export function supervisorDraft(text: string) {
@@ -104,7 +82,8 @@ export type Completion = (
 export function claudeSupervisor(
   settings: AgentOptions,
   repo?: string,
-  noWorkspace?: boolean
+  noWorkspace?: boolean,
+  offline?: boolean
 ): Completion {
   return (prompt, publish, schema, signal) =>
     requestConfiguration(prompt, publish, settings, {
@@ -112,8 +91,48 @@ export function claudeSupervisor(
       draft: supervisorDraft,
       repo,
       noWorkspace,
+      offline,
       signal,
     });
+}
+
+// Normalize Zod-generated JSON Schemas for strict structured-output engines (e.g. OpenAI/Codex
+// `--output-schema`), which reject any object schema whose `required` array omits a property.
+export function strictJsonSchema<T>(node: T): T {
+  if (!node || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map((item) => strictJsonSchema(item)) as unknown as T;
+  const copy = { ...(node as Record<string, unknown>) };
+  for (const key of ['items', 'anyOf', 'oneOf', 'allOf', 'definitions', '$defs']) {
+    if (key in copy && copy[key] !== undefined) {
+      copy[key] = strictJsonSchema(copy[key]);
+    }
+  }
+  if (copy.properties && typeof copy.properties === 'object' && !Array.isArray(copy.properties)) {
+    const props = { ...(copy.properties as Record<string, Record<string, unknown>>) };
+    const req = new Set(Array.isArray(copy.required) ? (copy.required as string[]) : []);
+    for (const [k, rawProp] of Object.entries(props)) {
+      const prop = strictJsonSchema(rawProp);
+      if (!req.has(k)) {
+        const allowsNull =
+          prop.type === 'null' ||
+          (Array.isArray(prop.type) && prop.type.includes('null')) ||
+          (Array.isArray(prop.anyOf) &&
+            prop.anyOf.some(
+              (branch) =>
+                branch && typeof branch === 'object' && (branch as { type?: unknown }).type === 'null'
+            ));
+        props[k] = allowsNull ? prop : { anyOf: [prop, { type: 'null' }] };
+      } else {
+        props[k] = prop;
+      }
+    }
+    copy.properties = props;
+    copy.required = Object.keys(props);
+    copy.additionalProperties = false;
+  } else if (copy.type === 'object' && !('additionalProperties' in copy)) {
+    copy.additionalProperties = false;
+  }
+  return copy as T;
 }
 
 export async function supervise<T extends z.ZodTypeAny>(
@@ -133,11 +152,14 @@ export async function supervise<T extends z.ZodTypeAny>(
     | 'triage'
     | 'verification'
     | 'actions'
-    | 'discovery',
+    | 'discovery'
+    | 'split'
+    | 'split review'
+    | 'part check',
   agent = 'Claude Code',
   signal?: AbortSignal
 ): Promise<z.output<T>> {
-  const format = zodToJsonSchema(schema, { $refStrategy: 'none' });
+  const format = strictJsonSchema(zodToJsonSchema(schema, { $refStrategy: 'none' }));
   let issue = '';
   for (let pass = 1; pass <= 2; pass++) {
     signal?.throwIfAborted();
@@ -159,6 +181,9 @@ export async function supervise<T extends z.ZodTypeAny>(
           clue: 'Checking the evidence and its limits',
           challenge: 'Challenging the proposals and identifying missing evidence',
           brief: 'Setting the objective and shared criteria',
+          split: 'Dividing the work into parts',
+          'split review': 'Reading the split',
+          'part check': 'Judging the work',
         }[action] +
         ' · pass ' +
         pass,
@@ -187,7 +212,9 @@ export async function supervise<T extends z.ZodTypeAny>(
           (action === 'verification' ||
             action === 'actions' ||
             action === 'challenge' ||
-            action === 'discovery') &&
+            action === 'discovery' ||
+            action === 'split' ||
+            action === 'part check') &&
           i.code === 'custom'
             ? i.message
             : (i.path.join('.') || action) + ' · ' + i.code
@@ -201,46 +228,4 @@ export async function supervise<T extends z.ZodTypeAny>(
     });
   }
   fail(agent + ' could not produce a valid ' + action + ' after two attempts. ' + issue, 422);
-}
-
-export function problemResponse<T extends ExecutionPlan | number>(
-  req: FastifyRequest,
-  reply: FastifyReply,
-  work: (publish: Publish, activity: UpgradeActivity[]) => Promise<T>
-) {
-  const stream = req.headers.accept?.includes('application/x-ndjson') ? new PassThrough() : undefined;
-  const start = Date.now();
-  function send(frame: ProblemStreamEvent) {
-    if (stream && !stream.destroyed) stream.write(JSON.stringify(frame) + '\n');
-  }
-  const activity: UpgradeActivity[] = [];
-  const publish: Publish = (entry) => {
-    const event = { ...entry, elapsedMs: Date.now() - start };
-    const previous = event.key ? activity.findIndex((e) => e.key === event.key) : -1;
-    if (previous !== -1) activity.splice(previous, 1);
-    activity.push(event);
-    send({ type: 'activity', event });
-  };
-  const operation = work(publish, activity);
-  if (!stream) return operation;
-  reply.type('application/x-ndjson').header('Cache-Control', 'no-store').header('X-Accel-Buffering', 'no');
-  void operation
-    .then((result) =>
-      send(
-        typeof result === 'number'
-          ? { type: 'discovery', discovery: result }
-          : { type: 'problem', problem: result }
-      )
-    )
-    .catch((error) => {
-      const message =
-        error instanceof Error && 'statusCode' in error
-          ? error.message
-          : 'Rodeo stopped unexpectedly. Check the server log.';
-      if (!(error instanceof Error && 'statusCode' in error)) req.log.error(error);
-      publish({ kind: 'error', title: message });
-      send({ type: 'error', message });
-    })
-    .finally(() => stream.end());
-  return reply.send(stream);
 }

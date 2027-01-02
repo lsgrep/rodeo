@@ -1,6 +1,9 @@
-export type SurfaceRoute = 'home' | 'arena';
+import { integrationIds, type ReferenceKind, type RoutineView } from '@rodeo/protocol';
+
+export type SurfaceRoute = 'home' | 'arena' | 'admin';
 
 export const ARENA_PATH = '/arena';
+export const ADMIN_PATH = '/admin';
 export const LEGACY_DASHBOARD_PATH = '/dashboard';
 
 const WORKSPACE_ROOT_VIEWS = new Set([
@@ -13,14 +16,15 @@ const WORKSPACE_ROOT_VIEWS = new Set([
   'routines',
   'runs',
   'checks',
+  'memory',
   'projects',
   'system',
   'usage',
   'token-usage',
+  'integrations',
   'upgrades',
   'logs',
-  'gitlab',
-  'jira',
+  ...integrationIds,
 ]);
 
 export function normalizePathname(pathname: string): string {
@@ -37,6 +41,11 @@ export function machineId(hostname: string): string | undefined {
 export function isArenaPathname(pathname: string): boolean {
   const clean = normalizePathname(pathname);
   return clean === ARENA_PATH || clean.startsWith(ARENA_PATH + '/');
+}
+
+export function isAdminPathname(pathname: string): boolean {
+  const clean = normalizePathname(pathname);
+  return clean === ADMIN_PATH || clean.startsWith(ADMIN_PATH + '/');
 }
 
 export function isLegacyDashboardPathname(pathname: string): boolean {
@@ -61,6 +70,9 @@ export function resolveSurfaceRoute(
   search = '',
   hash = ''
 ): { surface: SurfaceRoute; redirectUrl?: string } {
+  if (isAdminPathname(pathname)) {
+    return { surface: 'admin' };
+  }
   if (isArenaPathname(pathname)) {
     return { surface: 'arena' };
   }
@@ -82,6 +94,69 @@ export function resolveSurfaceRoute(
 export function arenaHref(hash = ''): string {
   if (!hash) return ARENA_PATH;
   return `${ARENA_PATH}${hash.startsWith('#') ? hash : `#${hash}`}`;
+}
+
+// Only link the ID captured with the mention. Titles can change or repeat, and
+// older, truncated transcripts sometimes have a label but no usable ID.
+export function referenceHref({ kind, id, details }: { kind: ReferenceKind; id?: string; details?: unknown }) {
+  if (!id?.trim()) return;
+  const key = encodeURIComponent(id);
+  const parent = encodeURIComponent(id.split('/')[0]);
+  switch (kind) {
+    case 'pipeline': return '#pipelines/' + key;
+    case 'run': return '#runs/' + key;
+    case 'routine': return '#routines/' + key;
+    case 'project': return '#projects/' + key;
+    case 'repo': return '#projects/' + parent;
+    case 'rule': return '#projects/rules/' + key;
+    case 'report': return '#routines/reports/' + key;
+    case 'inbox': return '#inbox/' + key;
+    case 'goal': return '#goals/' + key;
+    case 'metric': return '#goals/' + parent;
+    case 'suggestion':
+    case 'result':
+    case 'action':
+    case 'problem':
+    case 'clue':
+    case 'direction':
+    case 'finding':
+    case 'decision':
+    case 'review':
+    case 'proposal': {
+      if (id.startsWith('claim:')) {
+        const claimGoal = id.slice('claim:'.length).split('/')[0]?.trim();
+        if (claimGoal) return '#goals/' + encodeURIComponent(claimGoal);
+      }
+      if (details && typeof details === 'object' && 'goalId' in details && typeof details.goalId === 'string') {
+        return '#goals/' + encodeURIComponent(details.goalId);
+      }
+      return;
+    }
+    case 'agent': return '#system/agents';
+    case 'provider': return '#system/' + key;
+    case 'mr_review': return '#gitlab';
+  }
+}
+
+// List pages use the same focus targets as workspace search. Retain the hash
+// while data loads so links also work in a new tab and on Back/Forward.
+export function cardRoute(hash: string) {
+  const match = /^#(routines|projects|inbox|system)\/(?:(rules|reports)\/)?([^/]+)$/.exec(hash);
+  if (!match) return;
+  const [, view, nested, key] = match;
+  if ((nested === 'rules' && view !== 'projects') || (nested === 'reports' && view !== 'routines')) return;
+  try {
+    const id = decodeURIComponent(key);
+    const collection = nested ?? view;
+    return { view, id, hash, collection, target: collection + '-' + id };
+  } catch {
+    return;
+  }
+}
+
+/** The routine an address names, directly or by one of its results. */
+export function routineFor<T extends Pick<RoutineView, 'id' | 'readings'>>(routines: T[], id?: string | null) {
+  return routines.find((r) => r.id === id || r.readings.some((reading) => reading.id === id));
 }
 
 export function shouldInterceptNavigation(event: {

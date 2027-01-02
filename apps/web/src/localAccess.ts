@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { e2eApiFetch, isBrowserE2eActive } from './e2e/browserE2eClient';
 
 const key = 'rodeo.local.access';
 
@@ -14,6 +15,7 @@ export async function unlock(token: string) {
 }
 
 export async function apiFetch(url: string, init?: RequestInit) {
+  if (isBrowserE2eActive()) return e2eApiFetch(url, init);
   const token = localToken();
   if (!token) return fetch(url, init);
   if (!url.startsWith('/api/')) throw Error('Invalid local API URL');
@@ -27,27 +29,41 @@ export async function apiFetch(url: string, init?: RequestInit) {
   return response;
 }
 
-export function useImageUrl(path?: string) {
-  const [url, setUrl] = useState<string>();
+// Remote media elements can use the gateway session directly when unencrypted,
+// including Range requests. Locally or under Browser E2E, only apiFetch can
+// authenticate or decrypt the bytes into a Blob URL.
+export function useMediaUrl(path?: string, mediaType?: string) {
+  const authenticatedFetch = !!localToken() || isBrowserE2eActive();
+  const [result, setResult] = useState<{ path: string; url?: string; failed?: boolean }>();
   useEffect(() => {
-    if (!path || !localToken()) return;
+    if (!path || !authenticatedFetch) return;
     const controller = new AbortController();
     let object: string | undefined;
-    setUrl(undefined);
+    setResult(undefined);
     void apiFetch(path, { signal: controller.signal }).then(async response => {
-      if (!response.ok) return;
-      const blob = await response.blob();
-      if (!controller.signal.aborted && /^image\/(png|jpeg|webp)$/.test(blob.type)) {
-        object = URL.createObjectURL(blob);
-        setUrl(object);
+      const type = response.headers.get('content-type');
+      if (!response.ok || !type || (mediaType ? type !== mediaType : !/^image\/(png|jpeg|webp)$/.test(type))) {
+        throw Error('Media unavailable');
       }
-    }).catch(() => {});
+      const blob = await response.blob();
+      if (!controller.signal.aborted) {
+        object = URL.createObjectURL(blob);
+        setResult({ path, url: object });
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setResult({ path, failed: true });
+    });
     return () => {
       controller.abort();
       if (object) URL.revokeObjectURL(object);
     };
-  }, [path]);
-  return localToken() ? url : path;
+  }, [path, authenticatedFetch, mediaType]);
+  if (!authenticatedFetch) return { url: path, failed: false };
+  return result && result.path === path ? result : {};
+}
+
+export function useImageUrl(path?: string) {
+  return useMediaUrl(path).url;
 }
 
 export function useScreenshot(id?: string) {

@@ -9,6 +9,7 @@ export interface RodeoDesktopBridge {
   readonly platform: string;
   getVersion(): Promise<string>;
   notify(title: string, body: string, view?: string): Promise<void>;
+  beep(): Promise<void>;
   pickFolder(): Promise<string | null>;
   openExternal(url: string): Promise<void>;
   setTheme(theme: RodeoDesktopTheme): Promise<void>;

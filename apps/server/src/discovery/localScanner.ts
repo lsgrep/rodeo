@@ -1,9 +1,10 @@
+import { claudeMessageText } from './claudeTranscript.js';
 import { antigravityLogs, agyTurns } from './antigravity.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
-import type { ProviderId, SoloSession, SwarmMessage } from '@rodeo/protocol';
+import type { SoloSession, SwarmMessage } from '@rodeo/protocol';
 import type { RodeoDb } from '../db/database.js';
 
 const HOME = os.homedir();
@@ -60,7 +61,8 @@ export class LocalSessionDiscovery {
 
   constructor(
     private db: RodeoDb,
-    private onUpdate: () => void
+    private onUpdate: () => void,
+    private isManagedTranscript?: (filePath: string) => boolean
   ) {}
 
   public scanAll() {
@@ -82,11 +84,15 @@ export class LocalSessionDiscovery {
     if (targets.length === 0) return;
 
     let timer: NodeJS.Timeout | undefined;
-    const trigger = () => {
+    const trigger = (changedPath?: string) => {
+      if (changedPath && this.isManagedTranscript?.(changedPath)) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
+        const before = this.db.totalChanges();
         this.scanAll();
-        this.onUpdate();
+        if (this.db.totalChanges() !== before) {
+          this.onUpdate();
+        }
       }, 900);
     };
 
@@ -137,7 +143,10 @@ export class LocalSessionDiscovery {
         const obj = JSON.parse(line) as { id?: string; thread_name?: string; updated_at?: string };
         if (!obj.id) continue;
         const transcriptPath = this.codexRolloutMap.get(obj.id);
-        let cwd = HOME;
+        const known = this.db.getSolo('disc-codex-' + obj.id, false);
+        // A session_meta record can exceed the head read, and portable runs
+        // may have no rollout. Preserve the indexed workspace in both cases.
+        let cwd = known?.cwd || HOME;
         if (transcriptPath) {
           const head = safeReadHeadLines(transcriptPath, 16 * 1024, 3);
           for (const hl of head) {
@@ -156,15 +165,15 @@ export class LocalSessionDiscovery {
           id: `disc-codex-${obj.id}`,
           provider: 'codex',
           nativeId: obj.id,
-          title: truncate(obj.thread_name || `Codex Session ${obj.id.slice(0, 8)}`, 68),
-          summary: `Discovered Codex thread (${obj.id.slice(0, 8)}) in ${path.basename(cwd) || cwd}`,
+          title: truncate(obj.thread_name || known?.title || `Codex Session ${obj.id.slice(0, 8)}`, 68),
+          summary: known?.summary || `Discovered Codex thread (${obj.id.slice(0, 8)}) in ${path.basename(cwd) || cwd}`,
           origin: 'discovered',
           cwd,
           leaseMode: 'idle',
           status: 'idle',
           diffStat: '~/.codex',
           transcriptPath,
-          updatedAt: obj.updated_at || new Date().toISOString(),
+          updatedAt: obj.updated_at || known?.updatedAt || new Date().toISOString(),
         });
       } catch {
         // skip malformed lines
@@ -289,7 +298,7 @@ export class LocalSessionDiscovery {
 
   private extractMessage(
     targetId: string,
-    provider: ProviderId,
+    provider: SoloSession['provider'],
     obj: Record<string, any>,
     idx: number
   ): SwarmMessage | null {
@@ -338,6 +347,7 @@ export class LocalSessionDiscovery {
           const tools = content.filter((c: any) => c?.type === 'tool_use').map((c: any) => c.name);
           if (tools.length > 0) toolSummary = `Tools: ${tools.join(', ')}`;
         }
+        text = claudeMessageText(obj.type, text, obj.isMeta);
         if (!text.trim() && !toolSummary) return null;
         return {
           id: `${targetId}-n-${idx}`,

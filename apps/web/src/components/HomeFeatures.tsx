@@ -1,16 +1,38 @@
+import { useHomeText } from '../homeLocales/context';
 import React, { useState } from 'react';
 import {
   Activity,
+  ArrowRight,
+  Bot,
+  Brain,
+  ChartLine,
+  ChartColumn,
+  ChevronRight,
   CalendarClock,
+  CircleDot,
   Compass,
   Filter,
   GitFork,
-  ListChecks,
+  GitMerge,
+  GitPullRequest,
+  Inbox,
+  ListPlus,
+  Plug,
+  Rocket,
+  Terminal,
+  Ticket,
+  type LucideIcon,
   MessagesSquare,
   Search,
   SlidersHorizontal,
   Workflow,
 } from 'lucide-react';
+
+import english from '../homeLocales/en';
+import { demoClip } from '../siteLinks';
+import { shouldInterceptNavigation } from '../routing';
+import { Button } from './ui/button';
+import { Demo } from './HomeTour';
 
 interface GoalApproachCard {
   id: 'levers' | 'bottleneck' | 'triage';
@@ -25,84 +47,70 @@ interface GoalApproachCard {
   activeGear: 0 | 1 | 2 | 3;
 }
 
-const GOAL_APPROACHES: GoalApproachCard[] = [
-  {
-    id: 'levers',
-    icon: GitFork,
-    name: 'Independent levers',
-    formula: 'Y = Σ Xᵢ  or  Π Xᵢ',
-    tagline: 'Several independent changes could move the same metric.',
-    description:
-      'Estimate how much each change could help and check which assumptions matter most.',
-    rules: [
-      'Separate measured baselines from estimates',
-      'Try a reversible change when the main signal is strong enough',
-    ],
-    scenarioGoal: 'Raise seven-day return visits from 22% to 35%',
-    scenarioRouting:
-      'Compare how many people a faster startup, a reminder or a saved workspace could bring back. Test reopening the last workspace with a small group first.',
-    activeGear: 2,
-  },
-  {
-    id: 'bottleneck',
-    icon: Filter,
-    name: 'Bottleneck analysis',
-    formula: 'Y = min(C₁, C₂, …)',
-    tagline: 'One slow step holds up the entire process.',
-    description:
-      'Measure each stage to find the constraint. Check again after a change to see where the delay moved.',
-    rules: [
-      'Confirm the bottleneck before proposing a fix',
-      'Measure the full process after each change',
-    ],
-    scenarioGoal: 'Cut CI time from 18 minutes to under 5',
-    scenarioRouting:
-      'Trace the slowest path through CI. If tests spend 12 minutes waiting for a database lock, try isolating their fixtures before splitting up the type checks.',
-    activeGear: 1,
-  },
-  {
-    id: 'triage',
-    icon: Activity,
-    name: 'Root-cause diagnosis',
-    formula: 'ΔY < 0 · Rival causes',
-    tagline: 'Several explanations fit the same regression.',
-    description:
-      'Compare possible causes and look for the smallest check that rules one out.',
-    rules: [
-      'Test explanations against logs, database reads or a VM reproduction',
-      'Keep unresolved questions open for another check',
-    ],
-    scenarioGoal: 'Find out why checkout retries charge customers twice',
-    scenarioRouting:
-      'Compare request timestamps with payment records. If both charges happen before the first webhook arrives, test concurrent requests against the receipt check.',
-    activeGear: 1,
-  },
-];
+export function GoalApproaches({ guideHref }: { guideHref: string }) {
+  const t = useHomeText();
+  const GOAL_APPROACHES: GoalApproachCard[] = [
+    {
+      id: 'levers',
+      icon: GitFork,
+      name: t.leversName,
+      formula: t.leversFormula,
+      tagline: t.leversTag,
+      description: t.leversDetail,
+      rules: [t.leversBaseline, t.leversTrial],
+      scenarioGoal: t.leversGoal,
+      scenarioRouting: t.leversRoute,
+      activeGear: 2,
+    },
+    {
+      id: 'bottleneck',
+      icon: Filter,
+      name: t.bottleName,
+      formula: 'Y = min(C₁, C₂, …)',
+      tagline: t.bottleTag,
+      description: t.bottleDetail,
+      rules: [t.bottleConfirm, t.bottleMeasure],
+      scenarioGoal: t.bottleGoal,
+      scenarioRouting: t.bottleRoute,
+      activeGear: 1,
+    },
+    {
+      id: 'triage',
+      icon: Activity,
+      name: t.rootName,
+      formula: t.rivalFormula,
+      tagline: t.rootTag,
+      description: t.rootDetail,
+      rules: [t.rootVerify, t.rootOpen],
+      scenarioGoal: t.rootGoal,
+      scenarioRouting: t.rootRoute,
+      activeGear: 1,
+    },
+  ];
 
-const EPISTEMIC_GEARS = [
-  {
-    step: '01',
-    name: 'Map the goal',
-    detail: 'Choose a metric and record its starting value.',
-  },
-  {
-    step: '02',
-    name: 'Falsify Rivals',
-    detail: 'Check which explanations fit the evidence.',
-  },
-  {
-    step: '03',
-    name: 'Choose a test',
-    detail: 'Compare the potential impact, cost and risk of each proposal.',
-  },
-  {
-    step: '04',
-    name: 'Attribute & Shift',
-    detail: 'Measure the result after release and decide what to try next.',
-  },
-];
+  const EPISTEMIC_GEARS = [
+    {
+      step: '01',
+      name: t.mapGoal,
+      detail: t.mapDetail,
+    },
+    {
+      step: '02',
+      name: t.exclude,
+      detail: t.excludeDetail,
+    },
+    {
+      step: '03',
+      name: t.chooseTest,
+      detail: t.chooseDetail,
+    },
+    {
+      step: '04',
+      name: t.assess,
+      detail: t.assessDetail,
+    },
+  ];
 
-export function GoalApproaches() {
   const [activeId, setActiveId] = useState<GoalApproachCard['id']>('triage');
   const active = GOAL_APPROACHES.find((item) => item.id === activeId) ?? GOAL_APPROACHES[0];
 
@@ -110,13 +118,13 @@ export function GoalApproaches() {
     <section id="approaches" className="home-section approaches-section" aria-labelledby="approaches-title">
       <div className="section-header">
         <span className="section-kicker">
-          <Compass size={13} aria-hidden="true" /> Goals
+          <Compass size={13} aria-hidden="true" /> {t.goals}
         </span>
-        <h2 id="approaches-title">See what changed in each run.</h2>
-        <p className="section-lead">
-          Pick a run in Orchestration to see its Problems, Actions and Results. Switch to All work for the
-          whole goal. Explore the examples below to see how Rodeo chooses the next check.
-        </p>
+        <h2 id="approaches-title">{t.goalTitle}</h2>
+        <p className="section-lead">{t.goalIntro}</p>
+        <a className="workflow-guide" href={guideHref}>
+          {t.goalGuide} <ArrowRight size={15} aria-hidden="true" />
+        </a>
       </div>
 
       <div className="approaches-grid">
@@ -143,8 +151,8 @@ export function GoalApproaches() {
                   <li key={rule}>{rule}</li>
                 ))}
               </ul>
-              <button
-                type="button"
+              <Button
+                variant="ghost"
                 className="approach-inspect-btn"
                 aria-pressed={isSelected}
                 onClick={(e) => {
@@ -152,20 +160,22 @@ export function GoalApproaches() {
                   setActiveId(item.id);
                 }}
               >
-                {isSelected ? 'Showing example ↓' : 'Show example'}
-              </button>
+                {isSelected ? t.showing : t.show}
+              </Button>
             </article>
           );
         })}
       </div>
 
-      <div className="gears-console" aria-label="Example goal and current phase">
+      <div className="gears-console" aria-label={t.goalPhase}>
         <div className="gears-strip">
           {EPISTEMIC_GEARS.map((gear, index) => (
             <div key={gear.step} className={`gear-step ${index === active.activeGear ? 'is-active' : ''}`}>
               <div className="gear-step-head">
-                <span className="gear-num">PHASE {gear.step}</span>
-                {index === active.activeGear && <span className="gear-live-dot">CURRENT</span>}
+                <span className="gear-num">
+                  {t.phase} {gear.step}
+                </span>
+                {index === active.activeGear && <span className="gear-live-dot">{t.current}</span>}
               </div>
               <strong>{gear.name}</strong>
               <p>{gear.detail}</p>
@@ -175,11 +185,13 @@ export function GoalApproaches() {
 
         <div className="routing-trace-bar" aria-live="polite">
           <div className="routing-trace-col">
-            <span className="routing-label">EXAMPLE · {active.name.toUpperCase()}</span>
+            <span className="routing-label">
+              {t.sample} · {active.name.toUpperCase()}
+            </span>
             <strong>“{active.scenarioGoal}”</strong>
           </div>
           <div className="routing-trace-col routing-trace-decision">
-            <span className="routing-label">NEXT STEP</span>
+            <span className="routing-label">{t.nextStep}</span>
             <p>{active.scenarioRouting}</p>
           </div>
         </div>
@@ -188,95 +200,118 @@ export function GoalApproaches() {
   );
 }
 
-const features = [
-  {
-    icon: Workflow,
-    name: 'Pipeline editor',
-    tag: 'STRATEGY',
-    description:
-      'Edit the proposed stages on a canvas. Choose who works in parallel, what each agent can see and when the pipeline should pause for approval.',
-    example:
-      'Ask two agents for fixes in separate worktrees. Pause before the review to choose a judge, then compare the anonymous patches.',
-  },
-  {
-    icon: Search,
-    name: 'Session search',
-    tag: 'RUNS',
-    description:
-      'Search across Claude Code, Codex and Antigravity transcripts, including indexed sessions started outside Rodeo. Open a match in Runs.',
-    example:
-      'Search for “idempotency_key” to find the exact turn where you diagnosed a race. Compare the transcript with the latest diff.',
-  },
-  {
-    icon: MessagesSquare,
-    name: 'Agent handoffs',
-    tag: '@ MENTIONS',
-    description:
-      'Use @run, @pipeline or @problem in Quick Launch or a follow-up. The agent gets a snapshot of the selected context, including saved conversations.',
-    example:
-      'Attach Claude’s investigation to a Codex follow-up and ask for a failing test. Later replies stay in the original conversation.',
-  },
-  {
-    icon: CalendarClock,
-    name: 'Routines',
-    tag: 'SCHEDULES',
-    description:
-      'Schedule recurring work or start it from a project event. Send plans and worktree changes to your Inbox for review.',
-    example:
-      'Every weekday morning, have an agent review failed CI checks and draft a plan for the failures that keep coming back.',
-  },
-  {
-    icon: ListChecks,
-    name: 'Saved checks',
-    tag: 'EVIDENCE',
-    description:
-      'Reuse project commands and dated reports. Investigate with signed-out Chromium checks, read-only PostgreSQL queries, GA4 and Search Console.',
-    example:
-      'Attach a checkout stress test to a work plan. Run it against each revision and review the output before accepting the change.',
-  },
-  {
-    icon: SlidersHorizontal,
-    name: 'System Upgrades',
-    tag: 'VERSIONS',
-    description:
-      'Describe changes to project settings, agent rules, routines or checks in plain language. Preview the diff and restore earlier versions.',
-    example:
-      'Mention an existing check and ask Rodeo to apply it to a second service. Review both projects before saving the change.',
-  },
-];
+export interface Feature {
+  id: DemoId;
+  icon: LucideIcon;
+  label: string;
+  description: string;
+}
 
-export function Features() {
+export function demoChapters(t: typeof english) {
+  return [
+    {
+      title: t.taskTitle,
+      items: [
+        { id: 'quick-launch', icon: Rocket, label: 'Quick Launch', description: t.taskBody },
+        { id: 'inbox', icon: Inbox, label: t.launchLabel, description: t.launchCaption },
+        { id: 'queue', icon: ListPlus, label: t.queue, description: t.queueBody },
+        { id: 'terminal', icon: Terminal, label: t.terminal, description: t.terminalBody },
+      ],
+    },
+    {
+      title: t.compareFixes,
+      items: [
+        { id: 'pipeline', icon: Workflow, label: t.pipelineLabel, description: t.pipelineCaption },
+        { id: 'goals', icon: Compass, label: t.deepSolveTitle, description: t.goalCaption },
+        { id: 'worktrees', icon: GitFork, label: t.worktrees, description: t.painWorktreesAnswer },
+        { id: 'results', icon: ChartLine, label: t.results, description: t.resultsBody },
+      ],
+    },
+    {
+      title: t.keepContext,
+      items: [
+        { id: 'search', icon: Search, label: t.searchName, description: t.searchDetail },
+        { id: 'handoff', icon: MessagesSquare, label: t.handoffName, description: t.handoffDetail },
+        { id: 'memory', icon: Brain, label: 'Rodeo Memory', description: t.memoryBody },
+      ],
+    },
+    {
+      title: t.fromTicket,
+      items: [
+        { id: 'github-issues', icon: CircleDot, label: 'GitHub Issues', description: t.issuesBody },
+        { id: 'github-pr', icon: GitPullRequest, label: 'GitHub Pull Requests', description: t.pullRequestsBody },
+        { id: 'gitlab', icon: GitMerge, label: 'GitLab Merge Requests', description: t.mergeRequestsBody },
+        { id: 'jira', icon: Ticket, label: 'Jira', description: t.jiraBody },
+      ],
+    },
+    {
+      title: t.automate,
+      items: [
+        { id: 'routines', icon: CalendarClock, label: t.routineName, description: t.routineDetail },
+        { id: 'upgrades', icon: SlidersHorizontal, label: t.upgradeName, description: t.upgradeDetail },
+      ],
+    },
+    {
+      title: t.yourAgents,
+      items: [
+        { id: 'agents', icon: Bot, label: t.agentDefaults, description: t.agentBody },
+        { id: 'usage', icon: ChartColumn, label: t.usage, description: t.usageBody },
+        { id: 'acp', icon: Plug, label: t.acp, description: t.acpBody },
+      ],
+    },
+  ] as const;
+}
+
+export const demoIds = ['workspace', ...demoChapters(english).flatMap(({ items }) => items.map(item => item.id)), 'review'] as const;
+export type DemoId = typeof demoIds[number];
+
+function Chapter({ title, items }: { title: string; items: readonly Feature[] }) {
+  const t = useHomeText();
+  const [selected, setSelected] = useState(0);
+  const current = items[selected];
+  const chapterId = 'demo-' + items[0].id;
+
   return (
-    <section id="orchestration" className="home-section features" aria-labelledby="features-title">
-      <div className="section-header">
-        <span className="section-kicker">Workspace features</span>
-        <h2 id="features-title">Pick up where an agent left off.</h2>
-        <p className="section-lead">
-          Switch between the transcript, live terminal and file diffs in Runs. A separate local process keeps agents
-          and terminals alive when you restart the web server.
-        </p>
-      </div>
-
-      <div className="feature-grid">
-        {features.map(({ icon: Icon, name, tag, description, example }) => (
-          <article key={name} className="feature-card">
-            <div className="feature-card-top">
-              <h3>
-                <Icon size={18} aria-hidden="true" />
-                {name}
-              </h3>
-              <span className="feature-tag">{tag}</span>
-            </div>
+    <article className="demo-chapter" aria-labelledby={chapterId}>
+      <div className="demo-copy">
+        <h2 id={chapterId}>{title}</h2>
+        {items.map(({ id, label, description, icon: Icon }, index) => (
+          <div className="demo-choice" key={id}>
+            <h3>
+              <a
+                href={demoClip(id)}
+                target="_blank"
+                rel="noopener"
+                title={selected === index ? t.openImage.replace('{label}', label) : undefined}
+                aria-current={selected === index || undefined}
+                aria-controls={chapterId + '-screen'}
+                onClick={event => {
+                  if (selected === index || !shouldInterceptNavigation(event)) return;
+                  event.preventDefault();
+                  setSelected(index);
+                }}
+              >
+                <Icon size={17} aria-hidden="true" />
+                {label}
+                <ChevronRight size={16} aria-hidden="true" />
+              </a>
+            </h3>
             <p>{description}</p>
-            <details>
-              <summary>
-                Workflow example<span className="feature-name"> for {name}</span>
-              </summary>
-              <p>{example}</p>
-            </details>
-          </article>
+          </div>
         ))}
       </div>
+      <div id={chapterId + '-screen'}>
+        <Demo key={current.id} {...current} />
+      </div>
+    </article>
+  );
+}
+
+export function Features() {
+  const t = useHomeText();
+  return (
+    <section id="orchestration" className="demo-chapters" aria-label={t.workspaceFeatures}>
+      {demoChapters(t).map(chapter => <Chapter key={chapter.items[0].id} {...chapter} />)}
     </section>
   );
 }

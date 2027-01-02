@@ -11,10 +11,10 @@ export const newVolume = (provider: Account) => 'rodeo-' + provider + '-' + rand
 
 export function assertVolume(provider: Account, volume: string) {
   if (!new RegExp('^rodeo-' + provider + '-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$').test(volume))
-    throw Error('Invalid Apple profile volume.');
+    throw Error('Invalid account profile volume.');
 }
 
-// Only a volume reference and verification state belong on the Mac. An explicit
+// Only a volume reference and verification state belong on the host. An explicit
 // disconnect or an unreadable record must never switch billing to an API key.
 export function profile(provider: Account): Profile | undefined {
   try {

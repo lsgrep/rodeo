@@ -307,3 +307,53 @@ test('status waits for an in-flight login to register this Mac', async (t) => {
   await login;
   await assert.rejects(account.finishLogin('replay'), /already signed in/);
 });
+
+test('accessToken never returns an expired JWT when refresh fails and coalesces concurrent refreshes', async (t) => {
+  const home = tempHome(t);
+  const account = new CloudAccount(home);
+  const storage = new FileStorage(join(home, 'cloud.json'));
+  const baseUser = { id: 'u1', aud: 'authenticated', email: 'y@example.com', user_metadata: { full_name: 'Sam' }, app_metadata: {}, created_at: '' };
+
+  // 1. Expired pre-sleep session while offline: returns null and preserves stored refresh token.
+  storage.setItem('rodeo-cloud', JSON.stringify({
+    access_token: 'expired-pre-sleep',
+    refresh_token: 'refresh-1',
+    token_type: 'bearer',
+    expires_in: 3600,
+    expires_at: Math.floor(Date.now() / 1000) - 60,
+    user: baseUser,
+  }));
+  t.mock.method(globalThis, 'fetch', async () => new Response('Unavailable', { status: 503 }));
+  assert.equal(await account.accessToken(), null);
+  assert.ok(storage.getItem('rodeo-cloud'), 'transient 503 must not wipe stored cloud session');
+
+  // 2. Proactive 5-minute refresh window: concurrent callers coalesce onto a single refreshSession() call.
+  const proactiveAccount = new CloudAccount(home);
+  const soonExpires = Math.floor(Date.now() / 1000) + 180;
+  const freshExpires = Math.floor(Date.now() / 1000) + 3600;
+  const soonSession = {
+    access_token: 'expiring-soon',
+    refresh_token: 'refresh-2',
+    token_type: 'bearer',
+    expires_in: 3600,
+    expires_at: soonExpires,
+    user: baseUser,
+  };
+  storage.setItem('rodeo-cloud', JSON.stringify(soonSession));
+  let refreshCalls = 0;
+  const internals = proactiveAccount as unknown as {
+    auth: { refreshSession: () => Promise<{ data: { session: typeof soonSession | null }; error: Error | null }> };
+  };
+  internals.auth.refreshSession = async () => {
+    refreshCalls++;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const next = { ...soonSession, access_token: 'fresh-post-wake', expires_at: freshExpires };
+    storage.setItem('rodeo-cloud', JSON.stringify(next));
+    return { data: { session: next }, error: null };
+  };
+
+  const [a, b] = await Promise.all([proactiveAccount.accessToken(), proactiveAccount.accessToken()]);
+  assert.equal(refreshCalls, 1);
+  assert.deepEqual(a, { access_token: 'fresh-post-wake', expires_at: freshExpires });
+  assert.deepEqual(b, { access_token: 'fresh-post-wake', expires_at: freshExpires });
+});

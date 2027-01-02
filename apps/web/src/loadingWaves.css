@@ -1,0 +1,15 @@
+.loading-waves {
+  color: var(--accent-bright);
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, black 25% 75%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .loading-waves path {
+    transform-box: view-box;
+    animation: wave-travel 8s linear infinite;
+  }
+  .loading-waves path:nth-child(2) { animation-duration: 5.5s; }
+  .loading-waves path:nth-child(3) { animation-duration: 3.8s; }
+  @keyframes wave-travel { to { transform: translateX(-100%); } }
+}

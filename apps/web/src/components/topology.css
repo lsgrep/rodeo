@@ -263,6 +263,15 @@
   color: var(--text-muted);
 }
 
+.topology-task:has(.topology-task-model) {
+  gap: 2px;
+  padding-block: 6px;
+}
+
+.topology-task:has(.topology-task-model) .topology-task-text {
+  -webkit-line-clamp: 1;
+}
+
 .topology-task-text {
   font-size: 11px;
   line-height: 1.3;

@@ -10,7 +10,7 @@ Open the desktop app or install the CLI [from npm](../README.md#install-from-npm
 
 Open [Inbox](http://127.0.0.1:4310/arena#inbox). Choose the project, agent, and workspace mode. A Git worktree keeps changes on a separate checkout. In-place work edits the selected directory directly. Both modes allow commands to run with your account’s permissions.
 
-Paste text or a screenshot into Quick Launch. Type `@` to find a project, routine, saved check, run, or pipeline. Select a result with Enter or Tab.
+Paste text or a screenshot into Quick Launch. Type `@` to find a project, routine, run, or pipeline. Select a result with Enter or Tab.
 
 - `@run` attaches a snapshot of the selected conversation, including available tool summaries.
 - `@pipeline` includes the stages, task conversations, results, and judgments available at launch.
@@ -52,8 +52,18 @@ Once the last listener disconnects and work finishes, the host exits. To load a 
 ## Routines and checks
 
 - In **Routines → New Routine**, choose a project, trigger, agent, and approval settings. Review the command or prompt. Schedules use local time. Check the wake catch-up setting before enabling a recurring task.
-- In **Saved Checks → New Check**, describe a repository command or [product report](reporting.md). Review the proposed command, including any package script or Make target, before applying it.
-- Use **Run check** to record one result or **Run Project Checks** to run matching checks. Creating a check alone records no measurements.
+- To run a command, choose **Command** as the routine type. Rodeo records each result, and a failure can reach your Inbox or go to an agent for a fix. Saved checks from earlier versions become command routines.
+- **Briefings** collects the reports your scheduled agents write.
+
+## Memory and Agent Library
+
+Rodeo can remember corrections and project facts, then give each new run the ones that fit. Open **Memory** to edit, pin or archive an entry, or to switch learning to review first.
+
+**Agent Library** compares the rules, skills and MCP servers Claude Code and Codex have in a project. Preview a change before you write it, and undo it later.
+
+## Pair an iPhone
+
+The iPhone app is in preview. On a signed-in computer, run `rodeo pair`, scan the code in the app and confirm the six digits. Traffic between the two is then encrypted end to end. Run `rodeo devices enforce on` to require approval from a paired iPhone for each new browser.
 
 ## Change workspace settings
 

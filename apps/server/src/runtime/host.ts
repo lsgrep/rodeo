@@ -1,7 +1,8 @@
-import { meshSockets } from './access.js';
+import { meshSockets, untrustedSockets } from './access.js';
 import { once } from 'node:events';
-import { rmSync } from 'node:fs';
+import { appendFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { sessionPaths } from './paths.js';
 import type { createSessionHost } from '../index.js';
@@ -19,6 +20,27 @@ export async function runHost(create: typeof createSessionHost) {
     process.send?.({ busy: true });
     return;
   }
+  // A detached host has no stderr. Record locations only, never the exception
+  // message or agent output. The monitor leaves Node's fatal exit intact.
+  process.once('uncaughtExceptionMonitor', (error, origin) => {
+    try {
+      const frames = error?.stack?.split('\n').slice(1)
+        .map(line => /^\s+at .*\/([\w.-]+\.[cm]?[jt]s:\d+:\d+)\)?$/.exec(line)?.[1])
+        .filter(Boolean).slice(0, 8);
+      const rawCode = (error as NodeJS.ErrnoException | undefined)?.code;
+      const code = typeof rawCode === 'string' ? rawCode : undefined;
+      const event = {
+        at: new Date().toISOString(),
+        pid: process.pid,
+        origin,
+        name: error?.name || 'Error',
+        ...(code ? { code } : {}),
+        frames,
+      };
+      appendFileSync(join(dirname(paths.lock), 'session-host-crashes.log'),
+        JSON.stringify(event) + '\n', { mode: 0o600 });
+    } catch { /* Never mask the original failure. */ }
+  });
   rmSync(paths.control, { force: true });
   rmSync(paths.api, { force: true });
   const [, , repoRoot, webDist] = process.argv;
@@ -32,6 +54,14 @@ export async function runHost(create: typeof createSessionHost) {
   });
   mesh.listen(paths.mesh);
   await once(mesh, 'listening');
+
+  rmSync(paths.e2e, { force: true });
+  const e2e = createServer(socket => {
+    untrustedSockets.add(socket);
+    host.app.server.emit('connection', socket);
+  });
+  e2e.listen(paths.e2e);
+  await once(e2e, 'listening');
 
   let listeners = 0;
   let timer: NodeJS.Timeout;
@@ -50,6 +80,7 @@ export async function runHost(create: typeof createSessionHost) {
       timer = setTimeout(retireWhenIdle, 1000);
       return;
     }
+    e2e.close();
     mesh.close();
     control.close();
     await host.close();

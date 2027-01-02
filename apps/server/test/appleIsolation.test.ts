@@ -15,7 +15,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
-import { startAppleRun } from '../src/apple/environment.js';
+import { selectRunner } from '../src/containerRunner.js';
+import { startIsolatedRun } from '../src/apple/environment.js';
 import { receiveResult } from '../src/apple/launch.js';
 import { snapshot, applyCandidate } from '../src/apple/workspace.js';
 import { sessionProxy } from '../src/apple/gateway.js';
@@ -63,6 +64,52 @@ test('a snapshot has no host Git, credentials, ignored files or links and only a
 });
 
 const apple = { skip: process.platform !== 'darwin' || process.arch !== 'arm64', timeout: 30000 };
+const isolated = { ...apple, skip: apple.skip && process.env.RODEO_TEST_RUNNER !== '1' };
+
+test('runner selection is platform specific and rejects unsupported configurations', () => {
+  assert.equal(selectRunner('darwin', 'arm64', ''), 'apple');
+  assert.equal(selectRunner('linux', 'x64', ''), 'docker');
+  assert.equal(selectRunner('linux', 'arm64', 'docker'), 'docker');
+  assert.throws(() => selectRunner('linux', 'x64', 'apple'), /RODEO_RUNNER/);
+  assert.throws(() => selectRunner('linux', 'x64', 'host'), /RODEO_RUNNER/);
+  assert.throws(() => selectRunner('win32', 'x64', ''), /RODEO_RUNNER/);
+});
+
+test('an unavailable runner rejects isolated check execution without executing commands on the host', async (t) => {
+  const { work, git } = fixture(t);
+  writeFileSync(join(work, 'Makefile'), 'test:\n\t@touch ran-on-host\n');
+  git('-C', work, 'add', 'Makefile');
+  git('-C', work, '-c', 'user.name=Test', '-c', 'user.email=test@localhost', 'commit', '-qm', 'test');
+  const { executeVmBatch } = await import('../src/services/problemEvaluation.js');
+  const previous = process.env.RODEO_RUNNER;
+  process.env.RODEO_RUNNER = 'host';
+  t.after(() => {
+    if (previous === undefined) delete process.env.RODEO_RUNNER;
+    else process.env.RODEO_RUNNER = previous;
+  });
+  await assert.rejects(
+    executeVmBatch(work, [{ command: 'make test', bin: 'make', args: ['test'] }], () => {}),
+    /RODEO_RUNNER=docker/
+  );
+  assert.ok(!existsSync(join(work, 'ran-on-host')));
+});
+
+test('a missing local daemon stops an investigation before any agent can run', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const { repo, dir } = fixture(t);
+  const previous = process.env.DOCKER_HOST;
+  process.env.DOCKER_HOST = 'unix://' + join(dir, 'missing.sock');
+  t.after(() => {
+    if (previous === undefined) delete process.env.DOCKER_HOST;
+    else process.env.DOCKER_HOST = previous;
+  });
+  await assert.rejects(
+    startIsolatedRun({ kind: 'agent', provider: 'codex', args: [], repo }),
+    { statusCode: 503, message: /docker version|setup:docker/ }
+  );
+});
+
 test('snapshot limits still apply to non-media and oversized projects', async (t) => {
   const { work, dir } = fixture(t);
   const file = join(work, 'data.bin');
@@ -76,7 +123,7 @@ test('snapshot limits still apply to non-media and oversized projects', async (t
   await assert.rejects(snapshot(work, join(dir, 'stage'), true), /8 GiB/);
 });
 
-test('a large media project keeps assets readable but outside the writable VM copy', apple, async (t) => {
+test('a large media project keeps assets readable but outside the writable guest copy', isolated, async (t) => {
   const { work } = fixture(t);
   const dir = join(work, 'test assets');
   mkdirSync(dir);
@@ -84,7 +131,7 @@ test('a large media project keeps assets readable but outside the writable VM co
   writeFileSync(image, 'fixture');
   truncateSync(image, 1024 ** 3);
   symlinkSync(join(work, '.env'), join(dir, 'secret.png'));
-  const vm = await startAppleRun({
+  const vm = await startIsolatedRun({
     kind: 'check',
     repo: work,
     bin: 'sh',
@@ -105,13 +152,13 @@ test('a large media project keeps assets readable but outside the writable VM co
   assert.equal(vm.child.exitCode, 0);
 });
 
-test('real Apple VM isolates commands, credentials, files, network and test edits', apple, async (t) => {
+test('the verifier isolates commands, credentials, files, network and test edits', isolated, async (t) => {
   const { work } = fixture(t);
   process.env.RODEO_TEST_SECRET = 'host-only';
   t.after(() => {
     delete process.env.RODEO_TEST_SECRET;
   });
-  const vm = await startAppleRun({
+  const vm = await startIsolatedRun({
     kind: 'check',
     repo: work,
     bin: 'sh',
@@ -123,6 +170,8 @@ test('real Apple VM isolates commands, credentials, files, network and test edit
     test "$(cat marker)" = original
     test ! -e /Users && test ! -e .env && test ! -e link && test ! -e local-only
     test ! -e /run/model && test ! -e /run/session
+    test ! -e /account && test ! -e /var/run/docker.sock && test ! -e /run/workspace
+    test -z "$DOCKER_HOST$SSH_AUTH_SOCK$DOCKER_CONFIG"
     test ! -w /input/project/marker
     test -z "$RODEO_TEST_SECRET$OPENAI_API_KEY$ANTHROPIC_API_KEY$GEMINI_API_KEY"
     test "$(curl --max-time 5 --proxy "$HTTPS_PROXY" --noproxy '' -s -o /dev/null -w '%{http_connect}' https://localhost:443 || :)" = 403
@@ -139,12 +188,12 @@ test('real Apple VM isolates commands, credentials, files, network and test edit
 });
 
 test(
-  'aborting a running Apple VM stops the guest and cleans up its private staging directory',
-  apple,
+  'aborting a running check removes the guest and its private staging directory',
+  isolated,
   async (t) => {
     const { work } = fixture(t);
     const controller = new AbortController();
-    const vm = await startAppleRun({
+    const vm = await startIsolatedRun({
       kind: 'check',
       repo: work,
       bin: 'sh',
@@ -153,13 +202,15 @@ test(
     });
     t.after(() => controller.abort());
     vm.child.stdin.end();
-    const input = vm.child.spawnargs.find((arg) => arg.endsWith(':/input:ro'))!.split(':')[0];
+    const mount = vm.child.spawnargs.find((arg) => arg.includes('/input:ro') || arg.includes('dst=/input,'))!;
+    const input = mount.startsWith('type=bind') ? mount.split(',')[1].slice(4) : mount.split(':')[0];
     await once(vm.child.stdout, 'data', { signal: AbortSignal.timeout(15000) });
     controller.abort();
     await vm.finished;
     assert.equal(existsSync(input), false);
     const id = vm.child.spawnargs[vm.child.spawnargs.indexOf('--name') + 1];
-    const listing = execFileSync(vm.child.spawnfile, ['ls', '-a'], { encoding: 'utf8' });
+    const list = process.platform === 'linux' ? ['container', 'ls', '-a'] : ['ls', '-a'];
+    const listing = execFileSync(vm.child.spawnfile, list, { encoding: 'utf8' });
     assert.ok(!listing.includes(id));
   }
 );
@@ -199,7 +250,7 @@ test(
   }
 );
 
-test('the VM returns a patch larger than the socket buffer without waiting for EOF', apple, async (t) => {
+test('the runner returns a patch larger than the socket buffer without waiting for EOF', isolated, async (t) => {
   const { work } = fixture(t);
   const { launch } = await import('../src/apple/launch.js');
   const vm = await launch({
@@ -282,19 +333,22 @@ socket.write(Buffer.concat([header, data]));
 });
 
 test(
-  'a second VM can use workspace MCP while the project gets no account mount or model access',
-  { ...apple, timeout: 45000 },
+  'a second container can use workspace MCP while the project gets no account mount or model access',
+  { ...isolated, timeout: 45000 },
   async (t) => {
     const { spawn } = await import('node:child_process');
     const { chmodSync } = await import('node:fs');
     const { launch } = await import('../src/apple/launch.js');
     const { workspaceBridge } = await import('../src/apple/environment.js');
-    const { work, repo } = fixture(t);
+    const { work, repo, dir: home } = fixture(t);
+    const notes = join(home, 'test notes.txt');
+    writeFileSync(notes, 'attached file\n');
     let commit = false;
     const worker = await launch({
       kind: 'workspace',
       args: [],
       repo: work,
+      files: [notes],
       patch: true,
       allowImport: () => commit,
     });
@@ -314,8 +368,7 @@ test(
     const client = spawn(worker.child.spawnfile, [
       'run',
       '--rm',
-      '--progress',
-      'none',
+      ...(process.platform === 'linux' ? ['--pull=never'] : ['--progress', 'none']),
       '--user',
       'node',
       '--network',
@@ -333,7 +386,8 @@ test(
     client.stderr.resume();
     const closed = once(client, 'close');
     const command =
-      'test ! -e /account && test ! -e /run/model && test ! -e /run/session && test ! -e /run/signin && test ! -e /input/account.cjs && cat marker && echo updated > marker';
+      'test ! -e /account && test ! -e /run/model && test ! -e /run/session && test ! -e /run/signin && test ! -e /input/account.cjs && ' +
+      'test ! -w "/input/file-1/test notes.txt" && cat "/input/file-1/test notes.txt" && cat marker && echo updated > marker';
     const { createInterface } = await import('node:readline');
     const output = createInterface({ input: client.stdout });
     const reply = async (id: number, method: string, params: any = {}) => {
@@ -351,6 +405,7 @@ test(
       assert.equal((await reply(2, 'tools/list')).tools[0].name, 'shell');
       const result = await reply(3, 'tools/call', { name: 'shell', arguments: { command } });
       assert.equal(result.isError, false);
+      assert.match(result.content[0].text, /attached file/);
       assert.match(result.content[0].text, /original/);
       assert.equal(readFileSync(join(work, 'marker'), 'utf8'), 'original\n');
       commit = true;

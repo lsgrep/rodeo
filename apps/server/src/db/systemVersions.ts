@@ -1,6 +1,7 @@
 import { initialAgents, initialMrReview, type AgentDefaults, type MrReviewSettings } from '@rodeo/protocol';
 import { agentSchema } from '../services/agentDefaults.js';
 import { mrReviewSchema } from '../services/mrReview.js';
+import { routineChoices } from '../services/routineChoices.js';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   DefinitionChange,
@@ -10,7 +11,6 @@ import type {
   LearnedRule,
   Project,
   Routine,
-  SavedCheckSeries,
   SystemVersion,
 } from '@rodeo/protocol';
 import type { RodeoDb } from './database.js';
@@ -22,7 +22,6 @@ export interface Records {
   goal: Goal;
   routine: Routine;
   rule: LearnedRule;
-  check: SavedCheckSeries;
 }
 
 // Only definition fields participate in a diff or overwrite a live record on restore.
@@ -35,7 +34,6 @@ const fields = {
     'repos',
     'primaryRepo',
     'githubRemote',
-    'ciBranches',
     'dataSources',
     'shipCommands',
   ],
@@ -64,7 +62,10 @@ const fields = {
     'cronExpr',
     'catchUpOnWake',
     'checkCommand',
-    'checkIntervalMin',
+    'reportSources',
+    'reportPeriod',
+    'reportView',
+    'onFail',
     'shape',
     'provider',
     'workspaceMode',
@@ -76,16 +77,6 @@ const fields = {
     'enabled',
   ],
   rule: ['title', 'ruleContent', 'impact', 'targets', 'targetRepo'],
-  check: [
-    'title',
-    'command',
-    'projectId',
-    'routineId',
-    'reportSources',
-    'reportPeriod',
-    'reportView',
-    'targetRepo',
-  ],
 } as const satisfies { [K in DefinitionKind]: readonly (keyof Records[K])[] };
 
 export type Definition = DefinitionRef & { values: Record<string, unknown> };
@@ -97,6 +88,10 @@ export const labelOf = (entry: Definition) =>
     : entry.kind === 'mr_review'
       ? 'Merge request review'
       : String(entry.values.name ?? entry.values.title);
+
+// An old version can hold definitions that Rodeo no longer has.
+const known = ({ kind, values }: Definition) =>
+  kind in fields && (kind !== 'routine' || routineChoices.safeParse(values).success);
 
 export function fail(message: string, statusCode = 400): never {
   throw Object.assign(new Error(message), { statusCode });
@@ -202,7 +197,6 @@ export class SystemVersions {
     add('goal', this.db.listGoals());
     add('routine', this.db.listRoutines());
     add('rule', this.db.listRules());
-    add('check', this.db.listSavedChecks());
     return config;
   }
 
@@ -211,7 +205,8 @@ export class SystemVersions {
       .prepare('SELECT config FROM system_versions WHERE version = ?')
       .get(version);
     if (!row) fail('Version not found.', 404);
-    const config: Config = new Map(JSON.parse(String(row.config)));
+    const entries: [string, Definition][] = JSON.parse(String(row.config));
+    const config: Config = new Map(entries.filter(([, entry]) => known(entry)));
     // Versions saved before the agent picker used Claude with the CLI's own model.
     if (!config.has('agent:defaults'))
       config.set('agent:defaults', {
@@ -234,12 +229,15 @@ export class SystemVersions {
         'SELECT version, summary, created_at, changes FROM system_versions ORDER BY version DESC'
       )
       .all();
-    return rows.map((row) => ({
-      version: Number(row.version),
-      createdAt: String(row.created_at),
-      summary: String(row.summary),
-      changes: JSON.parse(String(row.changes)),
-    }));
+    return rows.map((row) => {
+      const changes: DefinitionChange[] = JSON.parse(String(row.changes));
+      return {
+        version: Number(row.version),
+        createdAt: String(row.created_at),
+        summary: String(row.summary),
+        changes: changes.filter((change) => change.kind in fields),
+      };
+    });
   }
 
   private insert(summary: string, config: Config, changes: DefinitionChange[]) {
@@ -287,14 +285,37 @@ export class SystemVersions {
     const archived =
       !live &&
       this.db.db.prepare('SELECT record FROM definition_archive WHERE key = ?').get(keyOf(entry));
-    const row: Records[K] = live ?? (archived && JSON.parse(String(archived.record)));
-    if (!row && kind === 'check') {
-      return {
-        id: entry.id,
-        ...entry.values,
-        entries: [],
-        trendSummary: '',
-      } as unknown as Records[K];
+    let row: Records[K] = live ?? (archived && JSON.parse(String(archived.record)));
+    if (!row) {
+      const now = new Date().toISOString();
+      if (kind === 'routine') {
+        const ready = (entry.values.enabled ?? true) || entry.values.triggerKind === 'manual';
+        row = {
+          id: entry.id,
+          runCount: 0,
+          lastStatus: ready ? 'Ready' : 'Paused',
+          createdAt: now,
+          updatedAt: now,
+        } as unknown as Records[K];
+      } else if (kind === 'goal') {
+        const baseVal = String(entry.values.baselineValue ?? '');
+        row = {
+          id: entry.id,
+          currentValue: baseVal,
+          progressPct: 0,
+          trendPoints: [],
+          ledger: [],
+          createdAt: now,
+          updatedAt: now,
+        } as unknown as Records[K];
+      } else if (kind === 'rule') {
+        row = {
+          id: entry.id,
+          source: 'Authored in System Upgrades',
+          status: 'proposed',
+          createdAt: now,
+        } as unknown as Records[K];
+      }
     }
     if (!row) fail('The original record is unavailable. Refresh history.', 409);
     const result = { ...row };

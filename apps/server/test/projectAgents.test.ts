@@ -13,6 +13,7 @@ test(
     const previous = { ...process.env };
     Object.assign(process.env, {
       CODEX_HOME: home,
+      RODEO_DATA_DIR: join(home, '.rodeo'),
       OPENAI_API_KEY: 'host-only-test-token',
       ANTHROPIC_API_KEY: 'host-only-test-token',
       RODEO_VM_GEMINI_API_KEY: 'dedicated-test-key',
@@ -22,6 +23,7 @@ test(
       for (const key of [
         'HOME',
         'CODEX_HOME',
+        'RODEO_DATA_DIR',
         'OPENAI_API_KEY',
         'ANTHROPIC_API_KEY',
         'RODEO_VM_GEMINI_API_KEY',
@@ -38,7 +40,6 @@ test(
     writeFileSync(join(repo, 'marker'), 'Friday');
     execFileSync('git', ['init', '-q', repo]);
     execFileSync('git', ['-C', repo, 'add', 'marker']);
-    const { runAgentSession } = await import('../src/services/investigationSession.js');
     const { codexDesigner } = await import('../src/services/designComparison.js');
     const { claudeSupervisor } = await import('../src/services/problemSupervisor.js');
     const { agyDesigner } = await import('../src/services/agyDesigner.js');
@@ -99,56 +100,44 @@ process.stdin.once('data', () => {
         claude: claudeSupervisor(settings, repo),
         agy: agyDesigner(settings, undefined, repo),
       }[provider];
-      for (const session of [true, false]) {
-        const prompt = 'Check the marker';
-        const publish = () => {};
-        const run = async () => session
-          ? await runAgentSession({
-              repo,
-              settings,
-              provider,
-              prompt,
-              publish,
-              signal: AbortSignal.timeout(5000),
-              read: async () => 'unused',
-            })
-          : await complete(prompt, publish, { type: 'object' });
-        if (provider === 'agy') {
-          await assert.rejects(run, /Connect Antigravity/);
-          continue;
-        }
-        const result = await run();
-        assert.deepEqual(result, { conclusion: 'Friday' });
-        const args = JSON.parse(readFileSync(join(home, 'argv'), 'utf8')) as string[];
-        assert.ok(
-          args.includes(
-            provider === 'codex'
-              ? '--dangerously-bypass-approvals-and-sandbox'
-              : '--dangerously-skip-permissions'
-          )
-        );
-        assert.ok(
-          !args.some((arg) =>
-            [
-              '--ignore-user-config',
-              '--disable',
-              '--sandbox',
-              '--tools',
-              '--restricted',
-              '--strict-mcp-config',
-              '--settings',
-            ].includes(arg)
-          )
-        );
-        if (provider === 'codex') {
-          assert.ok(args.includes('web_search="live"'));
-          assert.equal(
-            args.some((arg) => arg.startsWith('mcp_servers.rodeo.url=')),
-            session
-          );
-        }
-        if (provider === 'claude') assert.equal(args.includes('--mcp-config'), session);
+      const prompt = 'Check the marker';
+      const publish = () => {};
+      const run = async () => await complete(prompt, publish, { type: 'object' });
+      if (provider === 'agy') {
+        await assert.rejects(run, /Connect Antigravity/);
+        continue;
       }
+      const result = await run();
+      assert.deepEqual(result, { conclusion: 'Friday' });
+      const args = JSON.parse(readFileSync(join(home, 'argv'), 'utf8')) as string[];
+      assert.ok(
+        args.includes(
+          provider === 'codex'
+            ? '--dangerously-bypass-approvals-and-sandbox'
+            : '--dangerously-skip-permissions'
+        )
+      );
+      assert.ok(
+        !args.some((arg) =>
+          [
+            '--ignore-user-config',
+            '--disable',
+            '--sandbox',
+            '--tools',
+            '--restricted',
+            '--strict-mcp-config',
+            '--settings',
+          ].includes(arg)
+        )
+      );
+      if (provider === 'codex') {
+        assert.ok(args.includes('web_search="live"'));
+        assert.equal(
+          args.some((arg) => arg.startsWith('mcp_servers.rodeo.url=')),
+          false
+        );
+      }
+      if (provider === 'claude') assert.equal(args.includes('--mcp-config'), false);
     }
   }
 );

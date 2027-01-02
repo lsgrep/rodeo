@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import React, { useCallback, useState, type ReactNode } from 'react';
 import { Select, SelectTrigger, SelectContent, SelectItem } from './ui/select';
 import {
@@ -13,7 +14,7 @@ import { Switch } from './ui/switch';
 import { Checkbox } from './ui/checkbox';
 import { ToggleGroupItem, ToggleGroup } from './ui/toggle-group';
 import { Search } from 'lucide-react';
-import { agentNames, type ProviderId, type Project } from '@rodeo/protocol';
+import { agentNames, acpUnavailable, agentName, type AcpAgent, type RunProvider, type ProviderId, type Project } from '@rodeo/protocol';
 import { ProjectEmblemIcon, ProviderGlyph, RodeoIcon } from './Icons';
 
 export type Choice<T extends string = string> = {
@@ -22,6 +23,7 @@ export type Choice<T extends string = string> = {
   icon?: ReactNode;
   detail?: string;
   group?: string;
+  disabled?: boolean;
 };
 
 interface ChoiceProps<T extends string> {
@@ -38,29 +40,40 @@ export const agentOptions = (Object.keys(agentNames) as ProviderId[]).map((value
   icon: <ProviderGlyph provider={value} size={14} tinted />,
 }));
 
+export function acpOptions(agents: AcpAgent[] = [], images = false): Choice<RunProvider>[] {
+  return agents.map(agent => {
+    const reason = acpUnavailable(agent, images);
+    return {
+      value: agent.id, label: agentName(agent.id), disabled: !!reason,
+      detail: reason || (agent.autonomyMode === 'supervised' ? 'Ask in Inbox' : 'Autonomous'),
+      icon: <ProviderGlyph provider={agent.id} size={14} tinted />,
+    };
+  });
+}
+
 export const gateOptions = [
   {
     value: 'auto',
-    label: 'Direct run',
+    get label() { return uiText('Direct run'); },
     icon: <RodeoIcon name="run" size={14} />,
-    detail: 'Run without an inbox review.',
+    get detail() { return uiText('Run without an inbox review.'); },
   },
   {
     value: 'plan_inbox',
-    label: 'Review plan',
+    get label() { return uiText('Review plan'); },
     icon: <RodeoIcon name="pauseGate" size={14} />,
-    detail: 'Pause for plan approval in Inbox.',
+    get detail() { return uiText('Pause for plan approval in Inbox.'); },
   },
   {
     value: 'worktree_inbox',
-    label: 'Review diff',
+    get label() { return uiText('Review diff'); },
     icon: <RodeoIcon name="diff" size={14} />,
-    detail: 'Send the resulting diff to Inbox.',
+    get detail() { return uiText('Send the resulting diff to Inbox.'); },
   },
 ] as const;
 export const workspaceOptions = [
-  { value: 'worktree', label: 'Isolated worktree', icon: <RodeoIcon name="branch" size={14} /> },
-  { value: 'in-place', label: 'In place', icon: <RodeoIcon name="project" size={14} /> },
+  { value: 'worktree', get label() { return uiText('Isolated worktree'); }, icon: <RodeoIcon name="branch" size={14} /> },
+  { value: 'in-place', get label() { return uiText('In place'); }, icon: <RodeoIcon name="project" size={14} /> },
 ] as const;
 
 export function projectOptions(projects: Project[]): Choice[] {
@@ -154,12 +167,12 @@ export function Picker<T extends string>({
         >
           <div className="ui-search">
             <Search size={14} />
-            <ComboboxSearch aria-label={'Search ' + label} placeholder="Search…" />
+            <ComboboxSearch aria-label={'Search ' + label} placeholder={uiText('Search…')} />
           </div>
-          <ComboboxEmpty className="ui-empty">No matches</ComboboxEmpty>
+          <ComboboxEmpty className="ui-empty">{uiText('No matches')}</ComboboxEmpty>
           <ComboboxList className="ui-options" aria-label={label}>
             {(option: Choice<T>) => (
-              <ComboboxItem className="ui-item" key={option.value} value={option}>
+              <ComboboxItem className="ui-item" key={option.value} value={option} disabled={option.disabled}>
                 <OptionContent option={option} />
               </ComboboxItem>
             )}
@@ -190,7 +203,7 @@ export function Picker<T extends string>({
             {option.group && options[i - 1]?.group !== option.group && (
               <div className="ui-group">{option.group}</div>
             )}
-            <SelectItem value={option.value} label={option.label} className="ui-item">
+            <SelectItem value={option.value} label={option.label} className="ui-item" disabled={option.disabled}>
               <OptionContent option={option} />
             </SelectItem>
           </React.Fragment>

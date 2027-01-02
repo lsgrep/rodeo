@@ -2,13 +2,15 @@
 
 Open **Goals**, choose a goal and select a run under **Runs**. Saving the workflow changes future runs of that goal, including scheduled runs. It does not start work. **Run goal** starts a cycle. **Check again** on a problem only refreshes that investigation.
 
+Is the goal too big for one agent? [Build it in parts](#build-a-goal-in-parts).
+
 ## How a goal run works
 
 Choose **1–8 moves** beside **Run goal**. The default is four. The same limit applies to the next manual or scheduled run. One move ranks new questions, investigates one question, prepares an action, or continues work on an existing action. Preparing an action can include several agent calls for proposals, review, an isolated build and evaluation. Tokens and elapsed time can vary per move.
 
 After each move, Rodeo reads the updated findings, open actions, release records and results. The configured agent compares the remaining choices against the target, methodology and cost. It can leave one proposal waiting for approval while it prepares another. A run can pursue multiple independent actions in sequence. Select a move in **Timeline** to see why Rodeo chose it.
 
-A run ends when it reaches the target, uses its budget, runs out of eligible work, or the agent identifies a reason to wait. Stopping the run cancels the active agent or VM turn immediately. Editing the goal's status, project, title, brief, target definitions or workflow also ends an in-flight run, whereas routine run logs, new metric readings and checklist edits do not interrupt it. A failed move consumes budget. A provider error during selection stops the run without guessing a choice. Manual **Run goal** cycles preserve the existing schedule's next anchored run time. **Check again** still checks one question and **Monitor** only gathers findings.
+A run ends when it reaches the target, uses its budget, runs out of eligible work, or the agent identifies a reason to wait. Stopping the run cancels the active agent or container turn immediately. Editing the goal's status, project, title, brief, target definitions or workflow also ends an in-flight run, whereas routine run logs, new metric readings and checklist edits do not interrupt it. A failed move consumes budget. A provider error during selection stops the run without guessing a choice. Manual **Run goal** cycles preserve the existing schedule's next anchored run time. **Check again** still checks one question and **Monitor** only gathers findings.
 
 ## Inspect a run
 
@@ -59,7 +61,7 @@ The stop setting reflects the routes for verified and partial findings and the h
 
 Open any phase to see the rules and instructions. Use **Edit** to tune the reasoning and **Reset** to restore that instruction. Select **Done** to return to the overview and **Save workflow** to apply the changes.
 
-- **Problems** defines how to break the target into drivers, rank questions and investigate competing hypotheses. Choose existing problems, existing problems plus discovery, or a fresh search first. Fresh search can explore another driver while an older action is awaiting review. It keeps the old action intact and uses the new ranking. Target checks and new results still take priority.
+- **Problems** defines how to break the target into drivers, rank questions and investigate competing hypotheses. Choose existing problems, existing problems plus discovery, or a fresh search first. Fresh search can explore another driver while an older action is awaiting review. It keeps the old action intact and uses the new ranking. It continues only actions designed in the same run, so a build it started can still be corrected. Target checks and new results still take priority.
 - **Actions** controls the response to each finding type, which approaches to consider and how many to compare. Open mode lets the agent consider software and non-code options. Even one designer can choose among several alternatives. **Action options** shows the mechanism and first test for each option.
 - **Review** sets the selection criteria, who chooses and what to prepare. A non-code proposal includes the actual draft, such as an invitation, facilitator guide or process change. An independent review can recommend another investigation. A selected draft stays in the action. **Accept draft** records approval. **Confirm launch** records a real use of the draft, with a reference, date and scope. Neither button publishes content, contacts anyone or spends money.
 - **Results** defines the measurement and guardrails. Configure whether new observations should trigger another check or wait for review. An accepted draft or passing build alone supplies no evidence of impact.
@@ -80,7 +82,7 @@ The design route creates a separate action automatically. To start one manually,
 
 On a manual or scheduled goal run, Rodeo captures verified dated goal readings (including formatted numeric strings such as `240ms`, `1,250` or `18%`) for active, non-dropped actions within a 90-day post-release window when they match the action's tracked or planned metrics and have not been captured before. Self-reported agent readings (`source: "agent"`) are excluded. A reading is a point observation. It stays inconclusive about impact, even if the target was met. A report can cover a longer window. Reports do not overwrite the goal metric. A new result normally triggers a fresh check of the source problem before another action can be designed. If every target has a verified dated reading that meets it, design workflows stop proposing changes. Workflows that stop at findings and explicit problem checks remain available.
 
-The snapshot exposes `problems`, `goalActions` and `goalResults`. Each action pins a source problem and pass in `actionOrigin`. The planner can link additional findings from eligible problems under the same goal. Each result links back to the action, plan, release, accepted work and original finding. Select a result on the action canvas or open `#results/<actionId>/<resultId>`. An archived action's results remain available. Reports use `POST /api/actions/:id/results` with the [ResultInput](../packages/protocol/src/goalResults.ts) fields.
+The snapshot exposes `problems`, `goalActions` and `goalResults`. Each action pins a source problem and pass in `actionOrigin`. The planner can link additional findings from eligible problems under the same goal. Each result links back to the action, plan, release, accepted work and original finding. Select a result on the action canvas or open `#results/<actionId>/<resultId>`. An archived action's results remain available. Reports use `POST /api/actions/:id/results` with the ResultInput fields.
 
 ## Express a workflow
 
@@ -115,7 +117,7 @@ Send a JSON body to `POST /api/goals/:id/check`. This example explores one solut
 
 To save a new library entry with the workflow, include `"saveApproach": true` alongside `"action": "workflow"`. The name must be unique. `GET /api/goal-approaches` returns saved entries. Built-in approaches are part of the protocol. Each cycle records its effective method.
 
-Send `{"action":"run"}` to start with the saved rules. Read `goalChecks[id]` from `GET /api/snapshot` for progress. Send `{"action":"stop"}` to cancel the active agent or VM turn and end the run. Restarting the listener leaves the run active. After a session host failure, the next host reconciles interrupted runs and preserves completed work without replaying interrupted stages.
+Send `{"action":"run"}` to start with the saved rules. Read `goalChecks[id]` from `GET /api/snapshot` for progress. Send `{"action":"stop"}` to cancel the active agent or container turn and end the run. Restarting the listener leaves the run active. After a session host failure, the next host reconciles interrupted runs and preserves completed work without replaying interrupted stages.
 
 | Field | Values | Behavior |
 | --- | --- | --- |
@@ -134,49 +136,154 @@ Send `{"action":"run"}` to start with the saved rules. Read `goalChecks[id]` fro
 | `discover` | Boolean | Enable discovery. If an automatically suggested problem yields no new evidence in any design workflow (`verified: "design"` or `partial: "design"`), Rodeo skips ahead to the remaining suggestions from that batch. |
 | `focus` | Up to 800 characters | Guide the experiment without changing the goal or the evidence. |
 
+## Choose a strategy
+
+A strategy decides which eligible move comes next, when the run stops and which agent takes each build turn. It cannot add a move, spend past the limit or approve anything. The web app has no picker yet, so use the same endpoint.
+
+| Strategy | Key | Next move | Build turns |
+| --- | --- | --- | --- |
+| Auto (default) | `auto` | The configured agent compares every option by expected impact and effort. | The default agent builds and corrects a failed build once. |
+| Prepare a fix | `prepare-fix` | Design the first finding that is ready and stop once a proposal waits for review. With no finding ready, the agent chooses and the decision says so. | Same as Auto. |
+| Relay | `relay` | Same as Auto. | The default agent builds. Each correction passes to the next connected agent in the order Claude, Codex, Antigravity, twice at most. With no other agent connected it works as Auto. |
+
+Send `{"action":"run","strategy":"prepare-fix"}` to use a strategy for one run. Later and scheduled runs are unaffected. Send `{"action":"strategy","strategy":"prepare-fix"}` to pin it for later runs, and `"auto"` to go back. Rodeo refuses an unknown key. It also refuses a strategy on a single **Check again** or a findings-only workflow, where there is no choice to make.
+
+Build turns apply when the workflow builds reviewed proposals. Every turn runs in a fresh container on the same worktree, and the independent checks, the review and acceptance stay as they are. A correction by another agent starts its reason with the handover, such as “Antigravity takes over from Codex.”
+
+Each run records its strategy under `cycles[0].strategy` with a hash of the strategy's content. Each choice records the rule behind it under **Decision details and activity**. A move a rule chose shows no agent and “Not estimated” for impact and effort. A run a rule ended reads **Strategy chose to stop**. RIP-0018 describes the limits on what a strategy can do.
+
+## Build a goal in parts
+
+Rodeo divides the goal into 2 to 12 parts. Several agents build them at the same time, and agents that did not build a part check it. You approve the parts before anything is built.
+
+![A goal divided into eleven proposed parts, drawn as stacked stones. A card asks whether these are the right parts.](images/goal-in-parts.png)
+
+1. **Open a goal and choose Build in parts.** Write what must be true when it is finished and how many agent turns it may use. Dividing the goal, reading that split, building a part and checking it take one turn each. Joining parts is free.
+2. **Look at the proposed parts.** One agent proposes them after reading the project, and a second one reads the proposal before you do. Open a stone to see what the part must deliver, which files it owns and how it is checked. Then choose **Start building**, or **Change the parts** and say what should be different. This is the only plan you approve.
+3. **Let it run.** A part starts once everything it rests on is checked. A full stone is checked, and a partly filled one is being worked on. If Rodeo restarts, it goes on from there.
+4. **Answer what waits for you** in **Goal details**. You see one question at a time, and parts that do not depend on it keep going.
+5. **Accept the result.** Your project gets one new branch, such as `rodeo/goal/conference-3f2a91c`, with one commit for each part. Nothing else in the project changes. If the project has no Git commits, the result is a folder and the page shows its path.
+
+### When a part is finished
+
+| Check | Who decides |
+| --- | --- |
+| A command | Rodeo runs it in a container without network. No agent can overrule a failed command |
+| Anything else | An agent that did not build the part, from another vendor when one is available. If only its own vendor checked a part, the part says so |
+| “It delivers what it promises.” | Rodeo adds this to every part, and an agent judges it the same way |
+| How the parts fit | The same rules, once every part is finished. If two parts disagree, the one at fault is built again and keeps the failure as a new check |
+
+“Could not verify” never counts as a pass.
+
+### When Rodeo asks you
+
+| What happened | What you can do |
+| --- | --- |
+| An agent needs a decision only you can make | Pick an answer or write your own |
+| A part failed its checks three times | Say what the next try should do differently |
+| Two checks in a row could not verify a part | Say what would help to check it |
+| The parts still do not fit after two new splits | Say what should be different |
+| The goal has no turns left | Add turns. Everything finished so far is kept |
+
+If you disagree with a check, choose **It's right as it is**. The part counts as checked, and the record says that you decided it.
+
+### Change something on the way
+
+- The pencil beside **Must deliver** changes a promise, and the plus beside the checks adds one. Before you save, every stone this opens again lights up. You can do this after accepting too. Rodeo builds what changed, and accepting again makes a second branch.
+- **Stop** ends every running turn and keeps finished parts. **Continue** goes on from there. Pausing the goal lets running turns finish and starts nothing new.
+- **Delete the parts**, at the end of **Goal details**, deletes everything built so far. Results you accepted stay, and so does the goal.
+
+### Good to know
+
+- Each file belongs to one part. If an agent changes a file outside its part, Rodeo leaves that change out and names it in the part's history.
+- At most one Claude turn, one Antigravity turn and two Codex turns run at once. An agent that reaches its usage limit rests for 15 minutes, and its turn is given back.
+- While a goal is in parts, its other runs wait, including scheduled ones. Accept or delete the parts to run them again.
+- Parts need [isolated runs](#setup) for at least one agent. Two vendors make better checks.
+- A part cannot be divided further yet. The Inbox and the iOS app do not show parts yet.
+
+To script it, send the same choices to `POST /api/goals/:id/parts` and read the state from `GET /api/goals/:id/parts`. [The commands](../packages/protocol/src/goalParts.ts) are `build`, `approve`, `replan`, `answer`, `change`, `stop`, `continue`, `accept` and `remove`. RIP-0020 describes the design and what is still open.
+
 ## What can advance
 
-The [routing rules](../packages/protocol/src/goalWorkflow.ts) determine what is eligible. The [goal director](../apps/server/src/services/goalDirector.ts) chooses among those options and checks that the underlying records still match before dispatch. Each run can discover one batch of new questions. New results take priority over reusing the previous finding. `sketch` and `fix` problems whose primary premises are verified advance through the `verified` route into action design without prematurely marking the problem `Solved`, and partial `sketch`/`fix` findings whose remaining gap is a proposal comparison (`needs: "comparison"`) also advance to design rather than looping in investigation. Automatic goal problem checks disable legacy non-action `explore` rounds so goal work always flows through reviewed Actions. Any other partial finding must have a reviewed assessment that adds information and cites primary evidence. Conflicts require another reading and owner questions record a hold while waiting for input.
+The routing rules determine what is eligible, and the move listing applies them. The goal director asks the run's strategy to choose among those options and checks that the underlying records still match before dispatch. Each run can discover one batch of new questions. New results take priority over reusing the previous finding. `sketch` and `fix` problems whose primary premises are verified advance through the `verified` route into action design without prematurely marking the problem `Solved`, and partial `sketch`/`fix` findings whose remaining gap is a proposal comparison (`needs: "comparison"`) also advance to design rather than looping in investigation. Automatic goal problem checks disable legacy non-action `explore` rounds so goal work always flows through reviewed Actions. Any other partial finding must have a reviewed assessment that adds information and cites primary evidence. Conflicts require another reading and owner questions record a hold while waiting for input.
 
-Rodeo can retry an empty automatic draft on the same finding once, resume eligible action steps, and evaluate the latest completed attempt on an automatic prototype. A failed implementation or failed checks can receive one automatic correction per handoff. Set-aside work remains available in Actions. Choosing a replacement skips further work on that action for this run and passes the reason to discovery. The next run can reconsider the decision. Stopped plans, owner choices, acceptance, publication and release stay under owner control.
+Rodeo can retry an empty automatic draft on the same finding once, resume eligible action steps, and evaluate the latest completed attempt on an automatic prototype. A failed implementation or failed checks can receive one automatic correction per handoff, or two under Relay. A revision you started yourself is checked and then left to you. Set-aside work remains available in Actions. Choosing a replacement skips further work on that action for this run and passes the reason to discovery. The next run can reconsider the decision. Stopped plans, owner choices, acceptance, publication and release stay under owner control.
 
-The [action planner](../apps/server/src/services/findingActions.ts) builds a dependency graph from the evidence. The reviewer can request additional reads and reconsider the proposals. A request for more investigation, a missing or self-authored review, or a proposal without a primary source cannot trigger an automatic build.
+The action planner builds a dependency graph from the evidence. The reviewer can request additional reads and reconsider the proposals. A request for more investigation, a missing or self-authored review, or a proposal without a primary source cannot trigger an automatic build.
 
 ## Agent access
 
-Goal discovery, investigation, proposals, review and implementation use a fresh Apple Container VM per agent turn, including scheduled goal runs. Project checks and signed-out Chromium sessions get separate VMs. When isolation is unavailable the task stops. Local Inbox runs, interactive terminals, routine commands, saved report adapters and explicitly invoked shipping tools retain host access.
+Goal discovery, investigation, proposals, review and implementation use a fresh container per agent turn, including scheduled runs. A verification batch and a signed-out Chromium session each get their own container. If the runner cannot start, the task stops and project checks report an unknown result. Rodeo never retries a project script or isolated agent on the host. Inbox runs, interactive terminals, routine commands, saved report adapters and explicitly invoked shipping tools retain host access.
 
 ### Setup
 
-On Apple Silicon, install [Apple Container](https://github.com/apple/container/releases) and run `rodeo setup:apple` (or `npm run setup:apple` from a source checkout). Rodeo checks `~/.local/share/rodeo/apple-container/bin/container`, `/usr/local/bin/container` and `/opt/homebrew/bin/container`. Setup starts the service, builds `rodeo-agent:v1` from the dedicated [build directory](../apps/server/apple) and checks the CLI versions. Rebuild after changing the Dockerfile. If the builder cannot resolve registry names, set `RODEO_BUILD_DNS` to a reachable DNS resolver for setup. Runtime guests have no network interface beyond loopback.
+Rodeo chooses the local runner from the server platform. To pin a worker, set `RODEO_RUNNER=docker` or `RODEO_RUNNER=apple` before starting the session host. An unsupported selection fails closed. Both setup commands build `rodeo-agent:v1` from the dedicated [build directory](../apps/server/apple). Rebuild after Dockerfile changes. Runs require the local image.
+
+| Host | Default | Isolation |
+| --- | --- | --- |
+| Linux x64 or arm64 | Docker Engine | Containers share the Linux host kernel. Rodeo uses a non-root user, drops all capabilities, prevents privilege escalation and limits processes, memory and CPU. The server needs Docker daemon access. Use a dedicated worker for untrusted projects. |
+| Apple Silicon Mac | Apple Container | Each guest runs in a separate lightweight Linux VM with its own kernel. Project processes also run as a non-root user with capabilities dropped and memory and CPU limits. |
+
+#### Linux and CI
+
+Run Rodeo directly on the same Linux machine as Docker Engine. Install Git at `/usr/bin/git` and the Docker CLI in `/usr/bin`, `/usr/local/bin` or `/bin`. Use a local daemon that can bind-mount the server's private files and Unix sockets under `/tmp`. Remote contexts and a separate Docker-in-Docker daemon cannot share those sockets. The default is `unix:///var/run/docker.sock`. For a different local socket, set `DOCKER_HOST=unix:///path/to/docker.sock` and unset `DOCKER_CONTEXT`.
+
+From the repository root, as the user who runs the session host, run
+
+```sh
+npm ci
+docker version
+npm run setup:docker
+npm run check:docker
+```
+
+Setup builds the image and performs the same check as `check:docker`. On a prepared worker, use the check alone. It stages a temporary Git fixture, starts the real non-root verifier, checks the image tools and mounts, and receives a result over a private socket. It uses no model credentials. If the daemon is unreachable, check the service and the worker's socket permissions. If the image is missing or outdated, rerun setup. On a headless worker configure Codex or Claude with server credentials below.
+
+#### Apple Silicon
+
+Install [Apple Container](https://github.com/apple/container/releases) and run `npx rdo.run setup:apple`. Rodeo checks `~/.local/share/rodeo/apple-container/bin/container`, `/usr/local/bin/container` and `/opt/homebrew/bin/container`. Setup starts the service, builds the image and checks CLI versions. If the builder cannot resolve registry names, set `RODEO_BUILD_DNS` to a reachable DNS resolver for setup.
 
 ### Sign in for goal runs
 
-Open [System → Agent defaults](http://localhost:4310/#system). Choose **Connect in VM** for Claude Code or Antigravity. Approve the provider's sign-in in the browser on this Mac. No long-lived token or API key is required for this path.
+Open [System → Agent defaults](http://localhost:4310/#system). Choose **Connect in container** for Claude Code or Antigravity. Approve the provider's sign-in in the browser on the Rodeo host. Linux desktops need `/usr/bin/xdg-open`. No long-lived token or API key is required for this path.
 
-Rodeo gives the official CLI five minutes to complete sign-in. It then starts a fresh pair of VMs and uses a short model prompt to read a random value from a disposable test repository. This uses account quota. **Connected** means the CLI passed that check. **Test connection** repeats it. If sign-in expires, choose **Reconnect**. **Disconnect** runs the CLI's logout command and removes the VM profile. Your Mac CLI session is independent.
+Rodeo gives the official CLI five minutes to complete sign-in. It then starts a fresh pair of containers and uses a short model prompt to read a random value from a disposable test repository. This uses account quota. **Connected** means the CLI passed that check. **Test connection** repeats it. If sign-in expires, choose **Reconnect**. **Disconnect** runs the CLI's logout command and removes the container profile. Your host CLI session is independent.
 
-The browser can show success while the CLI is still saving its session. Antigravity tests the model selected in Agent defaults. If it reports **Quota exhausted**, Rodeo keeps the signed-in VM profile. Choose **Test connection** when quota returns or after selecting a model with available quota. **Mac quota** shows usage for the CLI on this Mac, which may use a different account from the VM.
+The browser can show success while the CLI is still saving its session. Antigravity tests the model selected in Agent defaults. If it reports **Quota exhausted**, Rodeo keeps the signed-in container profile. Choose **Test connection** when quota returns or after selecting a model with available quota. **Host quota** shows usage for the host CLI, which may use a different account from the container.
 
-The provider CLI manages its own login in a dedicated [Apple volume](https://github.com/apple/container/blob/main/docs/volumes.md). The volume can also retain native CLI configuration and history. Treat it as private. Rodeo serializes turns for each profile so only one CLI can update it at a time. Cancelling a new login removes the unfinished profile. Cancelling a connection test leaves the profile disabled until it passes.
+The provider CLI manages its own login in a dedicated named volume managed by Docker or [Apple Container](https://github.com/apple/container/blob/main/docs/volumes.md). The volume can also retain native CLI configuration and history. Treat it as private. Rodeo serializes turns for each profile so only one CLI can update it at a time. Cancelling a new login removes the unfinished profile. Cancelling a connection test leaves the profile disabled until it passes.
 
 - **Claude Code** uses [Claude's login](https://code.claude.com/docs/en/authentication). The server no longer forwards a manual Claude subscription token. An existing server-side `ANTHROPIC_API_KEY` still supports the separate API mode.
-- **Antigravity** uses [Google sign-in](https://antigravity.google/docs/install/?tab=cli). Use the separate signed-in account VM. The raw Gemini API-key fallback has been removed. Verification tasks run without public HTTPS access.
-- **Codex** uses the local Codex file login or `OPENAI_API_KEY`. Renew an expired login using the Mac CLI.
+- **Antigravity** uses [Google sign-in](https://antigravity.google/docs/install/?tab=cli). Use the separate signed-in account container. The raw Gemini API-key fallback has been removed. Verification tasks run without public HTTPS access.
+- **Codex** uses the local Codex file login or `OPENAI_API_KEY`. Renew an expired login using the host CLI.
 
-**Configured** indicates existing server credentials. For Claude and Antigravity, remove the corresponding server API variable and [restart the session host once idle](../README.md#restarting-rodeo) to switch from that configuration to browser sign-in. A disabled or expired VM profile never selects API billing as a fallback.
+**Configured** indicates existing server credentials. For Claude and Antigravity, remove the corresponding server API variable and [restart the session host once idle](../README.md#restarting-rodeo) to switch from that configuration to browser sign-in. A disabled or expired container profile never selects API billing as a fallback.
 
 ### Account isolation
 
-Browser-connected runs use two VMs when repository tools are needed. The signed-in CLI runs without the project directory, with its built-in project tools disabled and network access limited to provider services. A separate project VM receives the snapshot and runs shell commands via a private MCP connection. It has no account mount, provider token, or Mac home directory. The model can still request project files and receive tool output. Prompt-only structured selections that need no repository access (such as ranking already-summarized goal suggestions) run in a single signed-in account VM with tools disabled and skip repository snapshotting and the project VM. The built-in investigation read endpoint is available to the signed-in CLI only when requested by that investigation. VM turns enforce wall-clock deadlines (5 minutes for workspace-free decisions, 15 minutes for structured turns, 30 minutes for agent sessions, and 45 minutes waiting on a busy profile lock) and terminate guest containers on timeout or cancellation.
+Browser-connected runs use two containers when repository tools are needed. The signed-in CLI runs without the project directory, with its built-in project tools disabled and network access limited to provider services. A separate project container receives the snapshot and runs shell commands via a private MCP connection. It has no account mount, provider token, or host home directory. The model can still request project files and receive tool output. Prompt-only structured selections that need no repository access (such as ranking already-summarized goal suggestions) run in a single signed-in account container with tools disabled and skip repository snapshotting and the project container. The built-in investigation read endpoint is available to the signed-in CLI only when requested by that investigation. Isolated turns enforce wall-clock deadlines (5 minutes for workspace-free decisions, 15 minutes for structured turns, 30 minutes for agent sessions, and 45 minutes waiting on a busy profile lock) and terminate guest containers on timeout or cancellation.
 
-### What crosses the VM boundary
+### What crosses the container boundary
 
 The non-root project guest receives a read-only snapshot and works on a private copy. Snapshots include current tracked files and non-ignored additions in linked worktrees. They omit Git history, symlinks, dependency directories and common credential filenames. Keep secrets out of source files. When a snapshot exceeds 1 GiB, the guest links image, audio and video assets to their read-only copies in the snapshot. The remaining files must fit in 1 GiB. The whole snapshot can contain up to 8 GiB and 50,000 files. Patches are limited to 16 MiB.
 
-Rodeo provides the project VM a public HTTPS proxy on port 443. The guest has no direct route to the Mac, private network or SSH agent. Public HTTPS allows outbound data transfer and real external actions. Only use projects and tools appropriate for that access. Model calls use your provider quota.
+Guests have only loopback networking. Rodeo exposes individual Unix sockets for each task. The project agent can use a proxy for public HTTPS on port 443. The guest has no direct route to the host, private network or SSH agent. Public HTTPS allows outbound data transfer and real external actions. Only use projects and tools appropriate for that access. Model calls use your provider quota.
 
-Rodeo keeps the original Git checkout and its own database on the Mac. Read-only structured turns skip in-guest Git commit and diff extraction. Implementation turns return a patch to a linked review worktree. The host rejects excluded paths, symlinks and conflicts. Failed and cancelled turns do not import work. A follow-up starts from the worktree and recent transcript in a new VM. The live terminal for these runs mirrors output only. Project test scripts run all commands for a verification batch inside one disposable VM copy without model credentials, installing dependencies from a committed `npm`, `pnpm`, `yarn` or `bun` lockfile first while enforcing each command's two-minute timeout and candidate-immutability check. Git bookkeeping and the built-in Git whitespace check remain on the Mac.
+Rodeo keeps the original Git checkout and its own database on the host. Read-only structured turns skip in-guest Git commit and diff extraction. Implementation turns return a patch to a linked review worktree. The host rejects excluded paths, symlinks and conflicts. Failed and cancelled turns do not import work. A follow-up starts from the worktree and recent transcript in a new container. The live terminal for these runs mirrors output only.
+
+### Verification
+
+Each batch receives a clean, filtered candidate copy. It has no account volume, model or investigation endpoint, host environment, Docker socket or public network access. JavaScript checks install dependencies once using the candidate's npm, pnpm, Yarn or Bun lockfile. During that install the container can reach `registry.npmjs.org` and `registry.yarnpkg.com` and nothing else. Rodeo then cuts the network for good, before any check runs. Packages from other registries, and install scripts that download from elsewhere, need vendored dependencies or packages in the image. Git bookkeeping and the built-in whitespace check stay on the host.
+
+Rodeo runs each selected command once, with a two-minute deadline, and records filtered output, elapsed time and exit status. A timeout gives an unknown verdict. When a check does not pass, Rodeo runs the same check on the commit the work started from and adds what it found. If the packages did not install there either, or the check never finishes there, the verdict is unknown and the work is not blamed. A goal run then leaves the build alone and tries the checks again later. Edits to the disposable copy invalidate the batch and are discarded. Rodeo compares the report and worktree fingerprint before and after verification and again before review or acceptance. Rerun checks after editing the candidate. Completion, cancellation and timeout discard the guest and its staging files.
+
+To exercise both backends, run the same command on each prepared host. The integration fixture runs the real Codex CLI with a scripted model response and no paid requests. The timeout test takes two minutes.
+
+```sh
+RODEO_TEST_RUNNER=1 RODEO_TEST_TIMEOUT=1 RODEO_REQUIRE_BROWSER=1 node --import tsx --test \
+  apps/server/test/runnerIntegration.test.ts apps/server/test/appleIsolation.test.ts \
+  apps/server/test/problems.test.ts apps/server/test/browserEvidence.test.ts
+```
 
 Rodeo’s report adapters remain available alongside native tools. For research outside those adapters, the investigator records the observation and a reference such as a public URL or a file location. A fresh reviewer must corroborate a native observation to cite it. Rodeo prefers a different configured provider. A single provider can investigate and review in separate sessions. An author review still leaves the proposal decision to you.
 

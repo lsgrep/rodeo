@@ -1,7 +1,7 @@
+import { detectCredentialBlockReason } from '../git/credentialFiles.js';
 import { workspaceRoot } from './workspaceAccess.js';
 import { exec, execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import type {
   RunRecord,
@@ -12,6 +12,8 @@ import type {
 import type { RodeoDb } from '../db/database.js';
 import type { GitService } from '../git/gitService.js';
 
+export { detectCredentialBlockReason };
+
 function runGitSync(cwd: string, args: string[]): string {
   return execFileSync('git', args, {
     cwd,
@@ -19,48 +21,6 @@ function runGitSync(cwd: string, args: string[]): string {
     stdio: ['ignore', 'pipe', 'pipe'],
     maxBuffer: 4 * 1024 * 1024,
   }).trim();
-}
-
-/**
- * Detects untracked/modified credential or secret files so Zero-AI Commit & Push
- * never accidentally stages service-account JSONs, .env files, or private keys.
- */
-export function detectCredentialBlockReason(repoPath: string, relPath: string): string | undefined {
-  const base = path.basename(relPath);
-  const lower = relPath.toLowerCase();
-  const stat = fs.lstatSync(path.join(repoPath, relPath), { throwIfNoEntry: false });
-  if (stat && !stat.isFile()) return 'Only individual regular files can be selected';
-
-  if (/^\.env(\..+)?$/i.test(base) && !/\.example$|\.sample$|\.template$/i.test(base)) {
-    return 'Environment secrets (.env)';
-  }
-  if (/\.(pem|key|p12|pfx|keystore)$/i.test(base) || /^id_(rsa|ed25519)$/i.test(base)) {
-    return 'Private key file';
-  }
-  if (
-    /(secret|credential|service[-_]?account|client_secret|firebase-adminsdk)/i.test(lower) ||
-    /^[a-z0-9-]+-\d{5,}-[a-f0-9]{8,}\.json$/i.test(base)
-  ) {
-    return 'Service-account / credential file';
-  }
-
-  if (base.endsWith('.json')) {
-    const abs = path.join(repoPath, relPath);
-    try {
-      if (fs.existsSync(abs) && fs.statSync(abs).size < 32_000) {
-        const head = fs.readFileSync(abs, 'utf8').slice(0, 2000);
-        if (
-          head.includes('"private_key"') &&
-          (head.includes('"service_account"') || head.includes('"client_email"'))
-        ) {
-          return 'GCP service-account key';
-        }
-      }
-    } catch {
-      // ignore unreadable file
-    }
-  }
-  return undefined;
 }
 
 function draftDeterministicCommitMessage(
@@ -159,40 +119,59 @@ export class SmartShipService {
     const commitOut = runGitSync(repoPath, ['commit', '-m', msg]);
     logs.push(`$ git commit -m ${JSON.stringify(msg)}\n${commitOut}`);
 
+    const count = `${safeFiles.length} file${safeFiles.length === 1 ? '' : 's'}`;
+    const record = (status: RunRecord['status'], diffStat: string, outcomeSummary: string): RunRecord => {
+      const now = new Date().toISOString();
+      return {
+        id: `run-ship-${crypto.randomUUID().slice(0, 8)}`,
+        projectId: params.projectId,
+        sessionKind: 'ship',
+        provider: 'shell',
+        origin: 'ship_command',
+        originLabel: 'Zero-AI Ship · Commit & Push',
+        title: msg,
+        instruction: logs.join('\n\n'),
+        status,
+        repoPath,
+        branchName: preview.branch,
+        diffStat,
+        outcomeSummary,
+        createdAt: now,
+        updatedAt: now,
+      };
+    };
+
     if (params.push !== false) {
-      const pushOut = await new Promise<string>((resolve, reject) => {
-        execFile(
-          'git', ['push', '-u', '--', 'origin', preview.branch],
-          { cwd: repoPath, timeout: 45_000 },
-          (err, stdout, stderr) => {
-            const combined = `${stdout}\n${stderr}`.trim();
-            if (err) reject(new Error(combined || err.message));
-            else resolve(combined || 'Pushed to origin');
-          }
-        );
-      });
-      logs.push(`$ git push -u origin ${preview.branch}\n${pushOut}`);
+      try {
+        const pushOut = await new Promise<string>((resolve, reject) => {
+          execFile(
+            'git', ['push', '-u', '--', 'origin', preview.branch],
+            { cwd: repoPath, timeout: 45_000 },
+            (err, stdout, stderr) => {
+              const combined = `${stdout}\n${stderr}`.trim();
+              if (err) reject(new Error(combined || err.message));
+              else resolve(combined || 'Pushed to origin');
+            }
+          );
+        });
+        logs.push(`$ git push -u origin ${preview.branch}\n${pushOut}`);
+      } catch (error) {
+        // The commit already exists and its files no longer appear as changes.
+        // Keep a record, and leave the Inbox item open until the push succeeds.
+        const reason = error instanceof Error ? error.message : String(error);
+        logs.push(`$ git push -u origin ${preview.branch}\n${reason}`);
+        const summary = `Committed on ${preview.branch}, but the push failed. The commit is saved locally.`;
+        this.db.upsertRun(record('error', `${count} committed, not pushed`, summary));
+        this.broadcast({ type: 'state.updated' });
+        throw new Error(`${summary} Fix the cause, then run git push in ${repoPath}.\n${reason}`);
+      }
     }
 
-    const now = new Date().toISOString();
-    const run: RunRecord = {
-      id: `run-ship-${crypto.randomUUID().slice(0, 8)}`,
-      projectId: params.projectId,
-      sessionKind: 'ship',
-      provider: 'shell',
-      origin: 'ship_command',
-      originLabel: 'Zero-AI Ship · Commit & Push',
-      title: msg,
-      instruction: logs.join('\n\n'),
-      status: 'merged',
-      repoPath,
-      branchName: preview.branch,
-      diffStat: `${safeFiles.length} file${safeFiles.length === 1 ? '' : 's'} pushed`,
-      outcomeSummary: `Committed ${safeFiles.length} file${safeFiles.length === 1 ? '' : 's'} on ${preview.branch}${params.push !== false ? ' and pushed to origin' : ''} (0 AI tokens).`,
-      costUsd: 0,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const run = record(
+      'merged',
+      `${count} pushed`,
+      `Committed ${count} on ${preview.branch}${params.push !== false ? ' and pushed to origin' : ''} (0 AI tokens).`
+    );
     this.db.upsertRun(run);
 
     if (params.inboxId) {
@@ -251,7 +230,6 @@ export class SmartShipService {
       outcomeSummary: result.ok
         ? `Executed "${cmdDef.label}" in ${path.basename(cwd)} (0 AI tokens).`
         : `Command "${cmdDef.label}" exited with error: ${result.output.slice(0, 140)}`,
-      costUsd: 0,
       createdAt: now,
       updatedAt: now,
     };

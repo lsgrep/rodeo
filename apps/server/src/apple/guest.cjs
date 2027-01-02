@@ -19,11 +19,86 @@ async function relay(socket, port) {
   server.unref();
 }
 
+// One disposable client per guest prompt. The only persistent state available
+// to the model is the invitation's offline folder, via the workspace tool.
+async function guestClient() {
+  if (
+    options.action ||
+    options.session ||
+    options.env ||
+    fs.existsSync('/account') ||
+    fs.existsSync('/input/project') ||
+    fs.existsSync('/run/session') ||
+    !fs.statSync('/run/model').isSocket() ||
+    !fs.statSync('/run/workspace').isSocket()
+  )
+    throw Error('Guest isolation unavailable.');
+  const home = fs.mkdtempSync('/home/node/guest-');
+  const cwd = home + '/client';
+  fs.mkdirSync(cwd, { mode: 0o700 });
+  const env = {
+    HOME: home,
+    USER: 'guest',
+    LANG: 'C.UTF-8',
+    PATH: '/usr/local/bin:/usr/bin:/bin',
+    XDG_CONFIG_HOME: home + '/.config',
+    XDG_DATA_HOME: home + '/.local/share',
+    XDG_CACHE_HOME: home + '/.cache',
+    XDG_STATE_HOME: home + '/.local/state',
+    DISABLE_AUTOUPDATER: '1',
+    NO_UPDATE_NOTIFIER: '1',
+  };
+  const base = 'http://127.0.0.1:18082';
+  switch (options.bin) {
+    case 'codex':
+      env.CODEX_HOME = home + '/.codex';
+      fs.mkdirSync(env.CODEX_HOME);
+      break;
+    case 'claude':
+      Object.assign(env, {
+        CLAUDE_CONFIG_DIR: home + '/.claude',
+        CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        ANTHROPIC_BASE_URL: base,
+        ANTHROPIC_API_KEY: 'rodeo-vm',
+      });
+      break;
+    case 'agy': {
+      Object.assign(env, {
+        ANTIGRAVITY_DISABLE_AUTO_UPDATE: '1',
+        GOOGLE_GEMINI_BASE_URL: base,
+        GEMINI_API_KEY: 'rodeo-vm',
+      });
+      const dir = home + '/.gemini';
+      fs.mkdirSync(dir + '/antigravity-cli', { recursive: true });
+      fs.mkdirSync(dir + '/config');
+      fs.writeFileSync(
+        dir + '/antigravity-cli/settings.json',
+        JSON.stringify({ modelProvider: 'gemini', historySize: 0 })
+      );
+      fs.writeFileSync(
+        dir + '/config/mcp_config.json',
+        JSON.stringify({
+          mcpServers: { workspace: { command: '/usr/local/bin/node', args: ['/input/relay.cjs'] } },
+        })
+      );
+      break;
+    }
+    default:
+      throw Error('Unknown guest assistant.');
+  }
+  await relay('model', 18082);
+  const child = spawn(options.bin, options.args, { env, cwd, stdio: 'inherit' });
+  const [code] = await once(child, 'close');
+  process.exit(code ?? 1);
+}
+
+let checkResult;
 async function send(data) {
   const payload = Buffer.isBuffer(data) ? data : Buffer.from(data);
   const header = Buffer.alloc(4);
   header.writeUInt32BE(payload.length);
-  const socket = net.connect('/run/result');
+  const socket = checkResult ?? net.connect('/run/result');
   // Keep the write side open until the host confirms the complete payload.
   // Waiting for EOF on both sides can hang on a multi-buffer VM transfer.
   const timer = setTimeout(() => socket.destroy(Error('VM result timed out')), 30000);
@@ -46,9 +121,11 @@ async function main() {
   lifetime.on('close', () => process.exit(1));
   lifetime.resume();
   await once(lifetime, 'connect');
+  if (options.guestSolo) return guestClient();
   if (options.browser) {
     const { chromium } = require('playwright-core');
     const server = await chromium.launchServer({
+      host: loopback,
       executablePath: '/usr/bin/chromium',
       args: options.args,
       wsPath: '/rodeo',
@@ -79,6 +156,11 @@ async function main() {
   if (options.session) await relay('session', 18081);
   if (options.model) await relay('model', 18082);
   if (options.action) return require('./account.cjs')(options, env, bridge);
+  // Claim the one-shot result channel before any project script can connect.
+  if (options.check) {
+    checkResult = net.connect('/run/result');
+    await once(checkResult, 'connect');
+  }
   const root = '/home/node/project';
   if (options.noWorkspace) {
     fs.mkdirSync(root, { recursive: true });
@@ -93,10 +175,9 @@ async function main() {
   let base = '';
   if (options.patch || options.check) {
     git('init', '-qb', 'main');
-    if (options.check) {
-      fs.mkdirSync('.git/info', { recursive: true });
-      fs.appendFileSync('.git/info/exclude', '\nnode_modules/\n');
-    }
+    // The host refuses installed packages. One left behind would lose all the work.
+    fs.mkdirSync('.git/info', { recursive: true });
+    fs.appendFileSync('.git/info/exclude', '\nnode_modules/\n');
     git('add', '-f', '.');
     git('-c', 'user.name=Rodeo', '-c', 'user.email=vm@localhost', 'commit', '-qm', 'Snapshot', '--allow-empty');
     base = git('rev-parse', 'HEAD').toString().trim();
@@ -111,9 +192,6 @@ async function main() {
   async function installDeps() {
     let pm;
     if (fs.existsSync('pnpm-lock.yaml')) {
-      try {
-        execFileSync('corepack', ['enable'], { stdio: 'ignore' });
-      } catch {}
       pm = ['pnpm', ['install', '--frozen-lockfile']];
     } else if (fs.existsSync('yarn.lock')) {
       let v1 = true;
@@ -142,17 +220,26 @@ async function main() {
       child.once('close', (code) => resolve({ ok: code === 0, code, output: out }));
     });
   }
+  // Packages may come from a registry. The host then cuts the network for good,
+  // so no project command starts before it answers.
+  async function goOffline() {
+    const answered = once(lifetime, 'data');
+    lifetime.write('installed');
+    await answered;
+  }
   const jsManagers = new Set(['npm', 'pnpm', 'yarn', 'bun']);
   if (options.check && Array.isArray(options.batch)) {
     env.CI = 'true';
     env.NO_COLOR = '1';
-    const needsJs = options.batch.some((item) => jsManagers.has(item.bin));
+    const needsJs = options.install || options.batch.some((item) => jsManagers.has(item.bin));
     const setup = needsJs ? await installDeps() : { ok: true, output: '' };
+    await goOffline();
     const results = [];
     for (const item of options.batch) {
-      if (!setup.ok && jsManagers.has(item.bin)) {
+      if (!setup.ok && (options.install || jsManagers.has(item.bin))) {
         results.push({
           command: item.command,
+          setup: true,
           exitCode: setup.code ?? 1,
           signal: null,
           timedOut: false,
@@ -188,7 +275,7 @@ async function main() {
           child.stderr.destroy();
         }, 120000);
         child.once('error', () => {
-          error = 'Could not launch ' + item.bin + '. Check the VM image installation.';
+          error = 'Could not launch ' + item.bin + '. Check the agent image installation.';
         });
         child.once('close', (exitCode, signal) => {
           clearTimeout(timer);
@@ -226,6 +313,7 @@ async function main() {
       const setup = await installDeps();
       if (!setup.ok) process.exit(setup.code ?? 1);
     }
+    await goOffline();
   }
   if (options.workspace) {
     lifetime.write('ready');
@@ -254,6 +342,6 @@ async function main() {
   process.exit(0);
 }
 main().catch((e) => {
-  console.error('Apple VM task failed:', e.code || e.name);
+  console.error('Isolated task failed:', e.code || e.name);
   process.exit(1);
 });

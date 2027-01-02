@@ -1,0 +1,12 @@
+{"type":"session_meta","payload":{"id":"thread","base_instructions":{"text":"Use git."}}}
+{"type":"event_msg","payload":{"type":"task_started","model_context_window":258400}}
+{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<skills_instructions>git</skills_instructions>"}]}}
+{"type":"turn_context","payload":{"model":"model-a"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Test"}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec","call_id":"one","input":"run tests"}}
+{"type":"token_usage_record","payload":{"thread_id":"thread","response_id":"r1","model":"model-a","usage":{"input_tokens":12652,"cached_input_tokens":5888,"output_tokens":97,"total_tokens":12749}}}
+{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"one","output":"PASS"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12652,"cached_input_tokens":5888,"output_tokens":97,"total_tokens":12749},"last_token_usage":{"input_tokens":12652,"cached_input_tokens":5888,"output_tokens":97,"total_tokens":12749},"model_context_window":258400}}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}}
+{"type":"token_usage_record","payload":{"thread_id":"thread","response_id":"r2","model":"model-a","usage":{"input_tokens":13695,"cached_input_tokens":12649,"output_tokens":116,"total_tokens":13811},"thread_token_usage":{"total_tokens":26560}}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":26347,"cached_input_tokens":18537,"cache_write_input_tokens":0,"output_tokens":213,"reasoning_output_tokens":0,"total_tokens":26560},"last_token_usage":{"input_tokens":13695,"cached_input_tokens":12649,"cache_write_input_tokens":0,"output_tokens":116,"reasoning_output_tokens":0,"total_tokens":13811},"last_usage_includes_reasoning":true,"model_context_window":258400}}}

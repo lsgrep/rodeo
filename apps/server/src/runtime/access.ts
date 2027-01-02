@@ -2,10 +2,19 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdirSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Socket } from 'node:net';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 // Only the private mesh listener can mark a connection. HTTP headers are untrusted.
 export const meshSockets = new WeakSet<Socket>();
+// Untrusted E2E carrier connections (e.g. gateway when local allowlist is enforced).
+// Restricted strictly to public web bundle assets and opaque E2E envelopes.
+export const untrustedSockets = new WeakSet<Socket>();
+
+const internalE2eSecret = randomBytes(32).toString('hex');
+
+export function withInternalE2eRemote(headers: Record<string, string>): Record<string, string> {
+  return { ...headers, 'x-rodeo-internal-e2e': internalE2eSecret };
+}
 
 export function issueToken(home: string) {
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -17,16 +26,70 @@ export function issueToken(home: string) {
   return token;
 }
 
+// Filter delivery after normal host authentication. Mobile DirectMesh uses
+// a .rodeo.mesh authority and strips Origin. Browser RPC and proxy requests
+// use remote web authorities. The simulator uses authenticated loopback.
+export function supportsNativeLive(req: FastifyRequest) {
+  if (req.headers['sec-fetch-mode'] || req.headers['sec-fetch-site']) return false;
+  if (!meshSockets.has(req.raw.socket)) return !untrustedSockets.has(req.raw.socket);
+  return !req.headers.origin && req.headers.host?.endsWith('.rodeo.mesh:4310') === true;
+}
+
 export function protectHost(app: FastifyInstance, token: string) {
   app.addHook('onRequest', async (req, reply) => {
+    const internalHeader = req.headers['x-rodeo-internal-e2e'];
+    delete req.headers['x-rodeo-internal-e2e'];
+    if (
+      !meshSockets.has(req.raw.socket) &&
+      !untrustedSockets.has(req.raw.socket) &&
+      typeof internalHeader === 'string' &&
+      internalHeader.length === internalE2eSecret.length &&
+      timingSafeEqual(Buffer.from(internalHeader), Buffer.from(internalE2eSecret))
+    ) {
+      meshSockets.add(req.raw.socket);
+    }
+
     const { origin, host } = req.headers;
     const route = req.routeOptions.url ?? '';
+    const untrusted = untrustedSockets.has(req.raw.socket);
     const remote = meshSockets.has(req.raw.socket);
     const deny = () => reply.code(403).send({ error: 'Access denied' });
     reply.header('X-Content-Type-Options', 'nosniff');
+    if (untrusted) {
+      if (origin && !/^https:\/\/[a-f0-9-]{36}\.remote\.rdo\.run$/.test(origin)) return deny();
+      const pathname = req.url.split('?')[0] ?? '';
+      const isAllowedE2eRoute =
+        route === '/api/e2e/info' ||
+        route === '/api/e2e/approval/request' ||
+        route === '/api/e2e/approval/:challengeId' ||
+        route === '/api/e2e/session' ||
+        route === '/api/e2e/rpc' ||
+        route === '/ws/e2e';
+      const isPublicStaticBundle =
+        (req.method === 'GET' || req.method === 'HEAD') &&
+        !pathname.startsWith('/api/') &&
+        !pathname.startsWith('/auth/') &&
+        pathname !== '/ws' &&
+        !pathname.startsWith('/ws/');
+      if (!isAllowedE2eRoute && !isPublicStaticBundle) {
+        return reply.code(403).send({
+          error: 'End-to-end encrypted browser approval required.',
+          code: 'E2E_REQUIRED',
+        });
+      }
+      return;
+    }
+    if (route.startsWith('/api/live/') && !supportsNativeLive(req)) {
+      return reply.code(404).send({ error: 'Not found' });
+    }
     if (remote) {
-      if (req.method !== 'GET' && /^\/api\/(projects|definitions)(\/|$)/.test(route)) return deny();
-      if (/^\/(?:auth\/|api\/(?:cloud\/|system\/vm-accounts|integrations(?:\/|$)))/.test(route)) return deny();
+      // The relay admits only same-owner peers. The gateway proxies live requests
+      // only for the device owner.
+      // Device enrollment and login still require authenticated loopback.
+      // Admin RPCs (/api/cloud/admin/*) verify an active role=admin signature in-handler.
+      if (route.startsWith('/auth/') || (route.startsWith('/api/cloud/') &&
+          !route.startsWith('/api/cloud/admin/') &&
+          route !== '/api/cloud/pair/claim' && route !== '/api/cloud/pair/:sessionId/status')) return deny();
       if (origin && !/^https:\/\/[a-f0-9-]{36}\.remote\.rdo\.run$/.test(origin)) return deny();
       return;
     }

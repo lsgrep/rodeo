@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { Project, ProjectIcon, ProjectSuggestion } from '@rodeo/protocol';
 import { resolveImmediateProjectIcon } from './projectIcons.js';
+import { githubSlug } from './projectVcs.js';
 
 export const minSuggestionSessions = 2;
 
@@ -31,7 +32,7 @@ export function githubRemoteFor(root: string) {
   try {
     const config = readFileSync(path.join(root, '.git', 'config'), 'utf8');
     const origin = /\[remote "origin"\][^[]*?url\s*=\s*(\S+)/.exec(config)?.[1];
-    return origin && /github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(origin)?.[1];
+    return origin && githubSlug(origin);
   } catch {
     return undefined;
   }

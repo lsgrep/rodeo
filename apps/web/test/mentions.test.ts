@@ -11,16 +11,19 @@ const choices = mentionChoices({
     { id: 'g1', projectId: 'p', title: 'Weekly sales' },
     { id: 'g2', projectId: 'p', title: 'Weekly sales' },
   ],
-  routines: [{ id: 'r', title: 'Review', projectId: 'all' }],
+  routines: [
+    { id: 'r', title: 'Review', projectId: 'all' },
+    { id: 'c', title: 'Lint', projectId: 'p' },
+  ],
   rules: [{ id: 's', title: 'Formatting', targetRepo: '/tmp/atlas' }],
-  savedChecks: [{ id: 'c', title: 'Lint', projectId: 'p' }],
 } as DashboardSnapshot);
 
 test('type matches precede project context and duplicate titles remain distinct', () => {
   assert.equal(searchMentions(choices, 'project')[0].kind, 'project');
   assert.equal(searchMentions(choices, 'mr review')[0].kind, 'mr_review');
+  assert.equal(searchMentions(choices, 'PR review')[0].kind, 'mr_review');
   assert.equal(searchMentions(choices, 'correctness')[0].kind, 'mr_review');
-  assert.equal(searchMentions(choices, 'atlas lint')[0].kind, 'check');
+  assert.equal(searchMentions(choices, 'atlas lint')[0].id, 'c');
   const [first, second] = searchMentions(choices, 'goal weekly');
   assert.notEqual(first.token, second.token);
   const request = resolveMentions('Update ' + second.token + ' and ' + second.token, choices, {

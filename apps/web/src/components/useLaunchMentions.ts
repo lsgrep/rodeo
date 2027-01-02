@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { uiText } from '../workspaceText';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { LaunchReference } from '@rodeo/protocol';
 import { api } from '../api';
 
@@ -25,29 +26,37 @@ export function launchSelection(text: string, choices: LaunchReference[]) {
 export function useLaunchMentions(text: string, project: string) {
   const [rows, setRows] = useState<LaunchReference[]>([]);
   const [message, setMessage] = useState('');
+  const cacheRef = useRef<{ at: number; rows: LaunchReference[] } | null>(null);
   const needed = /(?:^|[\s(,])@|@\[/.test(text);
   useEffect(() => {
     if (!needed) {
-      setRows([]);
+      setMessage('');
+      return;
+    }
+    const cached = cacheRef.current;
+    if (cached && Date.now() - cached.at < 20_000) {
+      setRows(cached.rows);
+      setMessage('');
       return;
     }
     let live = true;
-    setMessage('Loading workspace…');
+    if (!cached) setMessage(uiText('Loading workspace…'));
     api
       .launchReferences()
       .then((data) => {
         if (!live) return;
+        cacheRef.current = { at: Date.now(), rows: data };
         setRows(data);
         setMessage('');
       })
       .catch(() => {
-        if (live) setMessage('Could not load references. Clear @ and try again.');
+        if (live) setMessage(uiText('Could not load references. Clear @ and try again.'));
       });
     return () => {
       live = false;
     };
   }, [needed]);
-  const choices = useMemo(() => rankReferences(rows, project), [rows, project]);
+  const choices = useMemo(() => (needed ? rankReferences(rows, project) : []), [needed, rows, project]);
   const selection = useMemo(() => launchSelection(text, choices), [text, choices]);
   return { choices, message, ...selection };
 }

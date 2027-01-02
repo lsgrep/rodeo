@@ -1,21 +1,89 @@
-import { type ClipboardEvent, useEffect, useState } from 'react';
-import { launchImageLimits, launchTextLimits } from '@rodeo/protocol';
+import { uiText } from '../workspaceText';
+import { type ClipboardEvent, type DragEvent, type ReactNode, useEffect, useState } from 'react';
+import { FileText } from 'lucide-react';
+import { type LaunchAttachment, launchImageLimits, launchTextLimits } from '@rodeo/protocol';
 import { RodeoIcon } from './Icons';
+import type { DraftKey, MessageDrafts, useMessageDraft } from './messageDrafts';
 
-export function imagePasteError(files: File[]) {
-  if (files.some(file => !launchImageLimits.types.includes(file.type) || !file.size))
-    return 'Paste a PNG, JPEG or WebP image.';
-  if (files.length > launchImageLimits.count)
-    return `Attach up to ${launchImageLimits.count} images per message.`;
-  if (files.reduce((total, file) => total + file.size, 0) > launchImageLimits.bytes)
-    return 'Keep images under 16 MB in total.';
+function isImage(file: File) {
+  return launchImageLimits.types.includes(file.type);
 }
 
-export function readLaunchImage(file: File) {
-  return new Promise<string>((resolve, reject) => {
+function fileError(files: File[]) {
+  if (files.some(file => !file.size)) return 'Attach non-empty files only.';
+  if (files.length > launchImageLimits.count)
+    return `Attach up to ${launchImageLimits.count} files per message.`;
+  if (files.reduce((total, file) => total + file.size, 0) > launchImageLimits.bytes)
+    return 'Keep attachments under 16 MB in total.';
+}
+
+export function dropFiles(drafts: MessageDrafts, key: DraftKey, { items, files }: DataTransfer) {
+  const draft = drafts.get(key);
+  if (draft.sending) return;
+  if (!files.length || Array.from(items).some(item => item.webkitGetAsEntry?.()?.isDirectory))
+    return 'Drop individual files instead of folders.';
+  const next = [...draft.files, ...files];
+  const error = fileError(next);
+  if (error) return error;
+  drafts.edit(key, { files: next });
+}
+
+// A missed drop must not open the file in this tab and discard unsent drafts.
+export function preventFileNavigation(event: DragEvent) {
+  if (!event.defaultPrevented && event.dataTransfer.types.includes('Files')) {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'none';
+  }
+}
+
+export function FileDropZone({ className, drafts, draftKey, notify, children }: {
+  className: string;
+  drafts: MessageDrafts;
+  draftKey?: DraftKey;
+  notify: (message: string) => void;
+  children: ReactNode;
+}) {
+  const [dragging, setDragging] = useState(false);
+
+  function dragOver(event: DragEvent<HTMLDivElement>) {
+    if (!draftKey || !event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    const ready = !drafts.get(draftKey).sending && !!event.currentTarget.querySelector('textarea.composer-input');
+    event.dataTransfer.dropEffect = ready ? 'copy' : 'none';
+    setDragging(ready);
+  }
+
+  function drop(event: DragEvent<HTMLDivElement>) {
+    setDragging(false);
+    if (!draftKey || !event.dataTransfer.types.includes('Files')) return;
+    event.preventDefault();
+    const input = event.currentTarget.querySelector<HTMLTextAreaElement>('textarea.composer-input');
+    if (!input) return;
+    const error = dropFiles(drafts, draftKey, event.dataTransfer);
+    if (error) return notify(error);
+    input.focus();
+  }
+
+  return (
+    <div className={className} data-dragging-files={dragging || undefined}
+      onDragEnter={dragOver} onDragOver={dragOver} onDrop={drop}
+      onDragLeave={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+      }}>
+      {children}
+    </div>
+  );
+}
+
+function readAttachment(file: File) {
+  return new Promise<LaunchAttachment>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(new Error('Could not read a pasted image. Try pasting it again.'));
+    reader.onload = () => {
+      const url = reader.result as string;
+      if (isImage(file) || file.type === 'video/mp4' || file.type === 'video/quicktime') resolve(url);
+      else resolve({ name: file.name, base64: url.slice(url.indexOf(',') + 1) });
+    };
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}. Try attaching it again.`));
     reader.readAsDataURL(file);
   });
 }
@@ -32,17 +100,15 @@ export function textPasteError(texts: string[]) {
     return 'Keep pasted text under 200,000 characters in total.';
 }
 
-export function usePastedAttachments(busy: boolean, notify: (message: string) => void) {
-  const [files, setFiles] = useState<File[]>([]);
-  const [texts, setTexts] = useState<string[]>([]);
+export function messageAttachments(
+  { files, pastedTexts: texts, sending: busy, edit }: ReturnType<typeof useMessageDraft>,
+  notify: (message: string) => void
+) {
   return {
+    imageAttached: files.some(isImage),
     attached: files.length > 0 || texts.length > 0,
     textAttached: texts.length > 0,
-    clear: () => {
-      setFiles([]);
-      setTexts([]);
-    },
-    encode: () => files.length ? Promise.all(files.map(readLaunchImage)) : undefined,
+    encode: () => files.length ? Promise.all(files.map(readAttachment)) : undefined,
     texts: () => texts.length ? texts : undefined,
     onPaste(event: ClipboardEvent<HTMLElement>) {
       const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
@@ -54,23 +120,24 @@ export function usePastedAttachments(busy: boolean, notify: (message: string) =>
         const next = [...texts, text];
         const error = textPasteError(next);
         if (error) notify(error);
-        else setTexts(next);
+        else edit({ pastedTexts: next });
         return;
       }
+      if (!images.every(isImage)) return notify(uiText('Paste a PNG, JPEG or WebP image.'));
       const next = [...files, ...images];
-      const error = imagePasteError(next);
+      const error = fileError(next);
       if (error) notify(error);
-      else setFiles(next);
+      else edit({ files: next });
     },
     previews: (files.length > 0 || texts.length > 0) && (
-      <div className="launch-images" role="group" aria-label="Attachments">
+      <div className="launch-images" role="group" aria-label={uiText('Attachments')}>
         {files.map((file, index) => (
-          <LaunchImage key={'image-' + index} file={file} index={index} busy={busy}
-            remove={() => setFiles(current => current.filter((_, i) => i !== index))} />
+          <LaunchFile key={'file-' + index} file={file} busy={busy}
+            remove={() => edit({ files: files.filter((_, i) => i !== index) })} />
         ))}
         {texts.map((text, index) => (
           <LaunchText key={'text-' + index} text={text} index={index} busy={busy}
-            remove={() => setTexts(current => current.filter((_, i) => i !== index))} />
+            remove={() => edit({ pastedTexts: texts.filter((_, i) => i !== index) })} />
         ))}
       </div>
     ),
@@ -87,7 +154,7 @@ function LaunchText({ text, index, remove, busy }: {
   return (
     <div className="launch-image launch-text" title={text.slice(0, 2000)}>
       <pre>{text.trim().split('\n').slice(0, 4).join('\n')}</pre>
-      <span className="launch-text-meta">Pasted text · {lines} {lines === 1 ? 'line' : 'lines'}</span>
+      <span className="launch-text-meta">{uiText('Pasted text ·')} {lines} {lines === 1 ? uiText('line') : uiText('lines')}</span>
       <button type="button" aria-label={`Remove pasted text ${index + 1}`} disabled={busy} onClick={remove}>
         <RodeoIcon name="close" size={13} />
       </button>
@@ -95,23 +162,28 @@ function LaunchText({ text, index, remove, busy }: {
   );
 }
 
-function LaunchImage({ file, index, remove, busy }: {
+function LaunchFile({ file, remove, busy }: {
   file: File;
-  index: number;
   remove: () => void;
   busy: boolean;
 }) {
   const [src, setSrc] = useState<string>();
   useEffect(() => {
+    if (!isImage(file)) return;
     const url = URL.createObjectURL(file);
     setSrc(url);
     return () => URL.revokeObjectURL(url);
   }, [file]);
 
   return (
-    <div className="launch-image">
-      <img src={src} alt={`Pasted image ${index + 1}`} />
-      <button type="button" aria-label={`Remove image ${index + 1}`} disabled={busy} onClick={remove}>
+    <div className="launch-image" title={file.name}>
+      {isImage(file) ? <img src={src} alt={file.name} /> : (
+        <div className="launch-text launch-file">
+          <FileText size={16} aria-hidden="true" />
+          <span>{file.name}</span>
+        </div>
+      )}
+      <button type="button" aria-label={`Remove ${file.name}`} disabled={busy} onClick={remove}>
         <RodeoIcon name="close" size={13} />
       </button>
     </div>

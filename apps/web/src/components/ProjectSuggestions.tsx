@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { useState } from 'react';
 import type { ProjectSuggestion } from '@rodeo/protocol';
 import { api } from '../api';
@@ -16,13 +17,13 @@ export function ProjectSuggestions({ suggestions, refresh, notify }: {
   if (!suggestions.length) return null;
   const shown = expanded ? suggestions : suggestions.slice(0, collapsedCount);
   return (
-    <section className="project-suggestions" aria-label="Suggested projects">
+    <section className="project-suggestions" aria-label={uiText('Suggested projects')}>
       <div className="section-bar" style={{ marginTop: 0 }}>
         <div className="section-title">
           <RodeoIcon name="project" size={15} style={{ color: 'var(--accent-bright)' }} />
-          <span>Suggested from your sessions ({suggestions.length})</span>
+          <span>{uiText('Suggested from your sessions (')}{suggestions.length})</span>
         </div>
-        <span className="section-hint">Repositories with past sessions and no project yet</span>
+        <span className="section-hint">{uiText('Repositories with past sessions and no project yet')}</span>
       </div>
       <div className="project-suggestion-list">
         {shown.map((s) => (
@@ -35,7 +36,7 @@ export function ProjectSuggestions({ suggestions, refresh, notify }: {
               </div>
             </div>
             <span className="project-suggestion-meta">
-              {s.sessionCount} sessions · {formatRelativeOnly(s.lastActiveAt)}
+              {s.sessionCount} {uiText('sessions ·')} {formatRelativeOnly(s.lastActiveAt)}
               {s.githubRemote && <> · {s.githubRemote}</>}
             </span>
             <div className="project-suggestion-actions">
@@ -49,12 +50,11 @@ export function ProjectSuggestions({ suggestions, refresh, notify }: {
                   notify(`Added ${project.name} and moved ${moved} past ${moved === 1 ? 'run' : 'runs'} into it`);
                 }}
               >
-                <RodeoIcon name="plus" size={13} /> Add project
-              </ActionButton>
+                <RodeoIcon name="plus" size={13} /> {uiText('Add project')}</ActionButton>
               <ActionButton
                 variant="ghost"
                 size="sm"
-                title="Do not suggest this repository again"
+                title={uiText('Do not suggest this repository again')}
                 busyLabel="…"
                 onFailure={notify}
                 action={async () => {
@@ -70,7 +70,7 @@ export function ProjectSuggestions({ suggestions, refresh, notify }: {
       </div>
       {suggestions.length > collapsedCount && (
         <Button variant="ghost" size="sm" onClick={() => setExpanded(!expanded)}>
-          {expanded ? 'Show fewer' : `Show all ${suggestions.length}`}
+          {expanded ? uiText('Show fewer') : `Show all ${suggestions.length}`}
         </Button>
       )}
     </section>

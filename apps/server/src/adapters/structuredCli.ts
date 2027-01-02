@@ -1,4 +1,4 @@
-import { startAppleRun } from '../apple/environment.js';
+import { startIsolatedRun } from '../apple/environment.js';
 import type { ProviderId } from '@rodeo/protocol';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -14,6 +14,7 @@ export async function runStructuredCli(options: {
     schema?: string;
     reply?: string;
     noWorkspace?: boolean;
+    offline?: boolean;
   };
   args: string[];
   cwd: string;
@@ -24,7 +25,7 @@ export async function runStructuredCli(options: {
   diagnostic?: (chunk: string) => void;
 }) {
   const vm = options.project
-    ? await startAppleRun({
+    ? await startIsolatedRun({
         kind: 'agent',
         repo: options.cwd,
         args: options.args,

@@ -84,7 +84,6 @@ test('syncProjectIcons discovers repo icons, generates distinct vector icons, up
         emblem: 'generic',
         repos: [repo],
         primaryRepo: repo,
-        ciBranches: ['main'],
         ciStatus: 'Armed',
         dataSources: [],
         shipCommands: [],

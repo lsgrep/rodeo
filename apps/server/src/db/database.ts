@@ -1,49 +1,107 @@
+import { ProjectMcp } from './projectMcp.js';
+import { Memories } from './memories.js';
+import { githubTicket, ticketKeys } from '../services/tickets.js';
+import { Worktrees } from './worktrees.js';
+import { SoloQueue } from './soloQueue.js';
+import { AcpAgents } from './acpAgents.js';
 import { metricSummary } from '../services/goalMetrics.js';
 import { SystemLog } from './systemLog.js';
 import { SystemVersions } from './systemVersions.js';
+import { LiveStore } from './live.js';
+import { reapOrphanedAgentProcessGroups } from '../adapters/cliRunner.js';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
-  compileRsiBlueprint,
   goalMetrics,
   initialLaunchPreferences,
   metricKey,
   metricNumber,
+  savesReadings,
   type Measurement,
-  type ActiveMonitor,
   type Goal,
   type GoalLedgerItem,
+  type Briefing,
   type InboxItem,
   type LaunchPreferences,
   type LearnedRule,
   type PendingApproval,
   type Pipeline,
-  type Playbook,
   type Project,
   type ProviderId,
   type Routine,
-  type RsiBlueprint,
-  type RsiLoop,
+  type RoutineGateMode,
+  type RoutineReading,
+  type RoutineView,
   type RunRecord,
-  type SavedCheckEntry,
-  type SavedCheckSeries,
-  type SearchHit,
   type SoloSession,
   type SwarmMessage,
+  type TicketLink,
 } from '@rodeo/protocol';
 import {
   buildDefaultLearnedRules,
-  buildDefaultPlaybooks,
-  workspaceProject,
-  buildDefaultRsiLoops,
-  convertRsiLoopToGoalAndRoutine,
+  buildDefaultProjects,
+  buildDefaultRoutines,
 } from './defaultSeeds.js';
 
 export const RODEO_HOME = process.env.RODEO_DATA_DIR || path.join(os.homedir(), '.rodeo');
 export const WORKTREES_ROOT = path.join(RODEO_HOME, 'worktrees');
+
+// Older issue rows have only a GitHub node ID or owner/repo#number. A review
+// key (github-pr:… or group/repo!…) must remain independent of the ticket.
+const ticketRow = `(ticket_json IS NOT NULL OR item_key GLOB 'github:*'
+  OR (item_key GLOB 'github-*' AND item_key NOT GLOB '*[:!]*'))`;
+const ticketForRun = '(SELECT ticket_json FROM work_item_runs WHERE run_id = runs.id AND ticket_json IS NOT NULL) AS ticket_json';
+function ticketForSession(table: 'pipelines' | 'solo_sessions') {
+  return `(SELECT ticket_json FROM runs JOIN work_item_runs ON run_id = runs.id
+    WHERE runs.session_id = ${table}.id AND ticket_json IS NOT NULL) AS ticket_json`;
+}
+function legacyIssueReference(instruction: string) {
+  const match = /^Work on ([\w.-]+\/[\w.-]+)#(\d+): [^\n]+\nhttps:\/\/github\.com\/\1\/issues\/\2$/.exec(instruction);
+  return match && match[1] + '#' + match[2];
+}
+function readTicket(json: unknown): TicketLink | undefined {
+  return typeof json === 'string' ? JSON.parse(json) : undefined;
+}
+function readPipeline(row: { body_json: string; ticket_json: unknown }): Pipeline {
+  const pipeline: Pipeline = JSON.parse(row.body_json);
+  const ticket = readTicket(row.ticket_json);
+  if (ticket) pipeline.ticket = ticket;
+  return pipeline;
+}
+
+function compactPipeline(row: { body_json: string; ticket_json: unknown }): Pipeline {
+  const p = readPipeline(row);
+  return {
+    ...p,
+    objective: p.objective.length > 400 ? p.objective.slice(0, 400) : p.objective,
+    planHistory: undefined,
+    stages: p.stages.map((s) => ({
+      ...s,
+      tasks: s.tasks.map((t) => ({
+        ...t,
+        instruction: '',
+        resultExcerpt: undefined,
+        approachCard: undefined,
+        checks: t.checks?.map((c) => ({ ...c, output: '' })),
+        judgment: t.judgment
+          ? {
+              ...t.judgment,
+              comparisonSummary: '',
+              scores: [],
+              rationale: '',
+            }
+          : undefined,
+      })),
+    })),
+    compact: true,
+  } as Pipeline;
+}
+
+// A command that runs every two minutes keeps the most recent day.
+const readingLimit = 720;
 
 export function goalProgress(goal: Goal) {
   return goalMetrics(goal)[0]?.progress ?? 0;
@@ -51,15 +109,26 @@ export function goalProgress(goal: Goal) {
 
 export class RodeoDb {
   public db: DatabaseSync;
+  public readonly dbPath: string;
+  readonly acp: AcpAgents;
+  readonly projectMcp: ProjectMcp;
+  readonly worktrees: Worktrees;
+  readonly memories: Memories;
+  readonly soloQueue: SoloQueue;
   readonly versions: SystemVersions;
   readonly activity: SystemLog;
+  readonly live: LiveStore;
   public defaultRepoPath: string;
 
-  constructor(defaultRepoPath: string) {
+  constructor(defaultRepoPath: string, customDbPath?: string) {
     this.defaultRepoPath = defaultRepoPath;
+    // Tests drop tables. One that loads this file before choosing a folder must not reach the owner's data.
+    if (process.env.NODE_TEST_CONTEXT && !customDbPath && RODEO_HOME === path.join(os.userInfo().homedir, '.rodeo'))
+      throw new Error('Set RODEO_DATA_DIR before a test imports the database.');
     fs.mkdirSync(RODEO_HOME, { recursive: true, mode: 0o700 });
     fs.mkdirSync(WORKTREES_ROOT, { recursive: true, mode: 0o700 });
-    const dbPath = path.join(RODEO_HOME, 'rodeo.db');
+    const dbPath = customDbPath ?? path.join(RODEO_HOME, 'rodeo.db');
+    this.dbPath = dbPath;
     for (const file of [dbPath, dbPath + '-wal', dbPath + '-shm']) {
       const stat = fs.lstatSync(file, { throwIfNoEntry: false });
       if (!stat) continue;
@@ -69,48 +138,112 @@ export class RodeoDb {
     fs.closeSync(fs.openSync(dbPath, fs.constants.O_CREAT | fs.constants.O_RDWR | fs.constants.O_NOFOLLOW, 0o600));
     this.db = new DatabaseSync(dbPath);
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+    this.soloQueue = new SoloQueue(this.db);
+    this.worktrees = new Worktrees(this.db);
+    this.projectMcp = new ProjectMcp(this);
+    this.memories = new Memories(this);
+    this.acp = new AcpAgents(this);
     this.activity = new SystemLog(this.db);
-    this.reconcileStaleRunningStates();
+    this.live = new LiveStore(this.db);
+    this.reconcileStaleRunningStates(customDbPath ? path.dirname(customDbPath) : RODEO_HOME);
     this.deduplicateOrphanRodeoSolos();
-    this.loadUserSeeds();
+    this.seedDefaultsIfEmpty();
     // A restored or intentionally removed definition must not be re-seeded on restart.
     if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'system_versions'").get()) {
-      this.seedAndMigrateV2();
-    } else {
-      this.syncSessionsToRuns();
+      this.seedDefinitions();
     }
+    this.syncSessionsToRuns();
     this.versions = new SystemVersions(this);
+  }
+
+  private migrateInbox() {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS inbox_entries (
+          type TEXT NOT NULL,
+          id TEXT NOT NULL,
+          project_id TEXT NOT NULL,
+          goal_id TEXT,
+          routine_id TEXT,
+          run_id TEXT,
+          session_id TEXT,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          resolved_at TEXT,
+          kind TEXT,
+          category_label TEXT,
+          primary_action TEXT,
+          primary_label TEXT,
+          measured_value TEXT,
+          repo_path TEXT,
+          meta_json TEXT,
+          body TEXT,
+          PRIMARY KEY (type, id),
+          CHECK (
+            (type = 'action' AND status IN ('open', 'resolved', 'dismissed')
+              AND kind IS NOT NULL AND category_label IS NOT NULL
+              AND primary_action IS NOT NULL AND primary_label IS NOT NULL AND body IS NULL)
+            OR (type = 'briefing' AND status IN ('unread', 'read', 'archived')
+              AND routine_id IS NOT NULL AND session_id IS NOT NULL AND body IS NOT NULL)
+          )
+        );
+        CREATE INDEX IF NOT EXISTS inbox_by_date ON inbox_entries(type, created_at DESC, id DESC);
+      `);
+      const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?");
+      if (table.get('inbox_items')) {
+        const meta = this.db.prepare("SELECT 1 FROM pragma_table_info('inbox_items') WHERE name='meta_json'").get();
+        const columns = `id, project_id, goal_id, routine_id, run_id, session_id, kind, category_label,
+          title, summary, primary_action, primary_label, measured_value, repo_path, status, created_at, resolved_at`;
+        this.db.exec(`
+          INSERT INTO inbox_entries (type, ${columns}, meta_json)
+          SELECT 'action', ${columns}, ${meta ? 'meta_json' : 'NULL'} FROM inbox_items;
+          DROP TABLE inbox_items;
+        `);
+      }
+      if (table.get('routine_briefings')) {
+        this.db.exec(`
+          INSERT INTO inbox_entries (type, id, run_id, project_id, routine_id, session_id, title, summary, body, created_at, status)
+          SELECT 'briefing', id, id, projectId, routineId, sessionId, title, preview, body, createdAt, status
+          FROM routine_briefings;
+          DROP TABLE routine_briefings;
+        `);
+      }
+      this.db.exec(`
+        -- Recover the first reply from earlier scheduled sessions, never a later follow-up.
+        INSERT INTO inbox_entries (type, id, run_id, project_id, routine_id, session_id, title, summary, body, created_at, status)
+        SELECT 'briefing', r.id, r.id, r.project_id, r.routine_id, r.session_id, r.title,
+          substr(trim(m.text), 1, 190), m.text, m.created_at, 'unread'
+        FROM runs r JOIN messages m ON m.id = (
+          SELECT id FROM messages WHERE target_id = r.session_id
+          ORDER BY created_at, rowid LIMIT 1 OFFSET 1
+        )
+        WHERE r.origin = 'routine_cron' AND r.session_kind = 'solo'
+          AND r.status IN ('completed', 'ready') AND r.routine_id IS NOT NULL
+          AND m.author <> 'You' AND trim(m.text) <> ''
+          AND NOT EXISTS (SELECT 1 FROM inbox_entries WHERE type = 'briefing' AND id = r.id);
+      `);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   private migrate() {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS swarms (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        objective TEXT NOT NULL,
-        pattern TEXT NOT NULL,
-        repo_path TEXT NOT NULL,
-        worktree_path TEXT NOT NULL,
-        branch_name TEXT NOT NULL,
-        base_branch TEXT NOT NULL,
-        status TEXT NOT NULL,
-        diff_stat TEXT NOT NULL DEFAULT '+0 -0',
-        members_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
       CREATE TABLE IF NOT EXISTS pipelines (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
-        goal_id TEXT,
-        problem_id TEXT,
         title TEXT NOT NULL,
         pattern TEXT NOT NULL,
         status TEXT NOT NULL,
-        repo_path TEXT NOT NULL,
         body_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -130,6 +263,15 @@ export class RodeoDb {
         status TEXT NOT NULL DEFAULT 'idle',
         diff_stat TEXT NOT NULL DEFAULT '',
         transcript_path TEXT,
+        internal_subrun INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT,
+        last_used_at TEXT,
+        project_id TEXT,
+        goal_id TEXT,
+        autonomy_mode TEXT,
+        agent_model TEXT,
+        agent_effort TEXT,
+        pending_gate_mode TEXT,
         updated_at TEXT NOT NULL
       );
 
@@ -144,6 +286,7 @@ export class RodeoDb {
         provider TEXT NOT NULL,
         text TEXT NOT NULL,
         tool_summary TEXT,
+        steps_json TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -162,54 +305,6 @@ export class RodeoDb {
         created_at TEXT NOT NULL
       );
 
-      CREATE TABLE IF NOT EXISTS escalations (
-        id TEXT PRIMARY KEY,
-        target_type TEXT NOT NULL,
-        target_id TEXT NOT NULL,
-        swarm_title TEXT NOT NULL,
-        blocked_member_index INTEGER,
-        kind TEXT NOT NULL,
-        severity TEXT NOT NULL DEFAULT 'high',
-        title TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        auth_commands_json TEXT,
-        options_json TEXT,
-        status TEXT NOT NULL DEFAULT 'open',
-        resolution_note TEXT,
-        created_at TEXT NOT NULL,
-        resolved_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS playbooks (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        tag TEXT NOT NULL,
-        description TEXT NOT NULL,
-        default_repo_path TEXT,
-        steps_json TEXT NOT NULL,
-        cron_schedule TEXT,
-        last_run_at TEXT,
-        last_run_summary TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS monitors (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        trigger_type TEXT NOT NULL,
-        trigger_config TEXT NOT NULL,
-        check_command TEXT,
-        target_repo TEXT NOT NULL,
-        dispatch_provider TEXT NOT NULL,
-        dispatch_label TEXT NOT NULL,
-        playbook_id TEXT,
-        prompt_template TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        last_checked_at TEXT,
-        last_status TEXT NOT NULL DEFAULT 'Armed',
-        trigger_count INTEGER NOT NULL DEFAULT 0
-      );
-
       CREATE TABLE IF NOT EXISTS learned_rules (
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -223,28 +318,8 @@ export class RodeoDb {
         synced_at TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS rsi_loops (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        tag TEXT NOT NULL,
-        description TEXT NOT NULL,
-        provider TEXT NOT NULL DEFAULT 'claude',
-        target_repo TEXT NOT NULL,
-        workspace_mode TEXT NOT NULL DEFAULT 'worktree',
-        prompt_template TEXT NOT NULL,
-        run_count INTEGER NOT NULL DEFAULT 0,
-        last_run_at TEXT,
-        last_session_id TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
-        entity_kind,
-        entity_id,
-        provider,
-        title,
-        body
-      );
+      DROP TABLE IF EXISTS search_fts;
+      -- Preserve existing V3 evidence in place. Claim planning still reads goal_runs.
 
       CREATE TABLE IF NOT EXISTS indexed_sources (
         source_key TEXT PRIMARY KEY,
@@ -267,52 +342,9 @@ export class RodeoDb {
         content,
         tokenize = 'unicode61'
       );
-    `);
-    try {
-      this.db.exec('ALTER TABLE playbooks ADD COLUMN default_repo_path TEXT;');
-    } catch {
-      // column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE playbooks ADD COLUMN workspace_mode TEXT DEFAULT 'in-place';");
-    } catch {
-      // column already exists
-    }
-    try {
-      this.db.exec("ALTER TABLE playbooks ADD COLUMN autonomy_mode TEXT DEFAULT 'autonomous';");
-    } catch {
-      // column already exists
-    }
-    for (const colSql of [
-      "ALTER TABLE swarms ADD COLUMN master_provider TEXT DEFAULT 'agy';",
-      'ALTER TABLE swarms ADD COLUMN master_session_id TEXT;',
-      "ALTER TABLE swarms ADD COLUMN master_status TEXT DEFAULT 'idle';",
-      'ALTER TABLE swarms ADD COLUMN master_activity TEXT;',
-      'ALTER TABLE swarms ADD COLUMN master_summary TEXT;',
-      'ALTER TABLE swarms ADD COLUMN paused_member_index INTEGER;',
-      'ALTER TABLE swarms ADD COLUMN last_used_at TEXT;',
-      'ALTER TABLE swarms ADD COLUMN closed_at TEXT;',
-      'ALTER TABLE swarms ADD COLUMN close_reason TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN internal_subrun INTEGER NOT NULL DEFAULT 0;',
-      'ALTER TABLE solo_sessions ADD COLUMN created_at TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN last_used_at TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN project_id TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN goal_id TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN agent_model TEXT;',
-      'ALTER TABLE solo_sessions ADD COLUMN agent_effort TEXT;',
-      'ALTER TABLE rsi_loops ADD COLUMN blueprint_json TEXT;',
-      'ALTER TABLE runs ADD COLUMN status TEXT DEFAULT "idle";',
-    ]) {
-      try {
-        this.db.exec(colSql);
-      } catch {
-        // column already exists
-      }
-    }
-
-    this.db.exec(`
       CREATE TABLE IF NOT EXISTS work_item_runs (
         item_key TEXT NOT NULL,
+        ticket_json TEXT,
         run_id TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
@@ -329,9 +361,10 @@ export class RodeoDb {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS memory_reflected_runs (run_id TEXT PRIMARY KEY);
+
       CREATE TABLE IF NOT EXISTS project_suggestion_dismissals (
-        repo_path TEXT PRIMARY KEY,
-        dismissed_at TEXT NOT NULL
+        repo_path TEXT PRIMARY KEY
       );
 
       CREATE TABLE IF NOT EXISTS projects (
@@ -342,7 +375,6 @@ export class RodeoDb {
         repos_json TEXT NOT NULL,
         primary_repo TEXT NOT NULL,
         github_remote TEXT,
-        ci_branches_json TEXT NOT NULL DEFAULT '["main","*"]',
         ci_status TEXT NOT NULL DEFAULT 'Armed',
         data_sources_json TEXT NOT NULL DEFAULT '[]',
         ship_commands_json TEXT NOT NULL DEFAULT '[]',
@@ -367,6 +399,7 @@ export class RodeoDb {
         links_json TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL DEFAULT 'active',
         routine_id TEXT,
+        metrics_json TEXT,
         ledger_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -383,7 +416,10 @@ export class RodeoDb {
         cron_expr TEXT,
         catch_up_on_wake INTEGER NOT NULL DEFAULT 1,
         check_command TEXT,
-        check_interval_min INTEGER,
+        report_sources TEXT,
+        report_period TEXT,
+        report_view TEXT,
+        on_fail TEXT,
         dedupe_cursor TEXT,
         last_scheduled_slot TEXT,
         shape TEXT NOT NULL DEFAULT 'prompt',
@@ -401,6 +437,19 @@ export class RodeoDb {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS routine_readings (
+        id TEXT PRIMARY KEY,
+        routine_id TEXT NOT NULL,
+        run_id TEXT,
+        summary TEXT NOT NULL,
+        measured_value TEXT,
+        status TEXT NOT NULL,
+        raw_output TEXT,
+        report_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_routine_readings ON routine_readings(routine_id, created_at);
 
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY,
@@ -421,7 +470,6 @@ export class RodeoDb {
         diff_stat TEXT NOT NULL DEFAULT '',
         outcome_summary TEXT NOT NULL DEFAULT '',
         measured_value TEXT,
-        cost_usd REAL,
         pr_url TEXT,
         external_event_id TEXT,
         created_at TEXT NOT NULL,
@@ -431,123 +479,128 @@ export class RodeoDb {
       CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_session_id
         ON runs(session_id)
         WHERE session_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_runs_routine ON runs(routine_id, created_at);
 
-      CREATE TABLE IF NOT EXISTS inbox_items (
-        id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        goal_id TEXT,
-        routine_id TEXT,
-        run_id TEXT,
-        session_id TEXT,
-        kind TEXT NOT NULL,
-        category_label TEXT NOT NULL,
-        title TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        primary_action TEXT NOT NULL,
-        primary_label TEXT NOT NULL,
-        measured_value TEXT,
-        repo_path TEXT,
-        status TEXT NOT NULL DEFAULT 'open',
-        created_at TEXT NOT NULL,
-        resolved_at TEXT
-      );
+      CREATE TRIGGER IF NOT EXISTS remove_work_item_run AFTER DELETE ON runs
+        BEGIN DELETE FROM work_item_runs WHERE run_id = OLD.id; END;
 
-      CREATE TABLE IF NOT EXISTS saved_check_series (
+      CREATE TABLE IF NOT EXISTS preview_files (
         id TEXT PRIMARY KEY,
-        project_id TEXT NOT NULL,
-        routine_id TEXT,
-        title TEXT NOT NULL,
-        command TEXT,
-        trend_summary TEXT NOT NULL DEFAULT '',
-        last_run_at TEXT,
-        created_at TEXT NOT NULL
+        owner TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        lookup TEXT NOT NULL,
+        target TEXT NOT NULL,
+        UNIQUE(owner, task_id, lookup)
       );
+      CREATE TABLE IF NOT EXISTS file_snapshots (
+        id TEXT PRIMARY KEY,
+        file_id TEXT NOT NULL REFERENCES preview_files(id) ON DELETE CASCADE,
+        path TEXT NOT NULL,
+        content TEXT NOT NULL,
+        version TEXT NOT NULL,
+        saved_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_file_snapshots ON file_snapshots(file_id, saved_at);
+      CREATE TABLE IF NOT EXISTS snapshot_grants (
+        id TEXT PRIMARY KEY,
+        snapshot_id TEXT NOT NULL REFERENCES file_snapshots(id) ON DELETE CASCADE,
+        device TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        expires INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_snapshot_grants ON snapshot_grants(snapshot_id);
+      CREATE TRIGGER IF NOT EXISTS remove_solo_previews AFTER DELETE ON solo_sessions
+        BEGIN DELETE FROM preview_files WHERE owner = OLD.id AND task_id = ''; END;
+      CREATE TRIGGER IF NOT EXISTS remove_pipeline_previews AFTER DELETE ON pipelines
+        BEGIN DELETE FROM preview_files WHERE owner = OLD.id AND task_id != ''; END;
+      CREATE TRIGGER IF NOT EXISTS remove_run_previews AFTER DELETE ON runs
+        WHEN OLD.session_id IS NULL
+        BEGIN DELETE FROM preview_files WHERE owner = OLD.id AND task_id = ''; END;
 
-      CREATE TABLE IF NOT EXISTS saved_check_entries (
-        id TEXT PRIMARY KEY,
-        series_id TEXT NOT NULL,
-        run_id TEXT,
-        summary TEXT NOT NULL,
-        measured_value TEXT,
-        status TEXT NOT NULL DEFAULT 'ok',
-        raw_output TEXT,
-        created_at TEXT NOT NULL
-      );
     `);
-    // rdo.run 2.1 shipped these tables without goal or problem associations.
-    for (const table of ['pipelines', 'routines', 'runs', 'inbox_items']) {
-      for (const column of table === 'pipelines' ? ['goal_id', 'problem_id'] : ['goal_id']) {
-        if (!this.db.prepare('SELECT 1 FROM pragma_table_info(?) WHERE name = ?').get(table, column)) {
-          this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+    // rdo.run 2.1 shipped the Inbox without goal associations.
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox_items'").get() &&
+        !this.db.prepare("SELECT 1 FROM pragma_table_info('inbox_items') WHERE name = 'goal_id'").get()) {
+      this.db.exec('ALTER TABLE inbox_items ADD COLUMN goal_id TEXT');
+    }
+    this.upgradeColumns();
+    this.migrateInbox();
+    const upgradeLinks = !this.db.prepare("SELECT 1 FROM pragma_table_info('work_item_runs') WHERE name='ticket_json'").get();
+    if (upgradeLinks) {
+      this.db.exec('ALTER TABLE work_item_runs ADD COLUMN ticket_json TEXT');
+    }
+    this.db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_run_ticket ON work_item_runs(run_id) WHERE ${ticketRow}`);
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'idx_work_item_runs_run_id'").get()) {
+      // Import the old two-line "Work on it" template once. Future links come only from
+      // explicit issue selections, including when an unlinked prompt has exactly this text.
+      const legacy = this.db.prepare(`
+        SELECT id, instruction, created_at FROM runs
+        WHERE origin = 'quick_launch' AND session_kind IN ('solo', 'pipeline')
+          AND instruction GLOB 'Work on *#*: *' AND instruction LIKE '%https://github.com/%/issues/%'
+      `).all() as { id: string; instruction: string; created_at: string }[];
+      for (const run of legacy) {
+        const reference = legacyIssueReference(run.instruction);
+        if (reference && !this.workItemForRun(run.id)) {
+          this.linkWorkItemRun('github:' + reference.toLowerCase(), run.id, run.created_at);
         }
       }
+      this.db.exec('CREATE INDEX idx_work_item_runs_run_id ON work_item_runs(run_id)');
     }
-    if (
-      !this.db
-        .prepare("SELECT 1 FROM pragma_table_info('saved_check_entries') WHERE name = 'report_json'")
-        .get()
-    ) {
-      this.db.exec('ALTER TABLE saved_check_entries ADD COLUMN report_json TEXT');
-    }
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('goals') WHERE name='metrics_json'").get()) {
-      this.db.exec('ALTER TABLE goals ADD COLUMN metrics_json TEXT');
-    }
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name='icon_json'").get()) {
-      this.db.exec('ALTER TABLE projects ADD COLUMN icon_json TEXT');
-    }
-    for (const column of ['report_sources', 'target_repo', 'report_period', 'report_view']) {
-      if (
-        !this.db.prepare("SELECT 1 FROM pragma_table_info('saved_check_series') WHERE name = ?").get(column)
-      ) {
-        this.db.exec('ALTER TABLE saved_check_series ADD COLUMN ' + column + ' TEXT');
+    if (upgradeLinks) {
+      // Only backfill existing associations. Unknown node IDs get their URL on the next queue refresh.
+      const links = this.db.prepare(`SELECT w.run_id, w.item_key, r.instruction,
+          json_extract(p.body_json, '$.githubIssue.reference') AS issue_ref
+        FROM work_item_runs w JOIN runs r ON r.id = w.run_id
+        LEFT JOIN pipelines p ON p.id = r.session_id WHERE ${ticketRow}`).all();
+      for (const row of links) {
+        const id = String(row.item_key);
+        const reference = id.startsWith('github:') ? id.slice(7) : row.issue_ref || legacyIssueReference(String(row.instruction));
+        const ticket = reference && githubTicket({ id, reference: String(reference) });
+        if (ticket) this.setRunTicket(String(row.run_id), ticket);
       }
     }
   }
 
-  private indexSearch(kind: string, id: string, provider: string, title: string, body: string) {
-    this.db.prepare('DELETE FROM search_fts WHERE entity_kind = ? AND entity_id = ?').run(kind, id);
-    this.db
-      .prepare(
-        'INSERT INTO search_fts (entity_kind, entity_id, provider, title, body) VALUES (?, ?, ?, ?, ?)'
-      )
-      .run(kind, id, provider, title, body);
+  private upgradeColumns() {
+    // Only schema literals below supply SQL identifiers. A failed upgrade must roll back.
+    const upgrade = (table: string, additions: string[], removals: string[] = []) => {
+      const columns = new Set(this.db.prepare('SELECT name FROM pragma_table_info(?)').all(table).map(row => row.name));
+      for (const definition of additions) {
+        if (!columns.has(definition.split(' ')[0])) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
+      }
+      for (const column of removals) {
+        if (columns.has(column)) this.db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`);
+      }
+    };
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      upgrade('solo_sessions', [
+        'internal_subrun INTEGER NOT NULL DEFAULT 0', 'created_at TEXT', 'last_used_at TEXT',
+        'project_id TEXT', 'goal_id TEXT', 'autonomy_mode TEXT', 'agent_model TEXT', 'agent_effort TEXT',
+        'pending_gate_mode TEXT',
+      ]);
+      upgrade('messages', ['steps_json TEXT']);
+      upgrade('runs', ["status TEXT NOT NULL DEFAULT 'idle'", 'goal_id TEXT'], ['cost_usd']);
+      upgrade('pipelines', [], ['goal_id', 'problem_id', 'repo_path']);
+      upgrade('projects', ['icon_json TEXT'], ['ci_branches_json']);
+      upgrade('goals', ['metrics_json TEXT']);
+      upgrade('routines', ['goal_id TEXT', 'report_sources TEXT', 'report_period TEXT', 'report_view TEXT', 'on_fail TEXT'], ['check_interval_min']);
+      // Saved checks became command routines in 2.8.
+      this.db.exec("UPDATE routines SET shape = 'command', on_fail = COALESCE(on_fail, 'inbox') WHERE shape = 'saved_check'");
+      upgrade('project_suggestion_dismissals', [], ['dismissed_at']);
+      upgrade('memory_reflected_runs', [], ['reflected_at']);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
-  private loadUserSeeds() {
-    for (const pb of buildDefaultPlaybooks(this.defaultRepoPath)) {
-      const existing = this.getPlaybook(pb.id);
-      if (!existing) {
-        this.upsertPlaybook(pb);
-      } else {
-        this.upsertPlaybook({
-          ...existing,
-          steps: pb.steps,
-          defaultRepoPath: existing.defaultRepoPath || pb.defaultRepoPath,
-          workspaceMode: existing.workspaceMode || pb.workspaceMode || 'in-place',
-          autonomyMode: existing.autonomyMode || pb.autonomyMode || 'autonomous',
-        });
-      }
-    }
-
+  private seedDefaultsIfEmpty() {
     for (const rule of buildDefaultLearnedRules(this.defaultRepoPath)) {
       const existingRow = this.db.prepare('SELECT id FROM learned_rules WHERE id = ?').get(rule.id);
       if (!existingRow) {
         this.upsertRule(rule);
-      }
-    }
-
-    for (const loop of buildDefaultRsiLoops(this.defaultRepoPath)) {
-      const existingLoop = this.getRsiLoop(loop.id);
-      if (!existingLoop) {
-        this.upsertRsiLoop(loop);
-      } else if (!existingLoop.blueprint?.groundTruthHarvest) {
-        this.upsertRsiLoop({
-          ...loop,
-          runCount: existingLoop.runCount,
-          lastRunAt: existingLoop.lastRunAt,
-          lastSessionId: existingLoop.lastSessionId,
-          createdAt: existingLoop.createdAt,
-        });
       }
     }
   }
@@ -556,7 +609,8 @@ export class RodeoDb {
    * Resets any solo or pipeline left in 'running' state from a previous server instance
    * so restarted servers never show phantom stuck 'running' badges.
    */
-  private reconcileStaleRunningStates() {
+  private reconcileStaleRunningStates(dataDir = RODEO_HOME) {
+    reapOrphanedAgentProcessGroups(dataDir);
     this.db
       .prepare("UPDATE solo_sessions SET status = 'idle', lease_mode = 'idle' WHERE status = 'running'")
       .run();
@@ -594,16 +648,23 @@ export class RodeoDb {
 
   listPipelines(limit = 120): Pipeline[] {
     const rows = this.db
-      .prepare('SELECT body_json FROM pipelines ORDER BY updated_at DESC LIMIT ?')
-      .all(limit) as { body_json: string }[];
-    return rows.map((r) => JSON.parse(r.body_json) as Pipeline);
+      .prepare(`SELECT body_json, ${ticketForSession('pipelines')} FROM pipelines ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as { body_json: string; ticket_json: unknown }[];
+    return rows.map(readPipeline);
+  }
+
+  listSnapshotPipelines(limit = 120): Pipeline[] {
+    const rows = this.db
+      .prepare(`SELECT body_json, ${ticketForSession('pipelines')} FROM pipelines ORDER BY updated_at DESC LIMIT ?`)
+      .all(limit) as { body_json: string; ticket_json: unknown }[];
+    return rows.map(compactPipeline);
   }
 
   getPipeline(id: string): Pipeline | undefined {
     const row = this.db
-      .prepare('SELECT body_json FROM pipelines WHERE id = ?')
-      .get(id) as { body_json: string } | undefined;
-    return row ? (JSON.parse(row.body_json) as Pipeline) : undefined;
+      .prepare(`SELECT body_json, ${ticketForSession('pipelines')} FROM pipelines WHERE id = ?`)
+      .get(id) as { body_json: string; ticket_json: unknown } | undefined;
+    return row ? readPipeline(row) : undefined;
   }
 
   upsertPipeline(pipeline: Pipeline): Pipeline {
@@ -612,46 +673,32 @@ export class RodeoDb {
     this.db
       .prepare(
         `INSERT INTO pipelines (
-          id, project_id, goal_id, problem_id, title, pattern, status, repo_path, body_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, project_id, title, pattern, status, body_json, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           project_id = excluded.project_id,
-          goal_id = excluded.goal_id,
-          problem_id = excluded.problem_id,
           title = excluded.title,
           pattern = excluded.pattern,
           status = excluded.status,
-          repo_path = excluded.repo_path,
           body_json = excluded.body_json,
           updated_at = excluded.updated_at`
       )
       .run(
         updated.id,
         updated.projectId,
-        updated.goalId ?? null,
-        updated.problemId ?? null,
         updated.title,
         updated.pattern,
         updated.status,
-        updated.repoPath,
-        JSON.stringify(updated),
+        JSON.stringify({ ...updated, ticket: undefined }),
         updated.createdAt,
         updated.updatedAt
       );
-    this.indexSearch(
-      'swarm',
-      updated.id,
-      'rodeo',
-      updated.title,
-      `${updated.objective} ${updated.stages.map((s) => s.title).join(' ')}`
-    );
     return updated;
   }
 
   deletePipeline(id: string) {
     this.db.prepare('DELETE FROM pipelines WHERE id = ?').run(id);
     this.db.prepare('DELETE FROM runs WHERE session_id = ?').run(id);
-    this.db.prepare('DELETE FROM search_fts WHERE entity_id = ?').run(id);
   }
 
   // ---- SOLO SESSIONS ----
@@ -668,27 +715,30 @@ export class RodeoDb {
   listSolos(limit = 160): SoloSession[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM solo_sessions WHERE internal_subrun=0 ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC LIMIT ?'
+        `SELECT *, ${ticketForSession('solo_sessions')} FROM solo_sessions WHERE internal_subrun=0 ORDER BY COALESCE(last_used_at, updated_at) DESC, updated_at DESC LIMIT ?`
       )
       .all(limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateSolo(r, false));
   }
 
   getSolo(id: string, includeMessages = true): SoloSession | undefined {
-    let row = this.db.prepare('SELECT * FROM solo_sessions WHERE id = ?').get(id) as
+    let row = this.db.prepare(`SELECT *, ${ticketForSession('solo_sessions')} FROM solo_sessions WHERE id = ?`).get(id) as
       Record<string, unknown> | undefined;
     if (!row) {
       const discMatch = id.match(/^disc-(claude|codex|agy)-(.+)$/);
       if (discMatch) {
         row = this.db
-          .prepare('SELECT * FROM solo_sessions WHERE provider = ? AND native_id = ?')
+          .prepare(`SELECT *, ${ticketForSession('solo_sessions')} FROM solo_sessions WHERE provider = ? AND native_id = ?`)
           .get(discMatch[1], discMatch[2]) as Record<string, unknown> | undefined;
       } else {
-        row = this.db.prepare('SELECT * FROM solo_sessions WHERE native_id = ?').get(id) as
+        row = this.db.prepare(`SELECT *, ${ticketForSession('solo_sessions')} FROM solo_sessions WHERE native_id = ?`).get(id) as
           Record<string, unknown> | undefined;
       }
     }
-    return row ? this.hydrateSolo(row, includeMessages) : undefined;
+    if (!row) return;
+    const solo = this.hydrateSolo(row, includeMessages);
+    if (solo.worktreePath) solo.worktreeSetup = this.worktrees.get(solo.worktreePath)?.setup;
+    return solo;
   }
 
   private hydrateSolo(r: Record<string, unknown>, includeMessages: boolean): SoloSession {
@@ -697,8 +747,7 @@ export class RodeoDb {
     const cwd = String(r.cwd);
     const origin = r.origin as SoloSession['origin'];
     const isPipelineWorktreeDiscovered =
-      origin === 'discovered' &&
-      (cwd.startsWith(WORKTREES_ROOT + path.sep) || /[\\/]\.rodeo(?:-core)?[\\/]worktrees[\\/]/.test(cwd));
+      origin === 'discovered' && /[\\/]\.rodeo[\\/]worktrees[\\/]/.test(cwd);
     const isInternalSubrun =
       Boolean(r.internal_subrun) ||
       isPipelineWorktreeDiscovered ||
@@ -709,8 +758,10 @@ export class RodeoDb {
       /^reply with (?:the single word READY|\{)/i.test(title);
     return {
       id,
+      ticket: readTicket(r.ticket_json),
       provider: r.provider as SoloSession['provider'],
       settings: r.agent_model == null ? undefined : { model: String(r.agent_model), effort: String(r.agent_effort ?? '') },
+      autonomyMode: (r.autonomy_mode ?? undefined) as SoloSession['autonomyMode'],
       nativeId: r.native_id ? String(r.native_id) : undefined,
       title,
       summary: String(r.summary),
@@ -736,7 +787,7 @@ export class RodeoDb {
    */
   public absorbDuplicateNativeSolo(
     canonicalId: string,
-    provider: ProviderId,
+    provider: SoloSession['provider'],
     nativeId: string
   ): { transcriptPath?: string; branchName?: string; diffStat?: string; summary?: string } {
     const dups = this.db
@@ -763,7 +814,7 @@ export class RodeoDb {
       this.db
         .prepare('UPDATE indexed_sources SET session_id = ? WHERE session_id = ?')
         .run(canonicalId, dupId);
-      this.db.prepare("DELETE FROM search_fts WHERE entity_kind = 'solo' AND entity_id = ?").run(dupId);
+      this.db.prepare('UPDATE solo_queue SET session_id = ? WHERE session_id = ?').run(canonicalId, dupId);
       this.db.prepare("DELETE FROM runs WHERE session_id = ? AND origin = 'discovered_cli'").run(dupId);
       this.db.prepare('DELETE FROM solo_sessions WHERE id = ?').run(dupId);
     }
@@ -775,7 +826,7 @@ export class RodeoDb {
    * Immediately binds a CLI's real `nativeId` to an active Rodeo `soloId` and absorbs
    * any racing `disc-*` entry that file-watchers may have inserted milliseconds earlier.
    */
-  public linkSoloNativeId(soloId: string, provider: ProviderId, nativeId: string) {
+  public linkSoloNativeId(soloId: string, provider: SoloSession['provider'], nativeId: string) {
     if (!nativeId) return;
     const harvested = this.absorbDuplicateNativeSolo(soloId, provider, nativeId);
     this.db
@@ -942,8 +993,8 @@ export class RodeoDb {
         `INSERT INTO solo_sessions (
           id, provider, native_id, title, summary, origin, internal_subrun, cwd,
           worktree_path, branch_name, lease_mode, status, diff_stat, transcript_path,
-          created_at, updated_at, last_used_at, agent_model, agent_effort
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, last_used_at, autonomy_mode, agent_model, agent_effort
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           native_id = COALESCE(excluded.native_id, solo_sessions.native_id),
           title = excluded.title,
@@ -956,7 +1007,17 @@ export class RodeoDb {
           transcript_path = COALESCE(excluded.transcript_path, solo_sessions.transcript_path),
           created_at = COALESCE(solo_sessions.created_at, excluded.created_at),
           updated_at = excluded.updated_at,
-          last_used_at = COALESCE(excluded.last_used_at, solo_sessions.last_used_at)`
+          last_used_at = COALESCE(excluded.last_used_at, solo_sessions.last_used_at)
+        WHERE solo_sessions.title IS NOT excluded.title
+           OR solo_sessions.summary IS NOT excluded.summary
+           OR solo_sessions.status IS NOT excluded.status
+           OR solo_sessions.lease_mode IS NOT excluded.lease_mode
+           OR solo_sessions.diff_stat IS NOT excluded.diff_stat
+           OR solo_sessions.cwd IS NOT excluded.cwd
+           OR solo_sessions.updated_at IS NOT excluded.updated_at
+           OR (excluded.native_id IS NOT NULL AND solo_sessions.native_id IS NOT excluded.native_id)
+           OR (excluded.transcript_path IS NOT NULL AND solo_sessions.transcript_path IS NOT excluded.transcript_path)
+           OR (excluded.last_used_at IS NOT NULL AND solo_sessions.last_used_at IS NOT excluded.last_used_at)`
       )
       .run(
         solo.id,
@@ -976,10 +1037,10 @@ export class RodeoDb {
         solo.createdAt ?? solo.updatedAt,
         solo.updatedAt,
         solo.lastUsedAt ?? null,
+        solo.autonomyMode ?? null,
         solo.settings?.model ?? null,
         solo.settings?.effort ?? null
       );
-    this.indexSearch('solo', solo.id, solo.provider, solo.title, `${solo.summary} ${solo.cwd}`);
     return solo.id;
   }
 
@@ -998,8 +1059,27 @@ export class RodeoDb {
   }
 
   touchTargetUsed(id: string) {
-    const now = new Date().toISOString();
-    this.db.prepare('UPDATE solo_sessions SET last_used_at = ? WHERE id = ?').run(now, id);
+    const existing = this.db
+      .prepare('SELECT last_used_at FROM solo_sessions WHERE id = ?')
+      .get(id) as { last_used_at?: string | null } | undefined;
+    const prevMs = existing?.last_used_at ? Date.parse(existing.last_used_at) : 0;
+    const nowMs = Date.now();
+    if (prevMs > 0 && nowMs - prevMs < 60_000) return;
+    this.db.prepare('UPDATE solo_sessions SET last_used_at = ? WHERE id = ?').run(new Date(nowMs).toISOString(), id);
+  }
+
+  setSoloPendingGate(id: string, gateMode: RoutineGateMode | null) {
+    this.db
+      .prepare('UPDATE solo_sessions SET pending_gate_mode = ? WHERE id = ?')
+      .run(gateMode && gateMode !== 'auto' ? gateMode : null, id);
+  }
+
+  getSoloPendingGate(id: string): RoutineGateMode | undefined {
+    const row = this.db
+      .prepare('SELECT pending_gate_mode FROM solo_sessions WHERE id = ?')
+      .get(id) as { pending_gate_mode?: string | null } | undefined;
+    const mode = row?.pending_gate_mode;
+    return mode === 'plan_inbox' || mode === 'worktree_inbox' ? mode : undefined;
   }
 
   // ---- MESSAGES ----
@@ -1014,6 +1094,7 @@ export class RodeoDb {
       provider: r.provider as SwarmMessage['provider'],
       text: String(r.text),
       toolSummary: r.tool_summary ? String(r.tool_summary) : undefined,
+      steps: r.steps_json ? JSON.parse(String(r.steps_json)) : undefined,
       createdAt: String(r.created_at),
     }));
   }
@@ -1047,7 +1128,10 @@ export class RodeoDb {
     return full;
   }
 
-  updateMessageText(id: string, text: string, toolSummary?: string) {
+  updateMessageText(id: string, text: string, toolSummary?: string, steps?: SwarmMessage['steps']) {
+    if (steps?.length) {
+      this.db.prepare('UPDATE messages SET steps_json = ? WHERE id = ?').run(JSON.stringify(steps), id);
+    }
     this.db
       .prepare('UPDATE messages SET text = ?, tool_summary = COALESCE(?, tool_summary) WHERE id = ?')
       .run(text, toolSummary ?? null, id);
@@ -1090,6 +1174,9 @@ export class RodeoDb {
     };
   }
 
+  onApprovalRequested?: (targetId: string, provider: PendingApproval['provider']) => void;
+  onApprovalResolved?: (targetId: string) => void;
+
   createApproval(a: Omit<PendingApproval, 'id' | 'createdAt' | 'status'>): PendingApproval {
     const full: PendingApproval = {
       ...a,
@@ -1114,153 +1201,24 @@ export class RodeoDb {
         full.status,
         full.createdAt
       );
+    this.onApprovalRequested?.(full.targetId, full.provider);
     return full;
   }
 
-  resolveApproval(id: string, status: 'approved' | 'denied') {
-    this.db.prepare('UPDATE approvals SET status = ? WHERE id = ?').run(status, id);
-  }
-
-  // ---- PLAYBOOKS ----
-  listPlaybooks(): Playbook[] {
-    const rows = this.db.prepare('SELECT * FROM playbooks ORDER BY created_at ASC').all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      title: String(r.title),
-      tag: String(r.tag),
-      description: String(r.description),
-      defaultRepoPath: r.default_repo_path ? String(r.default_repo_path) : undefined,
-      workspaceMode: (r.workspace_mode as Playbook['workspaceMode']) || 'in-place',
-      autonomyMode: (r.autonomy_mode as Playbook['autonomyMode']) || 'autonomous',
-      steps: JSON.parse(String(r.steps_json)),
-      cronSchedule: r.cron_schedule ? String(r.cron_schedule) : undefined,
-      lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
-      lastRunSummary: r.last_run_summary ? String(r.last_run_summary) : undefined,
-      createdAt: String(r.created_at),
-    }));
-  }
-
-  getPlaybook(id: string): Playbook | undefined {
-    return this.listPlaybooks().find((p) => p.id === id);
-  }
-
-  upsertPlaybook(pb: Playbook) {
-    this.db
-      .prepare(
-        `INSERT INTO playbooks (
-           id, title, tag, description, default_repo_path, workspace_mode, autonomy_mode,
-           steps_json, cron_schedule, last_run_at, last_run_summary, created_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           title = excluded.title,
-           tag = excluded.tag,
-           description = excluded.description,
-           default_repo_path = excluded.default_repo_path,
-           workspace_mode = excluded.workspace_mode,
-           autonomy_mode = excluded.autonomy_mode,
-           steps_json = excluded.steps_json,
-           cron_schedule = excluded.cron_schedule,
-           last_run_at = excluded.last_run_at,
-           last_run_summary = excluded.last_run_summary`
-      )
-      .run(
-        pb.id,
-        pb.title,
-        pb.tag,
-        pb.description,
-        pb.defaultRepoPath ?? null,
-        pb.workspaceMode || 'in-place',
-        pb.autonomyMode || 'autonomous',
-        JSON.stringify(pb.steps),
-        pb.cronSchedule ?? null,
-        pb.lastRunAt ?? null,
-        pb.lastRunSummary ?? null,
-        pb.createdAt
-      );
-    this.indexSearch('playbook', pb.id, 'playbook', pb.title, `${pb.description} ${pb.tag}`);
-  }
-
-  deletePlaybook(id: string) {
-    this.db.prepare('DELETE FROM playbooks WHERE id = ?').run(id);
-    this.db.prepare('DELETE FROM search_fts WHERE entity_kind = ? AND entity_id = ?').run('playbook', id);
-  }
-
-  // ---- MONITORS ----
-  listMonitors(): ActiveMonitor[] {
-    const rows = this.db.prepare('SELECT * FROM monitors ORDER BY id ASC').all() as Record<string, unknown>[];
-    return rows.map((r) => ({
-      id: String(r.id),
-      title: String(r.title),
-      triggerType: r.trigger_type as ActiveMonitor['triggerType'],
-      triggerConfig: String(r.trigger_config),
-      checkCommand: r.check_command ? String(r.check_command) : undefined,
-      targetRepo: String(r.target_repo),
-      dispatchProvider: r.dispatch_provider as ActiveMonitor['dispatchProvider'],
-      dispatchLabel: String(r.dispatch_label),
-      playbookId: r.playbook_id ? String(r.playbook_id) : undefined,
-      promptTemplate: String(r.prompt_template),
-      enabled: Boolean(r.enabled),
-      lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : undefined,
-      lastStatus: String(r.last_status),
-      triggerCount: Number(r.trigger_count),
-    }));
-  }
-
-  getMonitor(id: string): ActiveMonitor | undefined {
-    return this.listMonitors().find((m) => m.id === id);
-  }
-
-  upsertMonitor(m: ActiveMonitor) {
-    this.db
-      .prepare(
-        `INSERT INTO monitors (
-          id, title, trigger_type, trigger_config, check_command, target_repo,
-          dispatch_provider, dispatch_label, playbook_id, prompt_template,
-          enabled, last_checked_at, last_status, trigger_count
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          trigger_type = excluded.trigger_type,
-          trigger_config = excluded.trigger_config,
-          check_command = excluded.check_command,
-          target_repo = excluded.target_repo,
-          dispatch_provider = excluded.dispatch_provider,
-          dispatch_label = excluded.dispatch_label,
-          playbook_id = excluded.playbook_id,
-          prompt_template = excluded.prompt_template,
-          enabled = excluded.enabled,
-          last_checked_at = excluded.last_checked_at,
-          last_status = excluded.last_status,
-          trigger_count = excluded.trigger_count`
-      )
-      .run(
-        m.id,
-        m.title,
-        m.triggerType,
-        m.triggerConfig,
-        m.checkCommand ?? null,
-        m.targetRepo,
-        m.dispatchProvider,
-        m.dispatchLabel,
-        m.playbookId ?? null,
-        m.promptTemplate,
-        m.enabled ? 1 : 0,
-        m.lastCheckedAt ?? null,
-        m.lastStatus,
-        m.triggerCount
-      );
+  // Only a pending request can be answered. The caller acts on the first answer alone.
+  resolveApproval(id: string, status: 'approved' | 'denied'): boolean {
+    const row = this.db.prepare("UPDATE approvals SET status = ? WHERE id = ? AND status = 'pending' RETURNING target_id")
+      .get(status, id) as { target_id: string } | undefined;
+    if (!row) return false;
+    if (this.onApprovalResolved && !this.db.prepare(
+      "SELECT 1 FROM approvals WHERE target_id = ? AND status = 'pending' LIMIT 1"
+    ).get(row.target_id)) this.onApprovalResolved(row.target_id);
+    return true;
   }
 
   // ---- LEARNED RULES ----
-  listRules(): LearnedRule[] {
-    const rows = this.db
-      .prepare("SELECT * FROM learned_rules WHERE status != 'dismissed' ORDER BY created_at DESC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => ({
+  private mapRuleRow(r: Record<string, unknown>): LearnedRule {
+    return {
       id: String(r.id),
       title: String(r.title),
       source: String(r.source),
@@ -1271,11 +1229,21 @@ export class RodeoDb {
       targetRepo: String(r.target_repo),
       createdAt: String(r.created_at),
       syncedAt: r.synced_at ? String(r.synced_at) : undefined,
-    }));
+    };
+  }
+
+  listRules(): LearnedRule[] {
+    const rows = this.db
+      .prepare("SELECT * FROM learned_rules WHERE status != 'dismissed' ORDER BY created_at DESC")
+      .all() as Record<string, unknown>[];
+    return rows.map((r) => this.mapRuleRow(r));
   }
 
   getRule(id: string): LearnedRule | undefined {
-    return this.listRules().find((r) => r.id === id);
+    const row = this.db
+      .prepare("SELECT * FROM learned_rules WHERE id = ? AND status != 'dismissed'")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapRuleRow(row) : undefined;
   }
 
   upsertRule(r: LearnedRule) {
@@ -1306,166 +1274,21 @@ export class RodeoDb {
         r.createdAt,
         r.syncedAt ?? null
       );
-    this.indexSearch('rule', r.id, 'rule', r.title, `${r.ruleContent} ${r.impact}`);
   }
 
-  // ---- RECURSIVE SELF-IMPROVEMENT (RSI) LOOPS ----
-  listRsiLoops(): RsiLoop[] {
-    const rows = this.db.prepare('SELECT * FROM rsi_loops ORDER BY created_at ASC').all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((r) => {
-      const title = String(r.title);
-      const targetRepo = String(r.target_repo);
-      const fallbackText = String(r.prompt_template || '');
-      let blueprint: RsiBlueprint = {
-        objective: fallbackText,
-        groundTruthHarvest: '',
-        traceForensics: '',
-        mutationRules: '',
-        fitnessGates: '',
-        promotionGate: '',
-      };
-      if (r.blueprint_json) {
-        try {
-          blueprint = JSON.parse(String(r.blueprint_json));
-        } catch {
-          // keep fallback
-        }
-      }
-      const promptTemplate = blueprint.groundTruthHarvest
-        ? compileRsiBlueprint({ title, targetRepo }, blueprint)
-        : fallbackText;
-      return {
-        id: String(r.id),
-        title,
-        tag: String(r.tag),
-        description: String(r.description),
-        provider: (r.provider as ProviderId) || 'claude',
-        targetRepo,
-        workspaceMode: (r.workspace_mode as RsiLoop['workspaceMode']) || 'worktree',
-        blueprint,
-        promptTemplate,
-        runCount: Number(r.run_count || 0),
-        lastRunAt: r.last_run_at ? String(r.last_run_at) : undefined,
-        lastSessionId: r.last_session_id ? String(r.last_session_id) : undefined,
-        createdAt: String(r.created_at),
-      };
-    });
-  }
-
-  getRsiLoop(id: string): RsiLoop | undefined {
-    return this.listRsiLoops().find((l) => l.id === id);
-  }
-
-  upsertRsiLoop(loop: RsiLoop) {
-    const compiled = compileRsiBlueprint({ title: loop.title, targetRepo: loop.targetRepo }, loop.blueprint);
-    this.db
-      .prepare(
-        `INSERT INTO rsi_loops (
-          id, title, tag, description, provider, target_repo, workspace_mode,
-          blueprint_json, prompt_template, run_count, last_run_at, last_session_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          tag = excluded.tag,
-          description = excluded.description,
-          provider = excluded.provider,
-          target_repo = excluded.target_repo,
-          workspace_mode = excluded.workspace_mode,
-          blueprint_json = excluded.blueprint_json,
-          prompt_template = excluded.prompt_template,
-          run_count = excluded.run_count,
-          last_run_at = excluded.last_run_at,
-          last_session_id = excluded.last_session_id`
-      )
-      .run(
-        loop.id,
-        loop.title,
-        loop.tag,
-        loop.description,
-        loop.provider,
-        loop.targetRepo,
-        loop.workspaceMode,
-        JSON.stringify(loop.blueprint),
-        compiled,
-        loop.runCount,
-        loop.lastRunAt ?? null,
-        loop.lastSessionId ?? null,
-        loop.createdAt
-      );
-  }
-
-  deleteRsiLoop(id: string) {
-    this.db.prepare('DELETE FROM rsi_loops WHERE id = ?').run(id);
-  }
-
-  // ---- FULL TEXT SEARCH ----
-  search(query: string): SearchHit[] {
-    const cleaned = query
-      .trim()
-      .replace(/[^\w\s-]/g, ' ')
-      .split(/\s+/)
-      .filter(Boolean)
-      .map((tok) => `"${tok}"*`)
-      .join(' ');
-    if (!cleaned) return [];
-    try {
-      const rows = this.db
-        .prepare(
-          `SELECT entity_kind, entity_id, provider, title, snippet(search_fts, 4, '', '', '…', 14) as sub
-           FROM search_fts
-           WHERE search_fts MATCH ? AND entity_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1)
-           LIMIT 25`
-        )
-        .all(cleaned) as Record<string, unknown>[];
-      return rows.map((r) => ({
-        kind: r.entity_kind as SearchHit['kind'],
-        id: String(r.entity_id),
-        title: String(r.title),
-        subtitle: String(r.sub || ''),
-        provider: ['claude', 'codex', 'agy'].includes(String(r.provider))
-          ? (String(r.provider) as SearchHit['provider'])
-          : undefined,
-        matchCount: 1,
-        matchedTurns: [],
-      }));
-    } catch {
-      return [];
-    }
-  }
-
-  // ============================================================================
-  // RODEO V2: PROJECTS, GOALS, ROUTINES, RUNS, INBOX & SAVED CHECKS
-  // ============================================================================
-
-  private seedAndMigrateV2() {
+  private seedDefinitions() {
     if (!this.db.prepare('SELECT 1 FROM projects LIMIT 1').get()) {
-      this.upsertProject(workspaceProject(this.defaultRepoPath));
+      for (const project of buildDefaultProjects(this.defaultRepoPath)) this.upsertProject(project);
     }
+    if (this.db.prepare('SELECT 1 FROM routines LIMIT 1').get()) return;
 
-    const projects = this.listProjects(false);
-    // Convert user-defined improvement loops into goals and routines once.
-    for (const loop of this.listRsiLoops()) {
-      if (loop.id === 'rsi-system-quality') continue;
-      const goalId = `goal-${loop.id.replace(/^rsi-/, '')}`;
-      const routineId = `rt-${loop.id.replace(/^rsi-/, '')}`;
-      const matchedProjectId = this.matchProjectForCwd(loop.targetRepo, projects);
-      const { goal, routine } = convertRsiLoopToGoalAndRoutine(loop, matchedProjectId);
-      if (!this.getGoal(goalId)) {
-        this.upsertGoal(goal);
-      }
-      if (!this.getRoutine(routineId)) {
-        this.upsertRoutine(routine);
-      }
-    }
-
-    this.syncSessionsToRuns();
+    for (const routine of buildDefaultRoutines(this.listProjects(false))) this.upsertRoutine(routine);
   }
 
   public matchProjectForCwd(cwd: string, cachedProjects?: Project[]): string {
     const clean = path.resolve(cwd || this.defaultRepoPath);
+    const tracked = this.worktrees.get(clean);
+    if (tracked?.projectId) return tracked.projectId;
     const projects = cachedProjects || this.listProjects(false);
 
     // Exact or subdirectory prefix match (longest repo path wins)
@@ -1474,7 +1297,7 @@ export class RodeoDb {
     for (const p of projects) {
       for (const repo of p.repos) {
         const resRepo = path.resolve(repo);
-        if (clean === resRepo || clean.startsWith(resRepo + path.sep) || clean.startsWith(resRepo + '-')) {
+        if (clean === resRepo || clean.startsWith(resRepo + path.sep)) {
           if (resRepo.length > bestLen) {
             bestLen = resRepo.length;
             bestId = p.id;
@@ -1495,9 +1318,24 @@ export class RodeoDb {
     return projects[0]?.id || 'rodeo';
   }
 
-  public syncSessionsToRuns() {
+  public syncSessionsToRuns(imported?: SoloSession[]) {
     const projects = this.listProjects(false);
-    const solos = this.listSolos(700);
+    const solos = imported ?? this.listSolos(700);
+    // Project registration can already be inside a versioned configuration write.
+    if (this.db.isTransaction) return this.syncSessionsToRunsTx(projects, solos);
+
+    this.db.exec('SAVEPOINT sync_sessions_to_runs');
+    try {
+      this.syncSessionsToRunsTx(projects, solos);
+      this.db.exec('RELEASE SAVEPOINT sync_sessions_to_runs');
+    } catch (err) {
+      this.db.exec('ROLLBACK TO SAVEPOINT sync_sessions_to_runs');
+      this.db.exec('RELEASE SAVEPOINT sync_sessions_to_runs');
+      throw err;
+    }
+  }
+
+  private syncSessionsToRunsTx(projects: Project[], solos: SoloSession[]) {
 
     const updateSoloProjStmt = this.db.prepare(
       'UPDATE solo_sessions SET project_id = ? WHERE id = ? AND project_id IS NULL'
@@ -1559,17 +1397,10 @@ export class RodeoDb {
         const origin: RunRecord['origin'] =
           s.origin === 'discovered'
             ? 'discovered_cli'
-            : s.origin === 'watchdog'
-              ? 'routine_check'
-              : s.origin === 'playbook'
-                ? 'routine_manual'
-                : 'quick_launch';
-        const originLabel =
-          s.origin === 'discovered'
-            ? 'CLI Discovered · Auto-linked'
-            : s.origin === 'watchdog'
-              ? 'Routine Check'
-              : 'Rodeo Launch';
+            : s.origin === 'playbook'
+              ? 'routine_manual'
+              : 'quick_launch';
+        const originLabel = s.origin === 'discovered' ? 'CLI Discovered · Auto-linked' : 'Rodeo Launch';
         this.upsertRun({
           id: s.origin === 'discovered' ? `run-${s.id}` : `run-${s.id}`,
           projectId: projId,
@@ -1614,6 +1445,33 @@ export class RodeoDb {
   }
 
   // ---- PROJECTS ----
+  private mapProjectRow(r: Record<string, unknown>, sessionCount = 0): Project {
+    const id = String(r.id);
+    let icon: Project['icon'];
+    if (r.icon_json) {
+      try {
+        icon = JSON.parse(String(r.icon_json));
+      } catch {
+        icon = undefined;
+      }
+    }
+    return {
+      id,
+      name: String(r.name),
+      emblem: (r.emblem as Project['emblem']) || 'generic',
+      ...(icon ? { icon } : {}),
+      repos: JSON.parse(String(r.repos_json || '[]')),
+      primaryRepo: String(r.primary_repo),
+      githubRemote: r.github_remote ? String(r.github_remote) : undefined,
+      ciStatus: String(r.ci_status || 'Armed'),
+      dataSources: JSON.parse(String(r.data_sources_json || '[]')),
+      shipCommands: JSON.parse(String(r.ship_commands_json || '[]')),
+      sessionCount,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
   listProjects(includeCounts = true): Project[] {
     const rows = this.db.prepare('SELECT * FROM projects ORDER BY created_at ASC').all() as Record<
       string,
@@ -1630,62 +1488,81 @@ export class RodeoDb {
         counts.set(String(cr.project_id), Number(cr.c));
       }
     }
-    return rows.map((r) => {
-      const id = String(r.id);
-      let icon: Project['icon'];
-      if (r.icon_json) {
-        try {
-          icon = JSON.parse(String(r.icon_json));
-        } catch {
-          icon = undefined;
-        }
-      }
-      return {
-        id,
-        name: String(r.name),
-        emblem: (r.emblem as Project['emblem']) || 'generic',
-        ...(icon ? { icon } : {}),
-        repos: JSON.parse(String(r.repos_json || '[]')),
-        primaryRepo: String(r.primary_repo),
-        githubRemote: r.github_remote ? String(r.github_remote) : undefined,
-        ciBranches: JSON.parse(String(r.ci_branches_json || '["main","*"]')),
-        ciStatus: String(r.ci_status || 'Armed'),
-        dataSources: JSON.parse(String(r.data_sources_json || '[]')),
-        shipCommands: JSON.parse(String(r.ship_commands_json || '[]')),
-        sessionCount: counts.get(id) || 0,
-        createdAt: String(r.created_at),
-        updatedAt: String(r.updated_at),
-      };
-    });
+    return rows.map((r) => this.mapProjectRow(r, counts.get(String(r.id)) || 0));
   }
 
   getProject(id: string): Project | undefined {
-    return this.listProjects(true).find((p) => p.id === id);
+    const row = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return undefined;
+    const countRow = this.db
+      .prepare(
+        'SELECT COUNT(*) as c FROM runs WHERE project_id = ? AND (session_id IS NULL OR session_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1))'
+      )
+      .get(id) as { c?: number } | undefined;
+    return this.mapProjectRow(row, Number(countRow?.c || 0));
+  }
+
+  // One ticket per session/run. Changing it never bumps the run or a review's timestamp.
+  setRunTicket(runId: string, ticket: TicketLink | null) {
+    if (!ticket) {
+      this.db.prepare(`DELETE FROM work_item_runs WHERE run_id = ? AND ${ticketRow}`).run(runId);
+      return;
+    }
+    this.db.prepare(`INSERT INTO work_item_runs (item_key, run_id, created_at, ticket_json)
+      SELECT ?, id, created_at, ? FROM runs WHERE id = ?
+      ON CONFLICT(run_id) WHERE ${ticketRow} DO UPDATE SET
+        item_key = excluded.item_key, ticket_json = excluded.ticket_json`)
+      .run(ticket.id, JSON.stringify(ticket), runId);
+  }
+
+  // Cache the last known URL and label even after an issue leaves the queue.
+  refreshTickets(tickets: TicketLink[]) {
+    if (!tickets.length) return;
+    const byKey = new Map<string, TicketLink>();
+    for (const ticket of tickets) {
+      for (const key of ticketKeys(ticket)) byKey.set(key, ticket);
+    }
+    const rows = this.db.prepare(`SELECT item_key, run_id, ticket_json FROM work_item_runs WHERE ${ticketRow}`).all();
+    const update = this.db.prepare('UPDATE work_item_runs SET ticket_json = ? WHERE run_id = ? AND item_key = ?');
+    for (const row of rows) {
+      const id = String(row.item_key);
+      const ticket = byKey.get(id);
+      if (!ticket) continue;
+      const json = JSON.stringify({ ...ticket, id });
+      if (json !== row.ticket_json) update.run(json, row.run_id, id);
+    }
   }
 
   // Mark a new review pass in an existing session, so the queue shows when it started.
   touchWorkItemRun(runId: string) {
-    this.db.prepare('UPDATE work_item_runs SET created_at = ? WHERE run_id = ?').run(new Date().toISOString(), runId);
+    this.db.prepare(`UPDATE work_item_runs SET created_at = ? WHERE run_id = ? AND NOT ${ticketRow}`).run(new Date().toISOString(), runId);
   }
 
   workItemForRun(runId: string) {
-    const row = this.db.prepare('SELECT item_key FROM work_item_runs WHERE run_id = ? LIMIT 1').get(runId) as { item_key: string } | undefined;
+    const row = this.db.prepare(`SELECT item_key FROM work_item_runs WHERE run_id = ? ORDER BY ${ticketRow} LIMIT 1`).get(runId) as { item_key: string } | undefined;
     return row?.item_key;
   }
 
-  linkWorkItemRun(itemKey: string, runId: string) {
+  linkWorkItemRun(itemKey: string, runId: string, startedAt = new Date().toISOString()) {
     this.db
-      .prepare('INSERT INTO work_item_runs (item_key, run_id, created_at) VALUES (?, ?, ?)')
-      .run(itemKey, runId, new Date().toISOString());
+      .prepare(`INSERT INTO work_item_runs (item_key, run_id, created_at)
+        SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM work_item_runs WHERE run_id = ? AND item_key = ?)`)
+      .run(itemKey, runId, startedAt, runId, itemKey);
   }
 
   // All runs for each work item, newest first.
   workItemRuns() {
     const rows = this.db
-      .prepare('SELECT item_key, run_id, created_at FROM work_item_runs ORDER BY created_at DESC')
+      .prepare('SELECT item_key, run_id, created_at FROM work_item_runs ORDER BY created_at DESC, rowid DESC')
       .all() as { item_key: string; run_id: string; created_at: string }[];
     const runs = new Map<string, { runId: string; startedAt: string }[]>();
-    for (const r of rows) runs.set(r.item_key, [...(runs.get(r.item_key) ?? []), { runId: r.run_id, startedAt: r.created_at }]);
+    for (const r of rows) {
+      const group = runs.get(r.item_key) ?? [];
+      group.push({ runId: r.run_id, startedAt: r.created_at });
+      runs.set(r.item_key, group);
+    }
     return runs;
   }
 
@@ -1722,8 +1599,8 @@ export class RodeoDb {
 
   dismissProjectSuggestion(repoPath: string) {
     this.db
-      .prepare('INSERT OR REPLACE INTO project_suggestion_dismissals (repo_path, dismissed_at) VALUES (?, ?)')
-      .run(repoPath, new Date().toISOString());
+      .prepare('INSERT OR IGNORE INTO project_suggestion_dismissals (repo_path) VALUES (?)')
+      .run(repoPath);
   }
 
   // Move past sessions and their runs into a new project. Runs that belong to a goal keep their project.
@@ -1747,6 +1624,35 @@ export class RodeoDb {
     return moved;
   }
 
+  // History and memory are keyed by project ID. Only a version restore may reclaim it.
+  availableProjectId(base: string) {
+    const archived = this.db.prepare('SELECT 1 FROM definition_archive WHERE key = ?');
+    const live = this.db.prepare('SELECT 1 FROM projects WHERE id = ?');
+    let id = base;
+    for (let n = 2; live.get(id) || archived.get('project:' + id); n++) id = base + '-' + n;
+    return id;
+  }
+
+  projectBusy(id: string) {
+    return !!this.db.prepare(`
+      SELECT 1 FROM solo_sessions s WHERE project_id = ? AND
+        (status IN ('running','collaborating','awaiting_approval')
+          OR EXISTS (SELECT 1 FROM solo_queue q WHERE q.session_id = s.id))
+      UNION ALL SELECT 1 FROM pipelines WHERE project_id = ? AND status = 'running'
+      UNION ALL SELECT 1 FROM runs r LEFT JOIN solo_sessions s ON s.id = r.session_id
+        WHERE r.project_id = ? AND COALESCE(s.status, r.status) IN ('running','collaborating','awaiting_approval')
+      LIMIT 1
+    `).get(id, id, id) || this.worktrees.list(id).some(tree => tree.setup?.status === 'running');
+  }
+
+  deleteProject(project: Project) {
+    this.versions.archive({ kind: 'project', id: project.id }, project);
+    for (const repo of project.repos) this.dismissProjectSuggestion(repo);
+    this.worktrees.setRetention(project.id, null);
+    this.db.prepare('DELETE FROM worktree_recipes WHERE project = ?').run(project.id);
+    this.db.prepare('DELETE FROM projects WHERE id = ?').run(project.id);
+  }
+
   setProjectIcon(id: string, icon: Project['icon'] | null) {
     this.db
       .prepare('UPDATE projects SET icon_json = ? WHERE id = ?')
@@ -1758,9 +1664,9 @@ export class RodeoDb {
       .prepare(
         `INSERT INTO projects (
           id, name, emblem, icon_json, repos_json, primary_repo, github_remote,
-          ci_branches_json, ci_status, data_sources_json, ship_commands_json,
+          ci_status, data_sources_json, ship_commands_json,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           emblem = excluded.emblem,
@@ -1768,7 +1674,6 @@ export class RodeoDb {
           repos_json = excluded.repos_json,
           primary_repo = excluded.primary_repo,
           github_remote = excluded.github_remote,
-          ci_branches_json = excluded.ci_branches_json,
           ci_status = excluded.ci_status,
           data_sources_json = excluded.data_sources_json,
           ship_commands_json = excluded.ship_commands_json,
@@ -1782,7 +1687,6 @@ export class RodeoDb {
         JSON.stringify(p.repos),
         p.primaryRepo,
         p.githubRemote ?? null,
-        JSON.stringify(p.ciBranches),
         p.ciStatus,
         JSON.stringify(p.dataSources),
         JSON.stringify(p.shipCommands),
@@ -1888,6 +1792,7 @@ export class RodeoDb {
     const goal = this.getGoal(id);
     if (goal) this.versions.archive({ kind: 'goal', id }, goal);
     this.db.prepare('UPDATE routines SET goal_id = NULL WHERE goal_id = ?').run(id);
+    this.db.prepare('DELETE FROM inbox_entries WHERE goal_id = ?').run(id);
     this.db.prepare('DELETE FROM goals WHERE id = ?').run(id);
     try {
       this.db.prepare('DELETE FROM goal_checks WHERE goal = ?').run(id);
@@ -1904,10 +1809,12 @@ export class RodeoDb {
     return this.updateGoalReadings(goalId, entry.measurements, entry, source);
   }
 
+  onGoalMeasurementsLogged?: (goalId: string, values: Measurement[], source: string) => void;
+
   logGoalMeasurements(
     goalId: string,
     values: Measurement[],
-    source: 'manual' | 'probe' | 'report' = 'manual'
+    source: 'manual' | 'agent' | 'probe' | 'report' = 'manual'
   ) {
     this.updateGoalReadings(goalId, values, undefined, source);
   }
@@ -1973,6 +1880,9 @@ export class RodeoDb {
       goal.ledger = [next, ...goal.ledger.filter((l) => l.runId !== entry.runId)].slice(0, 25);
     }
     this.upsertGoal({ ...goal, progressPct: goalProgress(goal), updatedAt: new Date().toISOString() });
+    if (updates.length > 0) {
+      this.onGoalMeasurementsLogged?.(goalId, updates, source ?? 'manual');
+    }
     return entry && goal.ledger[0];
   }
 
@@ -2002,12 +1912,8 @@ export class RodeoDb {
   }
 
   // ---- ROUTINES ----
-  listRoutines(): Routine[] {
-    const rows = this.db.prepare('SELECT * FROM routines ORDER BY created_at ASC').all() as Record<
-      string,
-      unknown
-    >[];
-    return rows.map((r) => ({
+  private mapRoutineRow(r: Record<string, unknown>): Routine {
+    return {
       id: String(r.id),
       projectId: String(r.project_id),
       goalId: r.goal_id ? String(r.goal_id) : undefined,
@@ -2018,10 +1924,10 @@ export class RodeoDb {
       cronExpr: r.cron_expr ? String(r.cron_expr) : undefined,
       catchUpOnWake: Boolean(r.catch_up_on_wake),
       checkCommand: r.check_command ? String(r.check_command) : undefined,
-      checkIntervalMin:
-        r.check_interval_min !== null && r.check_interval_min !== undefined
-          ? Number(r.check_interval_min)
-          : undefined,
+      reportSources: r.report_sources ? JSON.parse(String(r.report_sources)) : undefined,
+      reportPeriod: (r.report_period as Routine['reportPeriod']) ?? undefined,
+      reportView: (r.report_view as Routine['reportView']) ?? undefined,
+      onFail: (r.on_fail as Routine['onFail']) ?? undefined,
       dedupeCursor: r.dedupe_cursor ? String(r.dedupe_cursor) : undefined,
       lastScheduledSlot: r.last_scheduled_slot ? String(r.last_scheduled_slot) : undefined,
       shape: (r.shape as Routine['shape']) || 'prompt',
@@ -2038,11 +1944,22 @@ export class RodeoDb {
       lastStatus: String(r.last_status || 'Armed'),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
-    }));
+    };
+  }
+
+  listRoutines(): Routine[] {
+    const rows = this.db.prepare('SELECT * FROM routines ORDER BY created_at ASC').all() as Record<
+      string,
+      unknown
+    >[];
+    return rows.map((r) => this.mapRoutineRow(r));
   }
 
   getRoutine(id: string): Routine | undefined {
-    return this.listRoutines().find((rt) => rt.id === id);
+    const row = this.db.prepare('SELECT * FROM routines WHERE id = ?').get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapRoutineRow(row) : undefined;
   }
 
   upsertRoutine(rt: Routine) {
@@ -2050,11 +1967,11 @@ export class RodeoDb {
       .prepare(
         `INSERT INTO routines (
           id, project_id, goal_id, title, description, trigger_kind, event_type,
-          cron_expr, catch_up_on_wake, check_command, check_interval_min,
+          cron_expr, catch_up_on_wake, check_command, report_sources, report_period, report_view, on_fail,
           dedupe_cursor, last_scheduled_slot, shape, provider, workspace_mode,
           gate_mode, prompt_template, steps_json, blueprint_json, target_repo,
           enabled, run_count, last_run_at, last_status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           project_id = excluded.project_id,
           goal_id = excluded.goal_id,
@@ -2065,7 +1982,10 @@ export class RodeoDb {
           cron_expr = excluded.cron_expr,
           catch_up_on_wake = excluded.catch_up_on_wake,
           check_command = excluded.check_command,
-          check_interval_min = excluded.check_interval_min,
+          report_sources = excluded.report_sources,
+          report_period = excluded.report_period,
+          report_view = excluded.report_view,
+          on_fail = excluded.on_fail,
           dedupe_cursor = excluded.dedupe_cursor,
           last_scheduled_slot = excluded.last_scheduled_slot,
           shape = excluded.shape,
@@ -2093,7 +2013,10 @@ export class RodeoDb {
         rt.cronExpr ?? null,
         rt.catchUpOnWake ? 1 : 0,
         rt.checkCommand ?? null,
-        rt.checkIntervalMin ?? null,
+        rt.reportSources ? JSON.stringify(rt.reportSources) : null,
+        rt.reportPeriod ?? null,
+        rt.reportView ?? null,
+        rt.onFail ?? null,
         rt.dedupeCursor ?? null,
         rt.lastScheduledSlot ?? null,
         rt.shape,
@@ -2120,6 +2043,154 @@ export class RodeoDb {
     this.db.prepare('DELETE FROM routines WHERE id = ?').run(id);
   }
 
+  // Readings outlive a deleted routine, so restoring it brings its history back.
+  listReadings(routineId: string, limit = 15): RoutineReading[] {
+    const rows = this.db
+      .prepare('SELECT * FROM routine_readings WHERE routine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(routineId, limit) as Record<string, unknown>[];
+    return rows.map((r) => ({
+      id: String(r.id),
+      routineId,
+      runId: r.run_id ? String(r.run_id) : undefined,
+      summary: String(r.summary),
+      measuredValue: r.measured_value ? String(r.measured_value) : undefined,
+      status: r.status as RoutineReading['status'],
+      rawOutput: r.raw_output ? String(r.raw_output) : undefined,
+      report: r.report_json ? JSON.parse(String(r.report_json)) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  saveReading(reading: RoutineReading) {
+    this.db
+      .prepare(
+        `INSERT INTO routine_readings
+          (id, routine_id, run_id, summary, measured_value, status, raw_output, report_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET run_id = excluded.run_id`
+      )
+      .run(
+        reading.id,
+        reading.routineId,
+        reading.runId ?? null,
+        reading.summary,
+        reading.measuredValue ?? null,
+        reading.status,
+        reading.rawOutput ?? null,
+        reading.report ? JSON.stringify(reading.report) : null,
+        reading.createdAt
+      );
+    this.db
+      .prepare(
+        `DELETE FROM routine_readings WHERE routine_id = ? AND report_json IS NULL AND id NOT IN (
+          SELECT id FROM routine_readings WHERE routine_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?)`
+      )
+      .run(reading.routineId, reading.routineId, readingLimit);
+  }
+
+  /** An agent is working on a failure of this routine, or its result waits in the Inbox. */
+  isBeingFixed(routineId: string): boolean {
+    return !!this.db
+      .prepare(
+        `SELECT 1 FROM runs LEFT JOIN solo_sessions s ON s.id = session_id
+          WHERE routine_id = ? AND runs.origin = 'routine_fix'
+            AND COALESCE(s.status, runs.status) IN ('running', 'collaborating', 'awaiting_approval')
+        UNION ALL
+        SELECT 1 FROM inbox_entries WHERE routine_id = ? AND status = 'open' AND kind != 'routine_failed'`
+      )
+      .get(routineId, routineId);
+  }
+
+  listRecentReadingsByRoutine(perRoutine = 15, includeRawOutput = false): Map<string, RoutineReading[]> {
+    const rawCol = includeRawOutput ? 'raw_output' : 'NULL AS raw_output';
+    const rows = this.db
+      .prepare(
+        `SELECT id, routine_id, run_id, summary, measured_value, status, ${rawCol}, report_json, created_at
+         FROM (
+           SELECT id, routine_id, run_id, summary, measured_value, status, raw_output, report_json, created_at,
+                  ROW_NUMBER() OVER (PARTITION BY routine_id ORDER BY created_at DESC, rowid DESC) AS rn
+           FROM routine_readings
+         )
+         WHERE rn <= ?
+         ORDER BY routine_id, rn ASC`
+      )
+      .all(perRoutine) as Record<string, unknown>[];
+    const byRoutine = new Map<string, RoutineReading[]>();
+    for (const r of rows) {
+      const routineId = String(r.routine_id);
+      let list = byRoutine.get(routineId);
+      if (!list) {
+        list = [];
+        byRoutine.set(routineId, list);
+      }
+      list.push({
+        id: String(r.id),
+        routineId,
+        runId: r.run_id ? String(r.run_id) : undefined,
+        summary: String(r.summary),
+        measuredValue: r.measured_value ? String(r.measured_value) : undefined,
+        status: r.status as RoutineReading['status'],
+        rawOutput: r.raw_output ? String(r.raw_output) : undefined,
+        report: r.report_json ? JSON.parse(String(r.report_json)) : undefined,
+        createdAt: String(r.created_at),
+      });
+    }
+    return byRoutine;
+  }
+
+  listRecentRoutineRunsByRoutine(perRoutine = 15) {
+    const rows = this.db
+      .prepare(
+        `SELECT id, routineId, status, summary, measuredValue, createdAt
+         FROM (
+           SELECT runs.id, runs.routine_id AS routineId, COALESCE(s.status, runs.status) AS status,
+                  outcome_summary AS summary, measured_value AS measuredValue, runs.created_at AS createdAt,
+                  ROW_NUMBER() OVER (PARTITION BY runs.routine_id ORDER BY runs.created_at DESC) AS rn
+           FROM runs LEFT JOIN solo_sessions s ON s.id = session_id
+           WHERE runs.routine_id IS NOT NULL
+         )
+         WHERE rn <= ?
+         ORDER BY routineId, rn ASC`
+      )
+      .all(perRoutine) as unknown as (Pick<RunRecord, 'id' | 'status' | 'createdAt'> & {
+      routineId: string;
+      summary: string | null;
+      measuredValue: string | null;
+    })[];
+    const byRoutine = new Map<string, typeof rows>();
+    for (const r of rows) {
+      let list = byRoutine.get(r.routineId);
+      if (!list) {
+        list = [];
+        byRoutine.set(r.routineId, list);
+      }
+      list.push(r);
+    }
+    return byRoutine;
+  }
+
+  /** Results of an agent routine, latest first. A session can move on after its run was recorded. */
+  listRoutineRuns(routineId: string, limit: number) {
+    return this.db
+      .prepare(
+        `SELECT runs.id, COALESCE(s.status, runs.status) AS status, outcome_summary AS summary,
+            measured_value AS measuredValue, runs.created_at AS createdAt
+          FROM runs LEFT JOIN solo_sessions s ON s.id = session_id
+          WHERE routine_id = ? ORDER BY runs.created_at DESC LIMIT ?`
+      )
+      .all(routineId, limit) as unknown as (Pick<RunRecord, 'id' | 'status' | 'createdAt'> & {
+      summary: string | null;
+      measuredValue: string | null;
+    })[];
+  }
+
+  /** Commands and metrics with their latest results. */
+  measuredRoutines(): RoutineView[] {
+    return this.listRoutines()
+      .filter(savesReadings)
+      .map((r) => ({ ...r, readings: this.listReadings(r.id) }));
+  }
+
   // ---- RUNS ----
   private hydrateRun(r: Record<string, unknown>): RunRecord {
     return {
@@ -2141,7 +2212,7 @@ export class RodeoDb {
       diffStat: String(r.diff_stat || ''),
       outcomeSummary: String(r.outcome_summary || ''),
       measuredValue: r.measured_value ? String(r.measured_value) : undefined,
-      costUsd: r.cost_usd !== null && r.cost_usd !== undefined ? Number(r.cost_usd) : undefined,
+      ticket: readTicket(r.ticket_json),
       prUrl: r.pr_url ? String(r.pr_url) : undefined,
       externalEventId: r.external_event_id ? String(r.external_event_id) : undefined,
       createdAt: String(r.created_at),
@@ -2152,10 +2223,50 @@ export class RodeoDb {
   listRuns(limit = 160): RunRecord[] {
     const rows = this.db
       .prepare(
-        'SELECT * FROM runs WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1) ORDER BY updated_at DESC LIMIT ?'
+        `SELECT *, ${ticketForRun} FROM runs WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1) ORDER BY updated_at DESC LIMIT ?`
       )
       .all(limit) as Record<string, unknown>[];
     return rows.map((r) => this.hydrateRun(r));
+  }
+
+  listSnapshotRuns(limit = 180): RunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id, goal_id, routine_id, session_id, session_kind, provider,
+                origin, origin_label, title,
+                CASE WHEN LENGTH(instruction) > 600 THEN SUBSTR(instruction, 1, 600) ELSE instruction END AS instruction,
+                status, repo_path, worktree_path, branch_name, diff_stat, outcome_summary,
+                measured_value, pr_url, external_event_id, created_at, updated_at,
+                ${ticketForRun}
+         FROM runs
+         WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1)
+         ORDER BY updated_at DESC LIMIT ?`
+      )
+      .all(limit) as Record<string, unknown>[];
+    return rows.map((r) => this.hydrateRun(r));
+  }
+
+  listRunLabels() {
+    return this.db
+      .prepare(
+        `SELECT id, project_id AS projectId, session_id AS sessionId, session_kind AS sessionKind,
+                provider, title, created_at AS createdAt
+         FROM runs
+         WHERE session_id IS NULL OR session_id NOT IN (SELECT id FROM solo_sessions WHERE internal_subrun=1)
+         ORDER BY updated_at DESC`
+      )
+      .all() as Pick<RunRecord, 'id' | 'projectId' | 'sessionId' | 'sessionKind' | 'provider' | 'title' | 'createdAt'>[];
+  }
+
+  totalChanges(): number {
+    const row = this.db.prepare('SELECT total_changes() AS n').get() as { n: number };
+    return Number(row.n);
+  }
+
+  changeStamp(): string {
+    const total = this.totalChanges();
+    const dv = this.db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined;
+    return `${total}:${dv?.data_version ?? 0}`;
   }
 
   /** All runs the Runs view would show, ignoring the listRuns window. */
@@ -2169,7 +2280,7 @@ export class RodeoDb {
   }
 
   getRun(id: string): RunRecord | undefined {
-    const r = this.db.prepare('SELECT * FROM runs WHERE id = ? OR session_id = ?').get(id, id) as
+    const r = this.db.prepare(`SELECT *, ${ticketForRun} FROM runs WHERE id = ? OR session_id = ?`).get(id, id) as
       Record<string, unknown> | undefined;
     return r ? this.hydrateRun(r) : undefined;
   }
@@ -2180,9 +2291,9 @@ export class RodeoDb {
         `INSERT INTO runs (
           id, project_id, goal_id, routine_id, session_id, session_kind, provider,
           origin, origin_label, title, instruction, status, repo_path, worktree_path,
-          branch_name, diff_stat, outcome_summary, measured_value, cost_usd, pr_url,
+          branch_name, diff_stat, outcome_summary, measured_value, pr_url,
           external_event_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           project_id = excluded.project_id,
           goal_id = COALESCE(excluded.goal_id, runs.goal_id),
@@ -2194,7 +2305,6 @@ export class RodeoDb {
           diff_stat = excluded.diff_stat,
           outcome_summary = excluded.outcome_summary,
           measured_value = COALESCE(excluded.measured_value, runs.measured_value),
-          cost_usd = COALESCE(excluded.cost_usd, runs.cost_usd),
           pr_url = COALESCE(excluded.pr_url, runs.pr_url),
           updated_at = excluded.updated_at`
       )
@@ -2217,7 +2327,6 @@ export class RodeoDb {
         run.diffStat,
         run.outcomeSummary,
         run.measuredValue ?? null,
-        run.costUsd ?? null,
         run.prUrl ?? null,
         run.externalEventId ?? null,
         run.createdAt,
@@ -2253,6 +2362,14 @@ export class RodeoDb {
 
   // ---- INBOX ----
   private hydrateInbox(r: Record<string, unknown>): InboxItem {
+    let meta: Partial<Pick<InboxItem, 'choices' | 'gatePartId' | 'gateKind' | 'gateRevision'>> = {};
+    if (r.meta_json) {
+      try {
+        meta = JSON.parse(String(r.meta_json));
+      } catch {
+        // Ignore malformed legacy metadata
+      }
+    }
     return {
       id: String(r.id),
       projectId: String(r.project_id),
@@ -2267,6 +2384,10 @@ export class RodeoDb {
       primaryAction: r.primary_action as InboxItem['primaryAction'],
       primaryLabel: String(r.primary_label),
       measuredValue: r.measured_value ? String(r.measured_value) : undefined,
+      ...(meta.choices?.length ? { choices: meta.choices } : {}),
+      ...(meta.gatePartId ? { gatePartId: meta.gatePartId } : {}),
+      ...(meta.gateKind ? { gateKind: meta.gateKind } : {}),
+      ...(meta.gateRevision !== undefined ? { gateRevision: meta.gateRevision } : {}),
       repoPath: r.repo_path ? String(r.repo_path) : undefined,
       status: r.status as InboxItem['status'],
       createdAt: String(r.created_at),
@@ -2274,23 +2395,58 @@ export class RodeoDb {
     };
   }
 
+  // Preserve the original delivery even if the owner follows up in the same session.
+  deliverBriefing(run: RunRecord, body: string) {
+    if (run.origin !== 'routine_cron' || !run.routineId || !run.sessionId ||
+        !['ready', 'completed'].includes(run.status) || !body.trim()) return;
+    this.db.prepare(`INSERT INTO inbox_entries
+      (type, id, run_id, project_id, routine_id, session_id, title, summary, body, created_at, status)
+      VALUES ('briefing', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unread') ON CONFLICT(type, id) DO NOTHING`)
+      .run(run.id, run.id, run.projectId, run.routineId, run.sessionId, run.title,
+        run.outcomeSummary || '', body.trim(), run.updatedAt);
+  }
+
+  listBriefings(limit = 150): Briefing[] {
+    return this.db.prepare(`SELECT id, project_id AS projectId, routine_id AS routineId, session_id AS sessionId,
+      title, summary AS preview, created_at AS createdAt, status
+      FROM inbox_entries WHERE type = 'briefing' ORDER BY created_at DESC, id DESC LIMIT ?`).all(limit) as unknown as Briefing[];
+  }
+
+  briefingBody(id: string) {
+    return this.db.prepare("SELECT body FROM inbox_entries WHERE type = 'briefing' AND id = ?").get(id) as
+      { body: string } | undefined;
+  }
+
+  setBriefingStatus(id: string, status: Briefing['status'] | 'restore') {
+    // An open reader on another device must never undo an archive.
+    if (status === 'read') {
+      return this.db.prepare(`UPDATE inbox_entries
+        SET status = CASE WHEN status = 'unread' THEN 'read' ELSE status END
+        WHERE type = 'briefing' AND id = ?`).run(id).changes;
+    }
+    return this.db.prepare("UPDATE inbox_entries SET status = ? WHERE type = 'briefing' AND id = ?")
+      .run(status === 'restore' ? 'read' : status, id).changes;
+  }
+
   listOpenInbox(): InboxItem[] {
     const rows = this.db
-      .prepare("SELECT * FROM inbox_items WHERE status = 'open' ORDER BY created_at DESC")
+      .prepare("SELECT * FROM inbox_entries WHERE type = 'action' AND status = 'open' ORDER BY created_at DESC")
       .all() as Record<string, unknown>[];
     return rows.map((r) => this.hydrateInbox(r));
   }
 
   getInboxItem(id: string): InboxItem | undefined {
-    const r = this.db.prepare('SELECT * FROM inbox_items WHERE id = ?').get(id) as
+    const r = this.db.prepare("SELECT * FROM inbox_entries WHERE type = 'action' AND id = ?").get(id) as
       Record<string, unknown> | undefined;
     return r ? this.hydrateInbox(r) : undefined;
   }
 
+  onInboxItem?: () => void;
+
   createInboxItem(item: Omit<InboxItem, 'id' | 'status' | 'createdAt'> & { id?: string }): InboxItem {
     if (item.runId) {
       this.db
-        .prepare("UPDATE inbox_items SET status = 'dismissed' WHERE run_id = ? AND status = 'open'")
+        .prepare("UPDATE inbox_entries SET status = 'dismissed' WHERE run_id = ? AND status = 'open'")
         .run(item.runId);
     }
     const full: InboxItem = {
@@ -2299,13 +2455,23 @@ export class RodeoDb {
       status: 'open',
       createdAt: new Date().toISOString(),
     };
+    const hasMeta =
+      !!full.choices?.length || !!full.gatePartId || !!full.gateKind || full.gateRevision !== undefined;
+    const metaJson = hasMeta
+      ? JSON.stringify({
+          ...(full.choices?.length ? { choices: full.choices } : {}),
+          ...(full.gatePartId ? { gatePartId: full.gatePartId } : {}),
+          ...(full.gateKind ? { gateKind: full.gateKind } : {}),
+          ...(full.gateRevision !== undefined ? { gateRevision: full.gateRevision } : {}),
+        })
+      : null;
     this.db
       .prepare(
-        `INSERT INTO inbox_items (
-          id, project_id, goal_id, routine_id, run_id, session_id, kind,
+        `INSERT INTO inbox_entries (
+          type, id, project_id, goal_id, routine_id, run_id, session_id, kind,
           category_label, title, summary, primary_action, primary_label,
-          measured_value, repo_path, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          measured_value, repo_path, status, created_at, meta_json
+        ) VALUES ('action', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         full.id,
@@ -2323,115 +2489,19 @@ export class RodeoDb {
         full.measuredValue ?? null,
         full.repoPath ?? null,
         full.status,
-        full.createdAt
+        full.createdAt,
+        metaJson
       );
+    this.onInboxItem?.();
     return full;
   }
 
-  resolveInboxItem(id: string, status: 'resolved' | 'dismissed' = 'resolved') {
-    this.db
-      .prepare('UPDATE inbox_items SET status = ?, resolved_at = ? WHERE id = ?')
+  resolveInboxItem(id: string, status: 'resolved' | 'dismissed' = 'resolved'): boolean {
+    const res = this.db
+      .prepare(
+        "UPDATE inbox_entries SET status = ?, resolved_at = ? WHERE type = 'action' AND id = ? AND status = 'open'"
+      )
       .run(status, new Date().toISOString(), id);
-  }
-
-  // ---- SAVED CHECKS ----
-  listSavedChecks(): SavedCheckSeries[] {
-    const seriesRows = this.db
-      .prepare('SELECT * FROM saved_check_series ORDER BY created_at ASC')
-      .all() as Record<string, unknown>[];
-    return seriesRows.map((s) => {
-      const id = String(s.id);
-      const entryRows = this.db
-        .prepare('SELECT * FROM saved_check_entries WHERE series_id = ? ORDER BY created_at DESC LIMIT 15')
-        .all(id) as Record<string, unknown>[];
-      const entries: SavedCheckEntry[] = entryRows.map((e) => ({
-        id: String(e.id),
-        seriesId: id,
-        report: e.report_json ? JSON.parse(String(e.report_json)) : undefined,
-        runId: e.run_id ? String(e.run_id) : undefined,
-        summary: String(e.summary),
-        measuredValue: e.measured_value ? String(e.measured_value) : undefined,
-        status: (e.status as SavedCheckEntry['status']) || 'ok',
-        rawOutput: e.raw_output ? String(e.raw_output) : undefined,
-        createdAt: String(e.created_at),
-      }));
-      return {
-        id,
-        projectId: String(s.project_id),
-        routineId: s.routine_id ? String(s.routine_id) : undefined,
-        title: String(s.title),
-        command: s.command ? String(s.command) : undefined,
-        targetRepo: s.target_repo ? String(s.target_repo) : undefined,
-        reportView: (s.report_view as SavedCheckSeries['reportView']) ?? undefined,
-        reportPeriod:
-          s.report_period === 'last7Days' || s.report_period === 'previousWeek' ? s.report_period : undefined,
-        reportSources: s.report_sources ? JSON.parse(String(s.report_sources)) : undefined,
-        trendSummary: String(s.trend_summary || ''),
-        lastRunAt: s.last_run_at ? String(s.last_run_at) : undefined,
-        entries,
-      };
-    });
-  }
-
-  deleteSavedCheck(id: string) {
-    const series = this.listSavedChecks().find((s) => s.id === id);
-    if (series) this.versions.archive({ kind: 'check', id }, series);
-    this.db.prepare('DELETE FROM saved_check_series WHERE id = ?').run(id);
-  }
-
-  upsertSavedCheckSeries(s: Omit<SavedCheckSeries, 'entries'> & { entries?: SavedCheckEntry[] }) {
-    this.db
-      .prepare(
-        `INSERT INTO saved_check_series (
-          id, project_id, routine_id, title, command, trend_summary, last_run_at, created_at, report_sources, target_repo, report_period, report_view
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          title = excluded.title,
-          command = excluded.command,
-          routine_id = excluded.routine_id,
-          report_sources = excluded.report_sources,
-          report_period = excluded.report_period,
-          report_view = excluded.report_view,
-          target_repo = excluded.target_repo,
-          trend_summary = excluded.trend_summary,
-          last_run_at = COALESCE(excluded.last_run_at, saved_check_series.last_run_at)`
-      )
-      .run(
-        s.id,
-        s.projectId,
-        s.routineId ?? null,
-        s.title,
-        s.command ?? null,
-        s.trendSummary,
-        s.lastRunAt ?? null,
-        new Date().toISOString(),
-        s.reportSources ? JSON.stringify(s.reportSources) : null,
-        s.targetRepo ?? null,
-        s.reportPeriod ?? null,
-        s.reportView ?? null
-      );
-  }
-
-  appendSavedCheckEntry(entry: SavedCheckEntry) {
-    this.db
-      .prepare(
-        `INSERT OR REPLACE INTO saved_check_entries (
-          id, series_id, run_id, summary, measured_value, status, raw_output, created_at, report_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        entry.id,
-        entry.seriesId,
-        entry.runId ?? null,
-        entry.summary,
-        entry.measuredValue ?? null,
-        entry.status,
-        entry.rawOutput ?? null,
-        entry.createdAt,
-        entry.report ? JSON.stringify(entry.report) : null
-      );
-    this.db
-      .prepare('UPDATE saved_check_series SET last_run_at = ?, trend_summary = ? WHERE id = ?')
-      .run(entry.createdAt, entry.summary.slice(0, 120), entry.seriesId);
+    return Number(res.changes) > 0;
   }
 }

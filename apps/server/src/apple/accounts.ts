@@ -1,3 +1,5 @@
+import { meshSockets } from '../runtime/access.js';
+import { RunnerError } from '../containerRunner.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -5,7 +7,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { VmAccount, VmAccountAction } from '@rodeo/protocol';
-import { appleProviderConfigured } from './gateway.js';
+import { isolatedProviderConfigured } from './gateway.js';
 import { acquire, newVolume, profile, profileBusy, saveProfile, type Account } from './profiles.js';
 import { launch, manageVolume } from './launch.js';
 import { pairedRun } from './environment.js';
@@ -35,7 +37,7 @@ export async function verifyAccount(provider: Account, volume: string, signal: A
     await writeFile(join(repo, 'check.txt'), marker);
     await exec('/usr/bin/git', ['-C', repo, 'add', 'check.txt']);
     const prompt =
-      'Call the workspace shell tool exactly once to run cat check.txt in the project VM. Return just the contents of that file. No other tools.';
+      'Call the workspace shell tool exactly once to run cat check.txt in the project container. Return just the contents of that file. No other tools.';
     const args = provider === 'claude' ? ['-p', '--output-format', 'text', prompt] : ['-p', prompt];
     // The Antigravity CLI default can draw from a different weekly quota.
     if (provider === 'agy' && model) args.unshift('--model', model);
@@ -105,7 +107,7 @@ export function accountManager(
   const messages = new Map<Account, string>();
   function read(provider: Account): VmAccount {
     const saved = profile(provider);
-    const ready = appleProviderConfigured(provider);
+    const ready = isolatedProviderConfigured(provider);
     return {
       mode: saved?.volume ? 'profile' : ready ? 'server' : 'off',
       ready,
@@ -122,12 +124,12 @@ export function accountManager(
     const saved = profile(provider);
     let volume = saved?.volume;
     let signedIn = false;
-    let error = 'Apple Container could not start. Check the service and run npx rdo.run setup:apple.';
+    let error = 'The isolated runner could not start. Check the service and agent image.';
     try {
       if (action === 'disconnect') {
         if (!volume) return;
         saveProfile(provider, { volume, ready: false });
-        error = 'Disconnect failed. The profile is disabled. Retry when Apple Container is running.';
+        error = 'Disconnect failed. The profile is disabled. Retry when the container service is running.';
         await ops.native(provider, volume, 'logout', signal, () => {});
         await ops.manageVolume(provider, volume, 'delete');
         saveProfile(provider, { ready: false });
@@ -170,6 +172,7 @@ export function accountManager(
     } catch (cause) {
       if (operation.controller.signal.aborted) error = 'Cancelled.';
       else if (limit.aborted) error = 'Connection timed out. Try again.';
+      else if (cause instanceof RunnerError) error = cause.message;
       else if (volume && cause instanceof QuotaExhausted) {
         saveProfile(provider, { volume, ready: false, issue: 'quota' });
         return;
@@ -219,17 +222,14 @@ export function accountManager(
   return { read, start, busy: () => active.size > 0 };
 }
 
-// The rest of the local dashboard supports CORS. Account operations require
-// a same-origin local UI (including the Vite proxy), never a form submission.
-function local(req: FastifyRequest) {
+// Require a dashboard JSON request even after protectHost authenticates the connection.
+function dashboardRequest(req: FastifyRequest) {
   const { origin, host } = req.headers;
-  if (!host || !/^((localhost|127\.0\.0\.1)(:\d+)?)$/.test(host)) return false;
-  return (
-    !!origin &&
-    (origin === 'http://' + host || /^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(origin)) &&
-    req.headers['x-rodeo-account'] === '1' &&
-    req.headers['content-type'] === 'application/json'
-  );
+  if (!origin || !host || req.headers['x-rodeo-account'] !== '1' ||
+      req.headers['content-type'] !== 'application/json') return false;
+  if (meshSockets.has(req.raw.socket)) return origin === 'https://' + host;
+  return /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) &&
+    (origin === 'http://' + host || /^http:\/\/(localhost|127\.0\.0\.1):5173$/.test(origin));
 }
 
 export function registerAccounts(app: FastifyInstance, manager: ReturnType<typeof accountManager>) {
@@ -239,8 +239,8 @@ export function registerAccounts(app: FastifyInstance, manager: ReturnType<typeo
   });
   app.post('/api/system/vm-accounts', async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
-    if (!local(req))
-      return reply.code(403).send({ message: 'Use the local Rodeo dashboard to manage accounts.' });
+    if (!dashboardRequest(req))
+      return reply.code(403).send({ message: 'Use the Rodeo dashboard to manage accounts.' });
     const { provider, action } = (req.body ?? {}) as { provider: Account; action: VmAccountAction };
     if (
       !['claude', 'agy'].includes(provider) ||

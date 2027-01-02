@@ -1,4 +1,4 @@
-import type { SoloSession, SwarmMessage } from '@rodeo/protocol';
+import { isReplyPlaceholder, type SoloSession, type SwarmMessage } from '@rodeo/protocol';
 
 // A Rodeo turn stores the streamed answer in one row. Native history may split
 // the same text across several updates, interleaved with tool results.
@@ -19,12 +19,22 @@ export function sessionMessages(indexed: SwarmMessage[], solo: SoloSession, runn
     if (Date.parse(tail.createdAt) >= stamp && !running) return indexed;
     return [...indexed, ...local.slice(start)];
   }
+  // A queued turn can start inside the timestamp tolerance of its predecessor.
+  // Keep its streaming rows until the native log catches up to the new prompt.
+  if (running && Date.parse(nativeUser.createdAt) < stamp && !nativeUser.text.trim().startsWith(user.text.trim())) {
+    const prior = local.slice(0, start).findLast(m => m.provider === 'user');
+    if (prior && nativeUser.text.trim().startsWith(prior.text.trim())) return [...indexed, ...local.slice(start)];
+  }
   if (!answer || answer.provider !== solo.provider || !answer.text.trim()) return indexed;
   // A later turn may have been sent directly in the CLI.
   if (Date.parse(nativeUser.createdAt) > stamp + 1500 && !nativeUser.text.trim().startsWith(user.text.trim()))
     return indexed;
+  if (isReplyPlaceholder(answer, running ? solo.worktreeSetup : undefined)) {
+    // Keep the reply ID for the first streamed delta while the native log
+    // contains only the prompt. Native output takes over as soon as it exists.
+    return running && tail === nativeUser ? [...indexed, answer] : indexed;
+  }
   let remaining = answer.text.trim();
-  if (remaining === '…' || remaining === 'Running tools…') return indexed;
   for (const m of indexed.slice(nativeStart + 1)) {
     if (m.roleKind !== 'assistant') continue;
     const text = m.text.trim();

@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { BookOpen, Columns2 } from 'lucide-react';
 import { Button } from './ui/button';
 
@@ -11,7 +12,7 @@ export function ReadingToggle({
   return (
     <Button size="sm" variant="outline" onClick={() => onChange(!reading)}>
       {reading ? <Columns2 /> : <BookOpen />}
-      {reading ? 'Split view' : 'Reading view'}
+      {reading ? uiText('Split view') : uiText('Reading view')}
     </Button>
   );
 }

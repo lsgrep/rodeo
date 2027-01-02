@@ -20,5 +20,11 @@ export function sessionPaths() {
   if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077)) {
     throw new Error('Expected a private socket directory owned by the current user at ' + dir);
   }
-  return { lock: join(data, 'session-host.lock'), mesh: join(dir, 'mesh'), api: join(dir, 'api'), control: join(dir, 'control') };
+  return {
+    lock: join(data, 'session-host.lock'),
+    mesh: join(dir, 'mesh'),
+    e2e: join(dir, 'e2e'),
+    api: join(dir, 'api'),
+    control: join(dir, 'control'),
+  };
 }

@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { useLayoutEffect } from 'react';
 import {
   Background,
@@ -83,20 +84,20 @@ export function TopologyFlow<N extends Node, E extends Edge>({
     >
       <Background gap={22} size={1} color="var(--topology-dot)" />
       <div className="topology-zoom nopan">
-        <button type="button" aria-label="Zoom out" onClick={() => void flow.zoomOut()}>
+        <button type="button" aria-label={uiText('Zoom out')} onClick={() => void flow.zoomOut()}>
           <Minus size={14} />
         </button>
-        <button type="button" aria-label="Reset zoom" title="Reset zoom" onClick={frame}>
+        <button type="button" aria-label={uiText('Reset zoom')} title={uiText('Reset zoom')} onClick={frame}>
           {percent}%
         </button>
-        <button type="button" aria-label="Zoom in" onClick={() => void flow.zoomIn()}>
+        <button type="button" aria-label={uiText('Zoom in')} onClick={() => void flow.zoomIn()}>
           <Plus size={14} />
         </button>
         {allowOverview && (
           <button
             type="button"
-            aria-label="Fit full map"
-            title="Fit full map"
+            aria-label={uiText('Fit full map')}
+            title={uiText('Fit full map')}
             onClick={() => void flow.fitView({ padding: 0.1, maxZoom: 1, duration: 200 })}
           >
             <Maximize size={13} />

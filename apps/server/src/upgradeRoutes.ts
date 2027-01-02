@@ -53,22 +53,30 @@ function restore(current: Config, target: Config, scope?: DefinitionRef) {
   if (prior) next.set(key, prior);
   else next.delete(key);
   if (scope.kind === 'routine') {
-    // Keep the linked check command and default goal cycle consistent on selective restore.
+    // Keep the default goal cycle consistent on selective restore.
     for (const [otherKey, item] of next) {
       const previous = target.get(otherKey);
-      if (
-        item.kind === 'check' &&
-        item.values.routineId === scope.id &&
-        previous?.values.routineId === scope.id
-      ) {
-        item.values.command = previous.values.command;
-      }
       if (item.kind === 'goal') {
         if (item.values.routineId === scope.id && previous?.values.routineId !== scope.id)
           delete item.values.routineId;
         if (!item.values.routineId && previous?.values.routineId === scope.id)
           item.values.routineId = scope.id;
       }
+    }
+  }
+  if (scope.kind === 'goal') {
+    for (const [otherKey, item] of next) {
+      const previous = target.get(otherKey);
+      if (item.kind === 'routine') {
+        if (!prior && item.values.goalId === scope.id) delete item.values.goalId;
+        if (prior && !item.values.goalId && previous?.values.goalId === scope.id)
+          item.values.goalId = scope.id;
+      }
+    }
+    const restoredGoal = next.get(key);
+    if (restoredGoal?.values.routineId) {
+      const linked = next.get('routine:' + restoredGoal.values.routineId);
+      if (!linked || linked.values.goalId !== scope.id) delete restoredGoal.values.routineId;
     }
   }
   return next;
@@ -120,15 +128,13 @@ function writeConfig(
       if (kind === 'routine') db.deleteRoutine(id);
       if (kind === 'goal') db.deleteGoal(id);
       if (kind === 'project') {
-        db.versions.archive(change, db.getProject(id)!);
-        db.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+        db.deleteProject(db.getProject(id)!);
       }
       if (kind === 'rule') {
         const rule = db.getRule(id)!;
         db.versions.archive(change, rule);
         db.upsertRule({ ...rule, status: 'dismissed' });
       }
-      if (kind === 'check') db.deleteSavedCheck(id);
       continue;
     }
     const changed = (...names: string[]) => change.fields.some((f) => names.includes(f.name));
@@ -150,14 +156,15 @@ function writeConfig(
       }
       case 'goal': {
         const goal = db.versions.merge('goal', entry, db.getGoal(id));
-        if (before.has(keyOf(entry)) && changed('baselineValue', 'targetValue', 'direction'))
+        if (!before.has(keyOf(entry)) || changed('baselineValue', 'targetValue', 'direction'))
           goal.progressPct = goalProgress(goal);
         db.upsertGoal({ ...goal, updatedAt: now });
         break;
       }
       case 'routine': {
         const rt = db.versions.merge('routine', entry, db.getRoutine(id));
-        if (changed('triggerKind', 'targetRepo', 'checkCommand')) rt.dedupeCursor = undefined;
+        if (changed('triggerKind', 'targetRepo', 'shape', 'checkCommand', 'reportSources', 'reportPeriod', 'onFail'))
+          rt.dedupeCursor = undefined;
         if (changed('triggerKind', 'cronExpr', 'enabled')) rt.lastScheduledSlot = undefined;
         if (changed('enabled', 'triggerKind', 'cronExpr'))
           rt.lastStatus = rt.enabled || rt.triggerKind === 'manual' ? 'Ready' : 'Paused';
@@ -169,16 +176,6 @@ function writeConfig(
         db.upsertRule({ ...rule, status: 'proposed', syncedAt: undefined });
         break;
       }
-      case 'check': {
-        db.upsertSavedCheckSeries(
-          db.versions.merge(
-            'check',
-            entry,
-            db.listSavedChecks().find((s) => s.id === id)
-          )
-        );
-        break;
-      }
     }
   }
 }
@@ -188,7 +185,8 @@ export function registerUpgradeRoutes(
   db: RodeoDb,
   broadcast: (message: ServerWsMessage) => void,
   planner: Planner = planUpgrade,
-  resolveScope?: (input: string) => Promise<unknown>
+  resolveScope?: (input: string) => Promise<unknown>,
+  goalsEnabled = true
 ) {
   const history = db.versions;
   const drafts = new Map<string, {
@@ -200,10 +198,18 @@ export function registerUpgradeRoutes(
   app.get('/api/upgrades', async () => ({ versions: history.history() }));
   async function prepare(input: z.infer<typeof request>, publish?: Publish) {
     const { baseVersion, scope, mentions, prompt, restoreVersion } = input;
+    if (!goalsEnabled && (scope?.kind === 'goal' || mentions?.some((m) => m.kind === 'goal'))) {
+      fail('Goals are not enabled on this host.', 404);
+    }
     if (baseVersion !== history.current())
       fail('Configuration changed. Refresh and preview again.', 409);
     publish?.({ kind: 'step', title: 'Loaded system configuration v' + baseVersion });
     const current = history.at(baseVersion);
+    if (!goalsEnabled) {
+      for (const [k, item] of current) {
+        if (item.kind === 'goal') current.delete(k);
+      }
+    }
     const registrations = new Map<string, string>();
     let next: Config;
     let summary: string;
@@ -251,6 +257,8 @@ export function registerUpgradeRoutes(
         reasons = match.reasons;
         for (const folder of match.registerFolders) {
           const project = await resolveProjectRegistration(planningConfig, folder, prompt!);
+          project.id = db.availableProjectId(project.id);
+          if (planningConfig.has(keyOf(project))) fail('This project is already registered.', 409);
           planningConfig.set(keyOf(project), project);
           registrations.set(project.id, String(project.values.primaryRepo));
           match.refs.push({ kind: 'project', id: project.id });
@@ -361,20 +369,20 @@ export function registerUpgradeRoutes(
       for (const item of next.values()) {
         const old = current.get(keyOf(item))?.values;
         if (!old) continue;
-        if (item.kind === 'routine' && old.goalId && old.goalId !== item.values.goalId) {
-          const goal = next.get('goal:' + old.goalId);
-          if (goal?.values.routineId === item.id) delete goal.values.routineId;
+        if (
+          item.kind === 'goal' &&
+          item.values.routineId &&
+          !next.has('routine:' + item.values.routineId)
+        ) {
+          delete item.values.routineId;
         }
-        if (item.kind === 'check' && item.values.routineId) {
-          const key = 'routine:' + item.values.routineId;
-          const rt = next.get(key);
-          if (rt?.values.shape === 'saved_check' && rt.values.projectId === item.values.projectId) {
-            const commandChanged = rt.values.checkCommand !== current.get(key)?.values.checkCommand;
-            if (old.command !== item.values.command) {
-              if (commandChanged && item.values.command !== rt.values.checkCommand)
-                fail('The saved check and routine specify different commands.', 422);
-              rt.values.checkCommand = item.values.command;
-            } else if (commandChanged) item.values.command = rt.values.checkCommand;
+        if (item.kind === 'routine') {
+          if (item.values.goalId && !next.has('goal:' + item.values.goalId)) {
+            delete item.values.goalId;
+          }
+          if (old.goalId && old.goalId !== item.values.goalId) {
+            const goal = next.get('goal:' + old.goalId);
+            if (goal?.values.routineId === item.id) delete goal.values.routineId;
           }
         }
       }
@@ -383,10 +391,13 @@ export function registerUpgradeRoutes(
       fail('Configuration changed during planning. Preview again.', 409);
     publish?.({
       kind: 'step',
-      title: 'Checking links between projects, goals, routines and saved checks',
+      title: 'Checking links between projects, goals and routines',
     });
     checkLinks(current, next);
     const changes = differences(current, next);
+    if (!goalsEnabled && changes.some((c) => c.kind === 'goal')) {
+      fail('Goals are not enabled on this host.', 404);
+    }
     if (!changes.length) fail('No configuration changes found.', 422);
     const projects = contexts.map((context) => {
       const targets = changes
@@ -425,7 +436,7 @@ export function registerUpgradeRoutes(
     const notices: string[] = [];
     for (const change of changes) {
       const item = next.get(keyOf(change));
-      if (item?.kind !== 'check' || !item.values.reportSources) continue;
+      if (item?.values.shape !== 'metrics') continue;
       const id = String(item.values.projectId);
       const project = next.get('project:' + id)!;
       const config = reportSettings(id, {
@@ -445,7 +456,8 @@ export function registerUpgradeRoutes(
         [
           labelOf(item),
           id,
-          'On demand · ' + period,
+          item.values.triggerKind === 'schedule' ? item.values.cronExpr : 'By hand',
+          period,
           ...available,
           ...(missing.length ? ['Set up ' + missing.join(', ') + ' in reporting.json'] : []),
         ].join(' · ')

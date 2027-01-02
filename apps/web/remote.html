@@ -2,12 +2,26 @@
 <html lang="en" class="dark">
   <head>
     <meta charset="UTF-8" />
+    <meta name="referrer" content="no-referrer" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <script async src="/remote-start.js"></script>
+    <style>
+      #remote-start { position: fixed; inset: 0; display: grid; place-content: center; gap: 12px;
+        text-align: center; font: 14px var(--font-sans, system-ui); color: var(--text-secondary, CanvasText);
+        background: var(--bg-base, Canvas); }
+      #remote-start a { color: var(--accent-bright, LinkText); }
+    </style>
     <title>Rodeo · Remote</title>
     <link rel="icon" href="/rodeo.svg" type="image/svg+xml" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div id="remote-start">
+        <span role="status">Opening workspace…</span>
+        <a href="">Reload workspace</a>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

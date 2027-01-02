@@ -11,6 +11,49 @@ export type MeshStatus = {
   error?: string;
 };
 
+export type TrustedDeviceInfo = {
+  deviceId: string;
+  publicKey: string;
+  role: 'admin' | 'browser' | 'peer';
+  name?: string;
+  addedAt: string;
+  expiresAt?: string;
+  expired: boolean;
+};
+
+export type ActiveBrowserSessionInfo = {
+  sessionId: string;
+  browserDeviceId: string;
+  browserName: string;
+  mode: 'allow_once' | 'remember_30d';
+  approvedByDeviceId?: string;
+  createdAt: string;
+  expiresAt: string;
+};
+
+export type TrustedDevicesList = {
+  enforced: boolean;
+  devices: TrustedDeviceInfo[];
+  activeSessions?: ActiveBrowserSessionInfo[];
+};
+
+export type PairingSession = {
+  sessionId: string;
+  state: 'waiting' | 'pending_confirm' | 'completed' | 'cancelled' | 'expired';
+  macId: string;
+  macName: string;
+  macPublicKey: string;
+  expiresAt: string;
+  uri?: string;
+  claim?: {
+    deviceId: string;
+    publicKey: string;
+    deviceName: string;
+    claimedAt: string;
+    confirmCode: string;
+  };
+};
+
 export type CloudStatus =
   | { signedIn: false; loginError?: string }
   | {
@@ -70,10 +113,49 @@ export class LocalRodeo {
     await this.request('POST', '/api/cloud/disconnect');
   }
 
-  private async request<T>(method: 'GET' | 'POST', path: string): Promise<T> {
-    const res = await this.send(this.baseUrl + path, { method });
+  devices(): Promise<TrustedDevicesList> {
+    return this.request('GET', '/api/cloud/devices');
+  }
+
+  setDevicesEnforced(enforced: boolean): Promise<TrustedDevicesList> {
+    return this.request('POST', '/api/cloud/devices/enforce', { enforced });
+  }
+
+  revokeDevice(deviceId: string): Promise<TrustedDevicesList & { removed: boolean }> {
+    return this.request('DELETE', '/api/cloud/devices/' + encodeURIComponent(deviceId));
+  }
+
+  resetDevices(): Promise<TrustedDevicesList> {
+    return this.request('POST', '/api/cloud/devices/reset');
+  }
+
+  startPairing(): Promise<PairingSession> {
+    return this.request('POST', '/api/cloud/pair/start');
+  }
+
+  pairingStatus(sessionId: string): Promise<PairingSession> {
+    return this.request('GET', '/api/cloud/pair/' + encodeURIComponent(sessionId) + '/status');
+  }
+
+  confirmPairing(sessionId: string): Promise<PairingSession> {
+    return this.request('POST', '/api/cloud/pair/' + encodeURIComponent(sessionId) + '/confirm');
+  }
+
+  cancelPairing(sessionId: string): Promise<PairingSession> {
+    return this.request('POST', '/api/cloud/pair/' + encodeURIComponent(sessionId) + '/cancel');
+  }
+
+  private async request<T>(method: 'GET' | 'POST' | 'DELETE', path: string, payload?: unknown): Promise<T> {
+    const init: RequestInit = payload === undefined
+      ? { method }
+      : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) };
+    const res = await this.send(this.baseUrl + path, init);
     // The session host keeps running old code until it restarts.
-    if (res.status === 404) throw Error('The running Rodeo is older than this CLI. Restart Rodeo, then try again.');
+    if (res.status === 404) {
+      const body = await res.json().catch(() => ({})) as { error?: string };
+      if (body.error) throw Error(body.error);
+      throw Error('The running Rodeo is older than this CLI. Restart Rodeo, then try again.');
+    }
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw Error((body as { error?: string }).error ?? `Rodeo answered ${res.status} for ${path}`);
     return body as T;

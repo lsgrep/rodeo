@@ -7,7 +7,6 @@ type Navigation = {
   project: string;
   goalId?: string;
   openGoal(id?: string): void;
-  openProblem(id?: string): void;
 };
 
 type RunControls = {
@@ -16,10 +15,8 @@ type RunControls = {
 };
 
 export interface GoalViews {
-  Tree: ComponentType<Navigation & { selected?: string; resultAction?: string }>;
+  Tree: ComponentType<Navigation>;
   Page: ComponentType<Navigation & {
-    view: 'goals' | 'problems' | 'results';
-    problemId?: string;
     engineRun?: string;
     runView: RunView;
     goalSection?: string;

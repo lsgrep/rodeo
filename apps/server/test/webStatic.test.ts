@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 import { registerWebStaticRoutes } from '../src/webStatic.js';
@@ -24,6 +25,7 @@ test('production static server serves index.html for /, /arena, and legacy /dash
   for (const route of ['/', '/arena', '/arena/', '/dashboard', '/dashboard/']) {
     const res = await app.inject({ method: 'GET', url: route });
     assert.equal(res.statusCode, 200, `expected 200 for ${route}`);
+    assert.equal(res.headers['cache-control'], 'no-cache', `expected no-cache for ${route}`);
     assert.match(res.body, /Rodeo SPA/);
   }
 
@@ -40,4 +42,36 @@ test('production static server serves index.html for /, /arena, and legacy /dash
 
   const missingPage = await app.inject({ method: 'GET', url: '/unknown-page' });
   assert.equal(missingPage.statusCode, 404);
+});
+
+test('built assets negotiate compression and only versioned bundles are immutable', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rodeo-web-dist-'));
+  const url = '/assets/main-AVx3_7-2.js';
+  const script = Buffer.from('console.log("workspace")');
+  fs.mkdirSync(path.join(root, 'assets'));
+  fs.writeFileSync(root + url, script);
+  fs.writeFileSync(root + url + '.br', brotliCompressSync(script));
+  fs.writeFileSync(root + url + '.gz', gzipSync(script));
+  fs.writeFileSync(root + '/remote.html', '<title>Remote</title>');
+  const app = Fastify();
+  t.after(async () => {
+    await app.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await registerWebStaticRoutes(app, root);
+  for (const [accept, coding, bytes] of [
+    ['gzip, deflate, br', 'br', brotliCompressSync(script)],
+    ['gzip, br;q=0', 'gzip', gzipSync(script)],
+    ['identity', undefined, script],
+  ] as const) {
+    const res = await app.inject({ url, headers: { 'accept-encoding': accept } });
+    assert.equal(res.headers['content-encoding'], coding);
+    assert.match(String(res.headers['content-type']), /javascript/);
+    assert.equal(res.headers.vary, 'Accept-Encoding');
+    assert.match(String(res.headers['cache-control']), /immutable/);
+    assert.deepEqual(res.rawPayload, bytes);
+  }
+  const page = await app.inject({ url: '/remote.html', headers: { 'accept-encoding': 'gzip, br' } });
+  assert.equal(page.headers['cache-control'], 'no-cache');
+  assert.equal(page.body, '<title>Remote</title>');
 });

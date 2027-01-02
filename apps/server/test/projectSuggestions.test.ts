@@ -80,7 +80,7 @@ test('adding a suggested project moves its past sessions and runs, but not runs 
   const now = new Date().toISOString();
   db.upsertProject({
     id: 'airflow', name: 'airflow', emblem: 'generic', repos: [airflow], primaryRepo: airflow,
-    ciBranches: ['main'], ciStatus: 'Armed', dataSources: [], shipCommands: [], createdAt: now, updatedAt: now,
+    ciStatus: 'Armed', dataSources: [], shipCommands: [], createdAt: now, updatedAt: now,
   });
   const roots = new Map<string, string | null>();
   assert.equal(db.moveSessionsToProject('airflow', d => repoRootFor(d, roots) === airflow), 1);

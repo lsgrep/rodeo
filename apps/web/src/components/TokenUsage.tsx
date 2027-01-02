@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CalendarDays, ChartColumn } from 'lucide-react';
 import { agentNames, type ProviderId, type TokenUsageHistory } from '@rodeo/protocol';
@@ -19,7 +20,7 @@ const dollars = new Intl.NumberFormat(undefined, { style: 'currency', currency: 
 const color = (id: ProviderId) => 'var(--' + id + ')';
 const fmt = (n: number) => n ? n.toLocaleString() : '—';
 const filters = [
-  { value: 'all', label: 'All agents', icon: agents.map(id => <ProviderGlyph key={id} provider={id} size={14} tinted />) },
+  { value: 'all', get label() { return uiText('All agents'); }, icon: agents.map(id => <ProviderGlyph key={id} provider={id} size={14} tinted />) },
   ...agentOptions,
 ] as const;
 
@@ -30,12 +31,12 @@ function formatCost({ cost, all }: Totals) {
 }
 
 function costNote({ cost, all }: Totals) {
-  if (!cost) return 'Pricing is unavailable for this usage.';
-  const note = 'Standard API rates in USD. Actual charges may differ.';
+  if (!cost) return uiText('Pricing is unavailable for this usage.');
+  const note = uiText('Standard API rates in USD. Actual charges may differ.');
   if (cost.pricedTokens === all) return note;
   const share = cost.pricedTokens / all;
   const coverage = share < .001 ? '<0.1%' : share > .999 ? '>99.9%' : percent.format(share);
-  return <>{note} <span>* Rates available for {coverage} of tokens.</span></>;
+  return <>{note} <span>* {uiText('Rates available for %@ of tokens.').replace('%@', coverage)}</span></>;
 }
 
 function AgentAmount({ id, amount }: { id: ProviderId; amount: number }) {
@@ -60,7 +61,7 @@ function AgentShare({ byAgent, agent, select }: {
   const share = (id: ProviderId) => !byAgent[id] ? '—' : fraction(id) < .001 ? '<0.1%' : percent.format(fraction(id));
   return (
     <section className="card usage-share">
-      <h3>Agent share</h3>
+      <h3>{uiText('Agent share')}</h3>
       <div className="usage-ring" aria-hidden="true">
         <svg className="usage-donut" viewBox="0 0 100 100" fill="none" strokeWidth="10">
           <circle cx="50" cy="50" r="44" stroke="var(--border)" />
@@ -75,9 +76,9 @@ function AgentShare({ byAgent, agent, select }: {
         </svg>
         {byAgent.all > 0 && <ProviderGlyph provider={active} size={20} tinted />}
         <strong>{share(active)}</strong>
-        <span>{byAgent.all ? agentNames[active] : 'No reports'}</span>
+        <span>{byAgent.all ? agentNames[active] : uiText('No reports')}</span>
       </div>
-      <div className="usage-legend" role="group" aria-label="Filter daily history by agent">
+      <div className="usage-legend" role="group" aria-label={uiText('Filter daily history by agent')}>
         {agents.map(id => (
           <button key={id} aria-pressed={agent === id}
             onMouseEnter={() => setPreview(id)} onMouseLeave={() => setPreview(undefined)}
@@ -122,7 +123,7 @@ function UsagePlot({ periods, interval, agent, inspect }: Pick<UsageReportData, 
         const amount = row.all;
         const breakdown = visible.map(id => agentNames[id] + ' ' + fmt(row[id]));
         const detail = amount ? fmt(amount) + ' tokens · ' + breakdown.join(' · ')
-          + ' · Estimated cost ' + formatCost(row) : 'No usage reported';
+          + ' · ' + uiText('Estimated cost') + ' ' + formatCost(row) : uiText('No usage reported');
         return (
           <button key={period} className="usage-column" tabIndex={i === 0 ? 0 : -1}
             aria-label={(amount ? action : '') + label + ' · ' + detail}
@@ -155,10 +156,10 @@ function UsagePlot({ periods, interval, agent, inspect }: Pick<UsageReportData, 
                 {amount ? (
                   <>
                     {visible.map(id => <AgentAmount key={id} id={id} amount={row[id]} />)}
-                    {agent === 'all' && <span className="usage-tooltip-total">Total<strong>{fmt(amount)}</strong></span>}
-                    <span>Estimated cost<strong>{formatCost(row)}</strong></span>
+                    {agent === 'all' && <span className="usage-tooltip-total">{uiText('Total')}<strong>{fmt(amount)}</strong></span>}
+                    <span>{uiText('Estimated cost')}<strong>{formatCost(row)}</strong></span>
                   </>
-                ) : 'No usage reported'}
+                ) : uiText('No usage reported')}
               </span>
             )}
           </button>
@@ -218,33 +219,33 @@ export function UsageReport({ history }: { history: TokenUsageHistory }) {
         <div>
           {typeof range === 'object' ? (
             <Button variant="ghost" size="sm" onClick={() => setRange('day' in range ? range.previous : 'all')}>
-              <ArrowLeft size={14} /> {'day' in range ? 'Back to days' : 'All months'}
+              <ArrowLeft size={14} /> {'day' in range ? uiText('Back to days') : uiText('All months')}
             </Button>
           ) : <CalendarDays size={14} />}
           {dateFormat.formatRange(new Date(from), new Date(to))}
         </div>
-        <Segments label="Date range" value={typeof range === 'object' ? '' : range} options={ranges}
+        <Segments label={uiText('Date range')} value={typeof range === 'object' ? '' : range} options={ranges}
           onChange={value => value && setRange(value)} />
       </div>
       <div className="usage-charts">
         <section className="card usage-trend">
           <div className="system-line">
-            <h3>{interval === 'month' ? 'Monthly usage' : interval === 'day' ? 'Daily usage' : 'Hourly usage'}</h3>
-            <Picker<Agent> label="Filter by agent" className="compact-select" value={agent} onChange={setAgent}
+            <h3>{interval === 'month' ? uiText('Monthly usage') : interval === 'day' ? uiText('Daily usage') : uiText('Hourly usage')}</h3>
+            <Picker<Agent> label={uiText('Filter by agent')} className="compact-select" value={agent} onChange={setAgent}
               options={filters} />
           </div>
           {days.length ? (
             <>
               <div className="usage-amount">
-                <span><strong>{fmt(total(sum))}</strong> tokens total</span>
-                <span><strong>{formatCost(sum)}</strong> estimated cost</span>
+                <span><strong>{fmt(total(sum))}</strong> {uiText('tokens total')}</span>
+                <span><strong>{formatCost(sum)}</strong> {uiText('estimated cost')}</span>
               </div>
               <p className="usage-cost-note">{costNote(sum)}</p>
               <UsagePlot key={from + to + agent} periods={periods} interval={interval} agent={agent} inspect={inspect} />
-              <p>{interval === 'month' ? 'Select a month to see daily usage.'
-                : interval === 'day' ? 'Select a day to see hourly usage.' : history.timeZone}</p>
+              <p>{interval === 'month' ? uiText('Select a month to see daily usage.')
+                : interval === 'day' ? uiText('Select a day to see hourly usage.') : history.timeZone}</p>
             </>
-          ) : <p role="status">No token usage reported for this selection.</p>}
+          ) : <p role="status">{uiText('No token usage reported for this selection.')}</p>}
         </section>
         <AgentShare byAgent={byAgent} agent={agent} select={setAgent} />
       </div>
@@ -252,28 +253,28 @@ export function UsageReport({ history }: { history: TokenUsageHistory }) {
         <>
           <div className="system-line system-heading">
             <div>
-              <h3 className="usage-history-title">Daily history · <span>{selected.icon}</span> {selected.label}</h3>
-              <p>Total tokens = input + output. Input already includes cache reads.</p>
+              <h3 className="usage-history-title">{uiText('Daily history ·')} <span>{selected.icon}</span> {selected.label}</h3>
+              <p>{uiText('Total tokens = input + output. Input already includes cache reads.')}</p>
             </div>
             <span>{history.timeZone}</span>
           </div>
           <div className="card usage-table">
-            <table aria-label="Daily token usage">
+            <table aria-label={uiText('Daily token usage')}>
               <thead>
                 <tr>
-                  <th scope="col">Date</th>
-                  <th scope="col">Estimated cost</th>
-                  <th scope="col">Input</th>
-                  <th scope="col">Cached input</th>
-                  <th scope="col">Uncached input</th>
-                  <th scope="col">Cached %</th>
-                  <th scope="col">Output</th>
-                  <th scope="col">Total tokens</th>
+                  <th scope="col">{uiText('Date')}</th>
+                  <th scope="col">{uiText('Estimated cost')}</th>
+                  <th scope="col">{uiText('Input')}</th>
+                  <th scope="col">{uiText('Cached input')}</th>
+                  <th scope="col">{uiText('Uncached input')}</th>
+                  <th scope="col">{uiText('Cached %')}</th>
+                  <th scope="col">{uiText('Output')}</th>
+                  <th scope="col">{uiText('Total tokens')}</th>
                 </tr>
               </thead>
               <tbody>
                 <tr className="usage-total">
-                  <th scope="row">Total</th>
+                  <th scope="row">{uiText('Total')}</th>
                   <Columns row={sum} />
                 </tr>
                 {days.map(([day, row]) => (
@@ -311,8 +312,8 @@ export function TokenUsage() {
         }
       } catch (err) {
         if (active) setError(err instanceof MissingApiRoute
-          ? 'Restart the session host after active runs finish to enable token history.'
-          : 'Could not refresh token history. Try again.');
+          ? uiText('Restart the session host after active runs finish to enable token history.')
+          : uiText('Could not refresh token history. Try again.'));
       } finally {
         if (active) {
           setBusy(false);
@@ -332,18 +333,18 @@ export function TokenUsage() {
     <div className="view-container system-overview token-usage">
       <div className="page-head">
         <div>
-          <h2 className="page-title"><ChartColumn size={19} /> Usage</h2>
-          <p className="page-sub">Tokens reported by local CLIs across all projects, including work outside Rodeo.</p>
+          <h2 className="page-title"><ChartColumn size={19} /> {uiText('Usage')}</h2>
+          <p className="page-sub">{uiText('Tokens reported by local CLIs across all projects, including work outside Rodeo.')}</p>
         </div>
         <div className="system-refresh">
-          {history && <span>Updated {formatMessageTimestamp(history.checkedAt)}</span>}
+          {history && <span>{uiText('Updated')} {formatMessageTimestamp(history.checkedAt)}</span>}
           <Button variant="outline" size="sm" busyLabel={busy && 'Scanning…'} onClick={() => setRevision(n => n + 1)}>
-            <RodeoIcon name="refresh" size={14} /> Refresh</Button>
+            <RodeoIcon name="refresh" size={14} /> {uiText('Refresh')}</Button>
         </div>
       </div>
       {error && <p role="alert">{error}</p>}
-      {history?.partial && <p role="alert">Some session logs could not be read. Totals may be incomplete.</p>}
-      {!history && busy && <LoadingScene>Reading token counts from local sessions…</LoadingScene>}
+      {history?.partial && <p role="alert">{uiText('Some session logs could not be read. Totals may be incomplete.')}</p>}
+      {!history && busy && <LoadingScene>{uiText('Reading token counts from local sessions…')}</LoadingScene>}
       {history && <UsageReport history={history} />}
     </div>
   );

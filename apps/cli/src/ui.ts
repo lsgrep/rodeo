@@ -3,7 +3,8 @@ import chalk, { Chalk, type ColorSupportLevel } from 'chalk';
 import ora from 'ora';
 import stringWidth from 'string-width';
 import { version } from '../package.json';
-import type { CloudStatus, MeshStatus } from './local.js';
+import type { CloudStatus, MeshStatus, PairingSession, TrustedDevicesList } from './local.js';
+import { renderTerminalQR } from './qr.js';
 
 type Output = { out: (line: string) => void; err: (line: string) => void };
 type Account = Extract<CloudStatus, { signedIn: true }>;
@@ -22,6 +23,8 @@ const commands = [
   ['Remote access', [
     ['connect', 'Share Rodeo with your devices'],
     ['disconnect', 'Leave the device mesh'],
+    ['pair', 'Pair a trusted phone via QR code'],
+    ['devices', 'Manage locally approved devices'],
   ]],
 ] as const;
 
@@ -158,8 +161,76 @@ export function createUI({ out, err }: Output, level: ColorSupportLevel = 0, col
     }
   }
 
+  function devices(list: TrustedDevicesList) {
+    const mode = list.enforced ? 'Enforced (Mac allowlist)' : 'Off (account-wide)';
+    const onceSessions = (list.activeSessions ?? []).filter(s => s.mode === 'allow_once');
+    if (!pretty) {
+      out(`Local device approval: ${mode}`);
+      if (!list.devices.length && !onceSessions.length) {
+        out('No locally approved devices.');
+        return;
+      }
+      for (const d of list.devices) {
+        const label = d.name ? `${clean(d.name)} (${clean(d.deviceId)})` : clean(d.deviceId);
+        const exp = d.expired ? ' [expired]' : d.expiresAt ? ` [expires ${clean(d.expiresAt)}]` : '';
+        out(`  ${label}  role=${clean(d.role)}${exp}`);
+      }
+      for (const s of onceSessions) {
+        out(`  ${clean(s.browserName)} (${clean(s.browserDeviceId)})  role=browser [allow-once, expires ${clean(s.expiresAt)}]`);
+      }
+      return;
+    }
+    row('Trust root', list.enforced ? c.green('● Enforced') + c.dim(' · Mac allowlist') : c.yellow('○ Off') + c.dim(' · account-wide'));
+    if (!list.devices.length && !onceSessions.length) {
+      row('Devices', c.dim('None approved locally'));
+      return;
+    }
+    out('\n  ' + c.bold('Locally approved devices'));
+    for (const d of list.devices) {
+      const label = d.name ? `${clean(d.name)} ${c.dim('(' + clean(d.deviceId) + ')')}` : clean(d.deviceId);
+      const badge = d.expired ? c.red('expired') : c.green(clean(d.role));
+      out('    ' + badge + '  ' + label);
+    }
+    for (const s of onceSessions) {
+      const label = `${clean(s.browserName)} ${c.dim('(' + clean(s.browserDeviceId) + ' · allow once)')}`;
+      out('    ' + c.cyan('browser') + '  ' + label);
+    }
+  }
+
+  function pairQR(session: PairingSession) {
+    if (pretty) {
+      out(header(c.dim('Pair device · PQ hybrid')) + '\n');
+    }
+    if (session.uri) {
+      out(renderTerminalQR(session.uri));
+      out('');
+    }
+    if (!pretty) {
+      out(`Scan this QR code in the Rodeo app to pair with ${clean(session.macName)}.`);
+      if (session.uri) out(`Pairing URI: ${clean(session.uri)}`);
+      return;
+    }
+    row('Mac', clean(session.macName));
+    row('Expires', clean(session.expiresAt));
+    if (session.uri) row('URI', c.dim(clean(session.uri)));
+    out('\n  ' + c.dim('Scan this QR code in the Rodeo iOS/Android app.'));
+  }
+
+  function pairClaim(session: PairingSession) {
+    const claim = session.claim;
+    if (!claim) return;
+    if (!pretty) {
+      out(`Device "${clean(claim.deviceName)}" (${clean(claim.deviceId)}) requested admin pairing.`);
+      out(`Confirmation code: ${clean(claim.confirmCode)}`);
+      return;
+    }
+    out('');
+    row('Device', c.bold(clean(claim.deviceName)) + c.dim(' (' + clean(claim.deviceId) + ')'));
+    row('Verify code', c.green.bold(clean(claim.confirmCode)));
+  }
+
   return {
-    pretty, help, running, account, mesh, success, error, wait,
+    pretty, help, running, account, mesh, devices, pairQR, pairClaim, success, error, wait,
     version: () => out(version),
     stopped() {
       if (pretty) out(header(c.yellow('○ Stopped')) + '\n' + hint('start'));

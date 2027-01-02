@@ -1,0 +1,66 @@
+{
+  "routines": [
+    {
+      "id": "review",
+      "projectId": "all",
+      "title": "Review before release",
+      "description": "Review recent changes and propose a plan.",
+      "triggerKind": "manual",
+      "catchUpOnWake": false,
+      "shape": "prompt",
+      "provider": "claude",
+      "workspaceMode": "in-place",
+      "gateMode": "plan_inbox",
+      "promptTemplate": "Review the recent changes.",
+      "enabled": true,
+      "runCount": 0,
+      "lastStatus": "Ready"
+    },
+    {
+      "id": "morning",
+      "title": "Morning check",
+      "description": "List recent changes.",
+      "triggerKind": "schedule",
+      "cronExpr": "0 9 * * *",
+      "catchUpOnWake": true,
+      "checkCommand": "git log -n 5 --oneline && git status --short",
+      "shape": "command",
+      "onFail": "inbox",
+      "provider": "claude",
+      "workspaceMode": "worktree",
+      "gateMode": "worktree_inbox",
+      "promptTemplate": "",
+      "enabled": true,
+      "runCount": 0,
+      "lastStatus": "Ready"
+    }
+  ],
+  "learnedRules": [
+    {
+      "id": "testing",
+      "title": "Testing",
+      "source": "User",
+      "targets": [
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".gemini/rules/rodeo-learned.md"
+      ],
+      "ruleContent": "- Run the tests before committing.",
+      "impact": "Check changes",
+      "status": "proposed",
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "writing",
+      "title": "Writing",
+      "source": "User",
+      "targets": [
+        "AGENTS.md"
+      ],
+      "ruleContent": "- Write short sentences.",
+      "impact": "Clear text",
+      "status": "proposed",
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    }
+  ]
+}

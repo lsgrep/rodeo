@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { useEffect, useId, useRef, useState } from 'react';
 import type { UpgradeActivity } from '@rodeo/protocol';
 import { ChevronDown, CircleAlert, CheckCircle2, FileText, Circle } from 'lucide-react';
@@ -54,7 +55,7 @@ export function UpgradeTimeline({
         <strong>{title}</strong>
         {busy && last && title !== 'Upgrade activity' && (
           <span className="supervisor-phase" role="status">
-            {last.kind === 'agent' ? 'Writing the draft' : last.title}
+            {last.kind === 'agent' ? uiText('Writing the draft') : last.title}
           </span>
         )}
         <span className={'activity-status ' + state.toLowerCase()}>
@@ -68,7 +69,7 @@ export function UpgradeTimeline({
         hidden={!expanded}
         ref={feed}
         tabIndex={0}
-        aria-label={title === 'Upgrade activity' ? 'Upgrade steps' : title + ' steps'}
+        aria-label={title === 'Upgrade activity' ? uiText('Upgrade steps') : title + ' steps'}
         onScroll={(e) => {
           const node = e.currentTarget;
           following.current = node.scrollHeight - node.scrollTop - node.clientHeight < 30;

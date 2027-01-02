@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { request } from 'node:http';
+import { createInterface } from 'node:readline/promises';
 import { sessionPaths } from '../../server/src/runtime/paths.js';
 import { mkdirSync, openSync, readFileSync, fchmodSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -37,16 +38,34 @@ export async function main(startForeground: Deps['startForeground'], appleSetup:
       const url = new URL(String(input));
       const home = process.env.RODEO_DATA_DIR || join(homedir(), '.rodeo');
       const token = readFileSync(join(home, 'auth.token'), 'utf8').trim();
+      const body = typeof init?.body === 'string' ? init.body : undefined;
+      const headers: Record<string, string> = { host: url.host, authorization: 'Bearer ' + token };
+      if (body !== undefined) {
+        headers['content-type'] = 'application/json';
+        headers['content-length'] = String(Buffer.byteLength(body));
+      }
       const req = request({
         socketPath: sessionPaths().api, path: url.pathname + url.search, method: init?.method,
-        headers: { host: url.host, authorization: 'Bearer ' + token },
+        headers,
       }, res => {
         let data = '';
         res.setEncoding('utf8').on('data', chunk => { data += chunk; });
         res.on('error', reject).on('end', () => resolve(new Response(data, { status: res.statusCode })));
       });
-      req.on('error', reject).end();
+      req.on('error', reject);
+      if (body !== undefined) req.write(body);
+      req.end();
     }),
+    confirm: async (question: string) => {
+      if (!process.stdin.isTTY) return false;
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try {
+        const answer = (await rl.question(question)).trim().toLowerCase();
+        return answer === '' || answer === 'y' || answer === 'yes';
+      } finally {
+        rl.close();
+      }
+    },
     startForeground,
     setupApple() {
       if (process.platform !== 'darwin' || process.arch !== 'arm64') {

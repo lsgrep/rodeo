@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/lsgrep/rodeo/mesh/proto"
 )
 
 // Public values, the same ones rdo.run ships.
@@ -59,18 +61,27 @@ func (c cloud) read() (session, device, error) {
 	return s, d, nil
 }
 
+func (s session) expiry() (time.Time, bool) {
+	if s.ExpiresAt > 0 {
+		return time.Unix(s.ExpiresAt, 0), true
+	}
+	return proto.TokenExpiry(s.AccessToken)
+}
+
 // accessToken returns a current token. The local server owns refreshing, so an
 // expiring token is renewed by asking it for the account status.
 func (c cloud) accessToken(ctx context.Context) (string, error) {
 	s, _, err := c.read()
-	if err == nil && time.Until(time.Unix(s.ExpiresAt, 0)) > time.Minute {
-		return s.AccessToken, nil
+	if err == nil {
+		if exp, ok := s.expiry(); !ok || time.Until(exp) > time.Minute {
+			return s.AccessToken, nil
+		}
 	}
 	c.refresh(ctx)
 	if s, _, err = c.read(); err != nil {
 		return "", err
 	}
-	if time.Until(time.Unix(s.ExpiresAt, 0)) <= 0 {
+	if exp, ok := s.expiry(); ok && time.Until(exp) <= 0 {
 		return "", errors.New("the sign-in expired and Rodeo is not running to renew it: run `rodeo start`")
 	}
 	return s.AccessToken, nil

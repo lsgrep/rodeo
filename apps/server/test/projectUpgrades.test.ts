@@ -58,7 +58,7 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
   const v = db.versions.current();
   const config = db.versions.read();
   const prompt =
-    'Add a weekly status report for Alpha and run the existing Beta reporting script as a manual saved check.';
+    'Add a weekly status report for Alpha and run the existing Beta reporting script as a manual routine.';
   assert.deepEqual([...upgradeScope(config, [], ['alpha', 'beta']).required].sort(), [
     'alpha',
     'beta',
@@ -104,8 +104,8 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
     reportSources: ['supabase', 'ga4', 'searchConsole', 'chatSessions'],
     reportPeriod: 'last7Days',
   };
-  const command = { projectId: 'beta', title: 'Status', command: 'npm run report:beta' };
-  raw = { addChecks: [report] };
+  const command = { projectId: 'beta', title: 'Status', checkCommand: 'npm run report:beta' };
+  raw = { addRoutines: [report] };
   assert.match((await post('preview', data, 422)).message, /omitted BETA/);
   assert.equal(contexts.length, 2);
   assert(!JSON.stringify(contexts).includes('do-not-include'));
@@ -118,17 +118,17 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
   await assert.rejects(
     readEvidence(contexts, [{ projectId: 'alpha', root: repo.root, file: '../.env' }])
   );
-  raw = { addChecks: [report, { ...command, command: 'npm run report:alpha' }] };
+  raw = { addRoutines: [report, { ...command, checkCommand: 'npm run report:alpha' }] };
   await post('preview', data, 422);
-  raw = { addChecks: [report, { ...command, projectId: 'gamma' }] };
+  raw = { addRoutines: [report, { ...command, projectId: 'gamma' }] };
   await post('preview', data, 422);
-  raw = { addChecks: [report, command, report] };
+  raw = { addRoutines: [report, command, report] };
   await post('preview', data, 422);
   const projects = [
     { projectId: 'alpha', status: 'changed', summary: 'Product report' },
     { projectId: 'beta', status: 'changed', summary: 'Use local report' },
   ];
-  raw = { projects, addChecks: [report, command] };
+  raw = { projects, addRoutines: [report, command] };
   assert.equal(matches, 0, 'explicit filters bypass inference');
   const automatic = { baseVersion: v, prompt: 'Check subscriptions and delivery analytics.' };
   const count = plans;
@@ -224,44 +224,42 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
   );
   assert.equal(db.versions.current(), v);
   assert.equal((await post('apply', { token: draft.token })).version, v + 1);
-  const created = db.listSavedChecks().filter((c) => c.title === 'Status');
+  const created = db.measuredRoutines().filter((c) => c.title === 'Status');
   assert.equal(created.length, 2);
   const saved = created.find((c) => c.projectId === 'alpha')!;
   assert.equal(saved.reportPeriod, 'last7Days');
   assert.deepEqual(saved.reportSources, report.reportSources);
+  assert.equal(saved.triggerKind, 'manual');
+  assert.equal(saved.onFail, 'save', 'a routine you run by hand only keeps its result');
   const engine = new RoutineEngine(db, {} as SessionOrchestrator, () => {});
   const beta = created.find((c) => c.projectId === 'beta')!;
-  assert.equal(await engine.runProjectChecksNow('beta', beta.id), 1);
-  assert.match(
-    db.listSavedChecks().find((c) => c.id === beta.id)!.entries[0].summary,
-    /weekly-beta/
-  );
-  assert.equal(await engine.runProjectChecksNow('alpha'), 1);
-  assert.equal(
-    db.listSavedChecks().find((c) => c.projectId === 'alpha')!.entries[0].status,
-    'warn'
-  );
+  await engine.measure(beta.id);
+  assert.match(db.listReadings(beta.id)[0].summary, /weekly-beta/);
+  assert.equal(engine.runAll('alpha', 'metrics'), 1);
+  await engine.measure(saved.id);
+  assert.equal(db.listReadings(saved.id)[0].status, 'warn');
   assert.equal(db.versions.current(), v + 1);
   const rollback = await post('preview', { baseVersion: v + 1, restoreVersion: v });
   await post('apply', { token: rollback.token });
-  assert(!db.listSavedChecks().some((c) => c.title === 'Status'));
+  assert(!db.listRoutines().some((c) => c.title === 'Status'));
   const restore = await post('preview', { baseVersion: v + 2, restoreVersion: v + 1 });
   await post('apply', { token: restore.token });
-  assert.equal(db.listSavedChecks().find((c) => c.id === beta.id)!.entries.length, 1);
+  assert.equal(db.getRoutine(beta.id)?.checkCommand, command.checkCommand);
+  assert.equal(db.listReadings(beta.id).length, 1);
   // A mention pins the template. A destination named in prose still gets its own evidence.
-  const templateKey = 'check:' + saved.id;
+  const templateKey = 'routine:' + saved.id;
   const copy = {
     baseVersion: db.versions.current(),
-    prompt: "@[Saved check · Status] let's do the same for Beta",
-    mentions: [{ kind: 'check', id: saved.id }],
+    prompt: "@[Routine · Status] let's do the same for Beta",
+    mentions: [{ kind: 'routine', id: saved.id }],
   };
   const destination = { ...report, title: 'Beta report', projectId: 'beta' };
   const duplicate = {
     projects: [
       { projectId: 'alpha', status: 'unchanged', summary: 'Template' },
-      { projectId: 'beta', status: 'changed', summary: 'New check' },
+      { projectId: 'beta', status: 'changed', summary: 'New routine' },
     ],
-    addChecks: [destination],
+    addRoutines: [destination],
   };
   match = {
     matches: [
@@ -288,40 +286,75 @@ test('multi-project upgrade uses separate repository evidence, enforces scope, a
   );
   raw = {
     ...duplicate,
-    edits: [{ kind: 'check', id: saved.id, patch: { title: 'Unrequested rename' } }],
+    edits: [{ kind: 'routine', id: saved.id, patch: { title: 'Unrequested rename' } }],
   };
   assert.match((await post('preview', copy, 422)).message, /out-of-scope/);
   raw = duplicate;
   const beforeManual = matches;
   await post('preview', { ...copy, projectIds: ['alpha'] }, 422);
   assert.equal(matches, beforeManual);
-  match = { matches: [], referenceOnly: ['check:unknown'] };
+  match = { matches: [], referenceOnly: ['routine:unknown'] };
   await post('preview', copy, 422);
   assert.equal(db.versions.current(), copy.baseVersion);
   match = { matches: [] };
   const beforeView = db.versions.current();
-  const check = () => db.listSavedChecks().find((c) => c.id === saved.id)!;
-  const snapshot = check().entries[0].report;
+  const metrics = () => db.getRoutine(saved.id)!;
+  const snapshot = db.listReadings(saved.id)[0].report;
   assert(snapshot?.notices.length);
   const graph = {
     baseVersion: beforeView,
     prompt: 'show a daily graph',
-    mentions: [{ kind: 'check', id: saved.id }],
+    mentions: [{ kind: 'routine', id: saved.id }],
   };
-  raw = { edits: [{ kind: 'check', id: saved.id, patch: { reportView: 'pie' } }] };
+  raw = { edits: [{ kind: 'routine', id: saved.id, patch: { reportView: 'pie' } }] };
   await post('preview', graph, 422);
-  raw = { edits: [{ kind: 'check', id: beta.id, patch: { reportView: 'bar' } }] };
-  await post('preview', { ...graph, mentions: [{ kind: 'check', id: beta.id }] }, 422);
-  raw = { edits: [{ kind: 'check', id: saved.id, patch: { reportView: 'bar' } }] };
+  raw = { edits: [{ kind: 'routine', id: beta.id, patch: { reportView: 'bar' } }] };
+  await post('preview', { ...graph, mentions: [{ kind: 'routine', id: beta.id }] }, 422);
+  raw = { edits: [{ kind: 'routine', id: saved.id, patch: { checkCommand: 'npm run report:alpha' } }] };
+  await post('preview', graph, 422);
+  raw = { edits: [{ kind: 'routine', id: saved.id, patch: { reportView: 'bar' } }] };
   const graphPreview = await post('preview', graph);
   assert.equal(graphPreview.changes[0].fields[0].name, 'reportView');
   await post('apply', { token: graphPreview.token });
-  assert.equal(check().reportView, 'bar');
-  assert.deepEqual(check().reportSources, report.reportSources);
+  assert.equal(metrics().reportView, 'bar');
+  assert.deepEqual(metrics().reportSources, report.reportSources);
   const undo = await post('preview', { baseVersion: beforeView + 1, restoreVersion: beforeView });
   await post('apply', { token: undo.token });
-  assert.equal(check().reportView, undefined);
-  assert.deepEqual(check().entries[0].report, snapshot);
+  assert.equal(metrics().reportView, undefined);
+  assert.deepEqual(db.listReadings(saved.id)[0].report, snapshot);
+
+  // The same request can set a schedule and what a failure leads to.
+  const plan = (values: object) => ({
+    projects: [{ projectId: 'beta', status: 'changed', summary: 'New routines' }],
+    addRoutines: [
+      { projectId: 'beta', title: 'Weekly numbers', reportSources: ['ga4'], cronExpr: '0 9 * * 1' },
+      { ...command, title: 'Nightly report', cronExpr: '0 2 * * *', onFail: 'agent', provider: 'codex', promptTemplate: 'Fix the report.', ...values },
+    ],
+  });
+  const schedule = () => ({ baseVersion: db.versions.current(), prompt: 'Report every week and fix failures', projectIds: ['beta'] });
+  for (const values of [{ cronExpr: 'weekly' }, { onFail: 'inbox' }, { reportSources: ['ga4'] }, { title: 'weekly NUMBERS' }]) {
+    raw = plan(values);
+    await post('preview', schedule(), 422);
+  }
+  raw = plan({});
+  const planned = await post('preview', schedule());
+  assert.match(planned.notices[0], /Weekly numbers · beta · 0 9 \* \* 1 · /);
+  await post('apply', { token: planned.token });
+  const find = (title: string) => db.listRoutines().find((r) => r.title === title)!;
+  const [numbers, nightly] = [find('Weekly numbers'), find('Nightly report')];
+  assert.deepEqual([numbers.shape, numbers.triggerKind, numbers.onFail], ['metrics', 'schedule', 'inbox']);
+  assert.deepEqual([nightly.shape, nightly.cronExpr, nightly.onFail, nightly.provider], ['command', '0 2 * * *', 'agent', 'codex']);
+  assert.equal(nightly.promptTemplate, 'Fix the report.');
+  assert.equal(nightly.gateMode, 'worktree_inbox');
+  db.upsertRoutine({ ...nightly, dedupeCursor: 'known' });
+  const only = { ...schedule(), projectIds: undefined, mentions: [{ kind: 'routine', id: nightly.id }] };
+  raw = { edits: [{ kind: 'routine', id: nightly.id, patch: { onFail: 'inbox', promptTemplate: 'Look first.' } }] };
+  await post('preview', only, 422); // No agent would read it.
+  raw = { edits: [{ kind: 'routine', id: nightly.id, patch: { onFail: 'inbox' } }] };
+  const quieter = await post('preview', only);
+  await post('apply', { token: quieter.token });
+  assert.equal(db.getRoutine(nightly.id)?.onFail, 'inbox');
+  assert.equal(db.getRoutine(nightly.id)?.dedupeCursor, undefined);
 });
 
 test('reports isolate unavailable providers and use the last full Monday–Sunday period', async () => {

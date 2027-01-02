@@ -5,10 +5,14 @@ import {
   agentNames,
   launchPromptBlocks,
   referenceNames,
+  savesReadings,
   type LaunchReference,
   type ReferenceInspection,
   type ReferenceKind,
   type ProviderId,
+  type Routine,
+  type RoutineReading,
+  type RunRecord,
 } from '@rodeo/protocol';
 import { pipelineReference, runReference } from './launchHistory.js';
 import type { RodeoDb } from '../db/database.js';
@@ -36,6 +40,28 @@ export interface ReferenceSource {
   projectDetails?(projectId: string): Record<string, unknown>;
   addReferences(add: AddReference): void;
 }
+
+const readingDetails = ({ createdAt, status, summary, measuredValue, report }: RoutineReading) => ({
+  createdAt,
+  status,
+  summary,
+  measuredValue,
+  report,
+});
+const routineDetails = (r: Routine, latest?: RoutineReading) => ({
+  description: r.description,
+  enabled: r.enabled,
+  trigger: r.triggerKind,
+  schedule: r.cronExpr,
+  command: r.checkCommand,
+  sources: r.reportSources,
+  onFail: r.onFail,
+  provider: r.provider,
+  lastStatus: r.lastStatus,
+  latest: latest && readingDetails(latest),
+  prompt: r.promptTemplate,
+  steps: r.steps,
+});
 
 // Only labels go to the picker. Resolve data again on submission using the original IDs.
 export function launchReferences(db: RodeoDb, source?: ReferenceSource) {
@@ -74,40 +100,20 @@ export function launchReferences(db: RodeoDb, source?: ReferenceSource) {
     for (const repo of p.repos) add('repo', p.id + '/' + repo, basename(repo), () => ({ repo }), p.id);
   }
   source?.addReferences(add);
-  for (const r of db.listRoutines())
-    add(
-      'routine',
-      r.id,
-      r.title,
-      () => ({
-        description: r.description,
-        enabled: r.enabled,
-        trigger: r.triggerKind,
-        schedule: r.cronExpr,
-        provider: r.provider,
-        lastStatus: r.lastStatus,
-        prompt: r.promptTemplate,
-        steps: r.steps,
-      }),
-      r.projectId
-    );
-  for (const c of db.listSavedChecks()) {
-    const reading = ({ createdAt, status, summary, measuredValue, report }: (typeof c.entries)[number]) => ({
-      createdAt,
-      status,
-      summary,
-      measuredValue,
-      report,
-    });
-    add(
-      'check',
-      c.id,
-      c.title,
-      () => ({ trend: c.trendSummary, latest: c.entries[0] && reading(c.entries[0]) }),
-      c.projectId
-    );
-    for (const e of c.entries)
-      add('report', e.id, c.title + ' · ' + e.createdAt.slice(0, 16), () => reading(e), c.projectId);
+  const routines = db.listRoutines();
+  const readingsByRoutine =
+    routines.some(savesReadings) && typeof db.listRecentReadingsByRoutine === 'function'
+      ? db.listRecentReadingsByRoutine(30, false)
+      : undefined;
+  for (const r of routines) {
+    const readings = savesReadings(r)
+      ? readingsByRoutine
+        ? readingsByRoutine.get(r.id) ?? []
+        : db.listReadings(r.id)
+      : [];
+    add('routine', r.id, r.title, () => routineDetails(r, readings[0]), r.projectId);
+    for (const e of readings)
+      add('report', e.id, r.title + ' · ' + e.createdAt.slice(0, 16), () => readingDetails(e), r.projectId);
   }
   for (const r of db.listRules())
     add(
@@ -120,20 +126,10 @@ export function launchReferences(db: RodeoDb, source?: ReferenceSource) {
     );
   for (const i of db.listOpenInbox())
     add('inbox', i.id, i.title, () => ({ summary: i.summary, status: i.status }), i.projectId);
-  for (const b of db.listPlaybooks())
-    add('playbook', b.id, b.title, () => ({ description: b.description, steps: b.steps }));
-  for (const m of db.listMonitors())
-    add('monitor', m.id, m.title, () => ({
-      trigger: m.triggerType,
-      enabled: m.enabled,
-      lastStatus: m.lastStatus,
-    }));
-  for (const l of db.listRsiLoops())
-    add('loop', l.id, l.title, () => ({ description: l.description, blueprint: l.blueprint }));
   const agents = db.versions.agents();
   add('agent', 'defaults', 'Agent defaults', () => agents);
   if (db.versions.mrReview) {
-    add('mr_review', 'defaults', 'Merge request review', () => db.versions.mrReview(), undefined, 'GitLab merge requests');
+    add('mr_review', 'defaults', 'Merge request review', () => db.versions.mrReview(), undefined, 'GitHub PRs and GitLab merge requests');
   }
   for (const key of Object.keys(agentNames) as ProviderId[])
     add('provider', key, agentNames[key], () => agents[key], undefined, 'Agent settings');
@@ -148,13 +144,18 @@ export function launchReferences(db: RodeoDb, source?: ReferenceSource) {
       [p.status, p.createdAt.slice(0, 16), p.id].join(' · ')
     );
   // Include historical runs beyond the dashboard window. Keep internal agent calls hidden.
-  for (const r of db.listRuns(-1)) {
+  const runRows: (RunRecord | ReturnType<RodeoDb['listRunLabels']>[number])[] =
+    typeof db.listRunLabels === 'function' ? db.listRunLabels() : db.listRuns(-1);
+  for (const r of runRows) {
     if (r.sessionKind === 'pipeline') continue;
     addReference(
       'run',
       r.id,
       r.title,
-      () => runReference(db, r),
+      () => {
+        const full = 'instruction' in r ? r : db.getRun(r.id);
+        return full ? runReference(db, full) : { details: {} };
+      },
       r.projectId,
       [r.provider, r.createdAt.slice(0, 16), r.sessionKind, r.sessionId].filter(Boolean).join(' · ')
     );

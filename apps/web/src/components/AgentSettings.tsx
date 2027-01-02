@@ -1,3 +1,5 @@
+import { uiText } from '../workspaceText';
+import { AcpSettings } from './AcpSettings';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { Input } from './ui/input';
 import { Picker } from './Controls';
@@ -41,7 +43,7 @@ function ModelPicker({
   return (
     <div>
       <label className="agent-option">
-        <span>Model</span>
+        <span>{uiText('Model')}</span>
         {editing ? (
           <Input
             type="text"
@@ -49,7 +51,7 @@ function ModelPicker({
             autoFocus
             maxLength={128}
             defaultValue={model}
-            placeholder="Custom model ID"
+            placeholder={uiText('Custom model ID')}
             spellCheck={false}
             onFocus={(e) => e.target.select()}
             onKeyDown={(e) => {
@@ -65,7 +67,7 @@ function ModelPicker({
               setEditing(false);
               if (!id || id === model) return;
               if (!/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*(?:\[1m\])?$/.test(id)) {
-                setError('Invalid model ID. The previous model is still selected.');
+                setError(uiText('Invalid model ID. The previous model is still selected.'));
                 return;
               }
               change(id);
@@ -75,7 +77,7 @@ function ModelPicker({
           <Picker
             label={name + ' model'}
             value={model}
-            title={model || 'CLI default'}
+            title={model || uiText('CLI default')}
             onChange={(next) => {
               setError('');
               if (next === '@custom') setEditing(true);
@@ -84,14 +86,14 @@ function ModelPicker({
             options={[
               {
                 value: '',
-                label: 'CLI default',
+                label: uiText('CLI default'),
                 detail: 'Use the model configured in ' + name + '.',
               },
               ...[...new Set([...choices, ...(model ? [model] : [])])].map((value) => ({
                 value,
                 label: value,
               })),
-              { value: '@custom', label: 'Custom model ID…', detail: 'Enter a model ID directly.' },
+              { value: '@custom', label: uiText('Custom model ID…'), detail: uiText('Enter a model ID directly.') },
             ]}
           />
         )}
@@ -111,11 +113,11 @@ const phases = {
 };
 
 const phaseInfo = {
-  starting: 'Opening the sign-in page on this Mac.',
-  browser: 'Approve sign-in in the browser on this Mac.',
+  starting: 'Opening the sign-in page on the Rodeo host.',
+  browser: 'Approve sign-in in the browser on the Rodeo host.',
   finishing: 'The browser returned. Waiting for the agent to save your sign-in.',
-  checking: 'The agent is reading a test file in a fresh VM.',
-  disconnecting: 'Removing the VM profile.',
+  checking: 'The agent is reading a test file in a fresh container.',
+  disconnecting: 'Removing the isolated profile.',
   cancelling: 'Stopping the account operation.',
 };
 
@@ -128,35 +130,35 @@ export function VmConnection({
   provider: ProviderId;
   configured: boolean;
   state?: VmAccount;
-  onAction: (id: VmAccountProvider, action: VmAccountAction) => Promise<void>;
+  onAction?: (id: VmAccountProvider, action: VmAccountAction) => Promise<void>;
 }) {
   const [confirm, setConfirm] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
   const active = state && state.phase !== 'idle' ? state.phase : undefined;
-  const selectable = provider !== 'codex' && state && state.mode !== 'server';
+  const selectable = onAction && provider !== 'codex' && state && state.mode !== 'server';
   const saved = state?.mode === 'profile';
   const ready = state?.ready ?? configured;
   const quotaLimited = saved && !ready && state?.issue === 'quota';
   function description(account: VmAccount) {
     if (active) return phaseInfo[active];
-    if (confirm) return 'Sign out of this VM and remove its saved profile? Your Mac login stays connected.';
+    if (confirm) return 'Remove the saved container profile? Your host login stays connected.';
     if (quotaLimited) return 'Sign-in saved. Test project access again after your quota resets.';
     if (account.message) return account.message;
     if (account.busy) return 'A goal is using this account.';
     if (ready) return 'Goal runs use your signed-in account. A test uses one short prompt.';
-    if (saved) return 'Test project access with the saved VM profile.';
+    if (saved) return 'Test project access with the saved container profile.';
     return 'Sign in through your browser. Rodeo tests access with one short prompt.';
   }
   async function send(action: VmAccountAction) {
-    if (provider === 'codex') return;
+    if (!onAction || provider === 'codex') return;
     setError('');
     setSending(true);
     setConfirm(false);
     try {
       await onAction(provider, action);
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not update this account.');
+      setError(e instanceof Error ? e.message : uiText('Could not update this account.'));
     } finally {
       setSending(false);
     }
@@ -164,7 +166,7 @@ export function VmConnection({
   return (
     <div className="vm-connection" data-connected={ready} data-issue={!active ? state?.issue : undefined}>
       <div className="vm-status" role="status">
-        <span>Apple VM</span>
+        <span>{uiText('Isolated runs')}</span>
         <span>
           {active ? (
             <>
@@ -182,7 +184,7 @@ export function VmConnection({
           ) : saved ? (
             'Needs verification'
           ) : (
-            'Disconnected'
+            onAction ? 'Disconnected' : 'Not ready'
           )}
         </span>
       </div>
@@ -196,8 +198,7 @@ export function VmConnection({
                 type="button"
                 onClick={() => void send('cancel')}
               >
-                Cancel
-              </button>
+                {uiText('Cancel')}</button>
             ) : confirm ? (
               <>
                 <button
@@ -205,11 +206,9 @@ export function VmConnection({
                   disabled={sending || state.busy}
                   onClick={() => void send('disconnect')}
                 >
-                  Sign out and remove
-                </button>
+                  {uiText('Sign out and remove')}</button>
                 <button type="button" onClick={() => setConfirm(false)}>
-                  Keep connected
-                </button>
+                  {uiText('Keep connected')}</button>
               </>
             ) : (
               <>
@@ -218,10 +217,10 @@ export function VmConnection({
                     className="vm-primary"
                     type="button"
                     disabled={sending || state.busy}
-                    aria-label={(saved ? 'Reconnect ' : 'Connect ') + agentNames[provider] + ' in VM'}
+                    aria-label={(saved ? 'Reconnect ' : 'Connect ') + agentNames[provider] + ' in container'}
                     onClick={() => void send('connect')}
                   >
-                    {saved ? 'Reconnect' : 'Connect in VM'} <ExternalLink size={12} />
+                    {saved ? uiText('Reconnect') : uiText('Connect in container')} <ExternalLink size={12} />
                   </button>
                 )}
                 {saved && (
@@ -232,11 +231,9 @@ export function VmConnection({
                       disabled={sending || state.busy}
                       onClick={() => void send('test')}
                     >
-                      Test connection
-                    </button>
+                      {uiText('Test connection')}</button>
                     <button type="button" disabled={sending || state.busy} onClick={() => setConfirm(true)}>
-                      Disconnect
-                    </button>
+                      {uiText('Disconnect')}</button>
                   </>
                 )}
               </>
@@ -248,11 +245,13 @@ export function VmConnection({
         <small>
           {provider === 'codex'
             ? configured
-              ? 'Goal runs use the Codex login or API key on this Mac.'
-              : 'Sign in with the Codex CLI on this Mac.'
-            : state
-              ? 'Goal runs use server credentials.'
-              : 'Checking VM account…'}
+              ? uiText('Goal runs use the Codex login or API key on the Rodeo host.')
+              : uiText('Sign in with the Codex CLI on the Rodeo host.')
+            : !onAction
+              ? uiText('Manage container sign-in on the host computer.')
+              : state
+                ? uiText('Goal runs use server credentials.')
+                : uiText('Checking container account…')}
         </small>
       )}
       {error && <small role="alert">{error}</small>}
@@ -271,13 +270,14 @@ export function AgentSettings({
   refreshSnapshot: () => Promise<void>;
   children: (provider: ProviderId, model: string) => ReactNode;
 }) {
-  const canManageVM = Boolean(localToken());
+  const local = !!localToken();
   const [accounts, setAccounts] = useState<Record<VmAccountProvider, VmAccount>>();
   const [accountError, setAccountError] = useState(false);
   const request = useRef(0);
   const polling = accounts && Object.values(accounts).some((a) => a.busy || a.phase !== 'idle');
   useEffect(() => {
-    if (!canManageVM) return;
+    // Remote workspaces get isolated-run readiness from the dashboard snapshot.
+    if (!local) return;
     let valid = true;
     async function read() {
       const seq = ++request.current;
@@ -297,7 +297,7 @@ export function AgentSettings({
       valid = false;
       clearInterval(timer);
     };
-  }, [canManageVM, polling, snapshot.runtimes.claude.vmAuthConfigured, snapshot.runtimes.agy.vmAuthConfigured]);
+  }, [local, polling, snapshot.runtimes.claude.vmAuthConfigured, snapshot.runtimes.agy.vmAuthConfigured]);
 
   async function accountAction(id: VmAccountProvider, action: VmAccountAction) {
     const account = await api.vmAccountAction(id, action);
@@ -354,8 +354,8 @@ export function AgentSettings({
     } catch (e) {
       setError(
         e instanceof Error && e.message.includes('Configuration changed')
-          ? 'The configuration changed elsewhere. Check the latest settings and try again.'
-          : 'Could not update agent defaults. Please try again.'
+          ? uiText('The configuration changed elsewhere. Check the latest settings and try again.')
+          : uiText('Could not update agent defaults. Please try again.')
       );
       setReceipt(undefined);
     } finally {
@@ -367,27 +367,24 @@ export function AgentSettings({
 
   const previous = receipt?.version === confirmed.version ? receipt.previous : undefined;
   return (
-    <section className="agent-defaults" aria-labelledby="agent-heading">
+    <section className="agent-defaults" id="system-agents" tabIndex={-1} aria-labelledby="agent-heading">
       <div className="system-line system-heading">
         <div>
-          <h3 id="agent-heading">Agent defaults</h3>
+          <h3 id="agent-heading">{uiText('Agent defaults')}</h3>
           <p className="agent-subtitle">
-            Choose the agent for previews, Find problems, new runs and new routines.
-          </p>
+            {uiText('Choose the agent for previews, Find problems, new runs and new routines.')}</p>
         </div>
         <div className="agent-feedback" role="status" aria-atomic="true">
           {pending ? (
             <>
-              <Orbit /> Updating…
-            </>
+              <Orbit /> {uiText('Updating…')}</>
           ) : receipt?.version === confirmed.version ? (
             <>
-              <Check size={13} /> Updated · v{receipt.version}
+              <Check size={13} /> {uiText('Updated · v')}{receipt.version}
               {previous && (
                 <button type="button" onClick={() => void update(() => previous, true)}>
                   <Undo2 size={13} />
-                  Undo
-                </button>
+                  {uiText('Undo')}</button>
               )}
             </>
           ) : confirmed.version ? (
@@ -402,10 +399,9 @@ export function AgentSettings({
           {error}
         </p>
       )}
-      {canManageVM && accountError && (
+      {local && accountError && (
         <p className="agent-save-error" role="alert">
-          VM account status unavailable. Retrying…
-        </p>
+          {uiText('Container account status unavailable. Retrying…')}</p>
       )}
       <div className="quota-grid">
         {providers.map((id) => {
@@ -419,6 +415,8 @@ export function AgentSettings({
             <article
               className={'card quota-card quota-' + id}
               key={id}
+              id={'system-' + id}
+              tabIndex={-1}
               data-default={selected}
               aria-label={name}
             >
@@ -428,15 +426,15 @@ export function AgentSettings({
                   <Tooltip.Root>
                     <Tooltip.Trigger className="runtime-hint" data-installed={runtime.installed}>
                       {!runtime.installed
-                        ? 'CLI missing'
+                        ? uiText('CLI missing')
                         : runtime.activeCount
                           ? runtime.activeCount + ' active'
-                          : 'Installed'}
+                          : uiText('Installed')}
                     </Tooltip.Trigger>
                     <Tooltip.Portal>
                       <Tooltip.Positioner sideOffset={6} className="ui-positioner">
                         <Tooltip.Popup className="runtime-tip">
-                          {runtime.path || 'No local CLI path detected'}
+                          {runtime.path || uiText('No local CLI path detected')}
                         </Tooltip.Popup>
                       </Tooltip.Positioner>
                     </Tooltip.Portal>
@@ -455,8 +453,7 @@ export function AgentSettings({
                   {selected ? (
                     <>
                       <Check size={13} strokeWidth={2.5} />
-                      Default
-                    </>
+                      {uiText('Default')}</>
                   ) : runtime.installed ? (
                     'Set default'
                   ) : (
@@ -464,22 +461,14 @@ export function AgentSettings({
                   )}
                 </button>
               </div>
-              {runtime.vmAuthConfigured !== undefined && (canManageVM ? (
+              {runtime.vmAuthConfigured !== undefined && (
                 <VmConnection
                   provider={id}
                   configured={runtime.vmAuthConfigured}
-                  state={id === 'codex' ? undefined : accounts?.[id]}
-                  onAction={accountAction}
+                  state={local && id !== 'codex' ? accounts?.[id] : undefined}
+                  onAction={local ? accountAction : undefined}
                 />
-              ) : (
-                <div className="vm-connection" data-connected={runtime.vmAuthConfigured}>
-                  <div className="vm-status" role="status">
-                    <span>Apple VM</span>
-                    <span>{runtime.vmAuthConfigured ? 'Configured' : 'Not ready'}</span>
-                  </div>
-                  <small>Manage VM accounts on the Mac running Rodeo.</small>
-                </div>
-              ))}
+              )}
               <fieldset
                 className="agent-options"
                 disabled={!confirmed.version}
@@ -492,7 +481,7 @@ export function AgentSettings({
                   change={(model) => change({ model })}
                 />
                 <label className="agent-option">
-                  <span>Effort</span>
+                  <span>{uiText('Effort')}</span>
                   <Picker
                     label={name + ' reasoning effort'}
                     value={effort}
@@ -500,7 +489,7 @@ export function AgentSettings({
                     options={[
                       {
                         value: '',
-                        label: 'CLI default',
+                        label: uiText('CLI default'),
                         detail: 'Let ' + name + ' choose the reasoning effort.',
                       },
                       ...agentEfforts[id].map((level) => ({ value: level, label: effortLabel(level) })),
@@ -514,8 +503,8 @@ export function AgentSettings({
         })}
       </div>
       <p className="agent-note">
-        Previews run with tools disabled. Existing routines keep their assigned agent.
-      </p>
+        {uiText('Previews run with tools disabled. Existing routines keep their assigned agent.')}</p>
+      <AcpSettings agents={snapshot.acpAgents} refresh={refreshSnapshot} />
     </section>
   );
 }

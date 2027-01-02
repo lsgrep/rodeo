@@ -28,13 +28,13 @@ export function loginPort(provider: Account, raw: string) {
 export function openBrowser(url: string) {
   // No shell, browser history in Rodeo, request logging or provider output.
   return new Promise<void>((resolve, reject) => {
-    execFile('/usr/bin/open', [url], { timeout: 10000 }, (err) =>
+    execFile(process.platform === 'linux' ? '/usr/bin/xdg-open' : '/usr/bin/open', [url], { timeout: 10000 }, (err) =>
       err ? reject(Error('Unable to open the browser.')) : resolve()
     );
   });
 }
 
-// The browser returns to the same loopback port on macOS. Splice the TCP
+// The browser returns to the same loopback port on the host. Splice the TCP
 // connections without interpreting, logging or persisting authorization codes.
 export function signInBridge(
   provider: Account,

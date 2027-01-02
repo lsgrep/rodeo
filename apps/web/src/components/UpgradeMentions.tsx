@@ -1,5 +1,6 @@
+import { uiText } from '../workspaceText';
 import { Button } from './ui/button';
-import { Textarea } from './ui/textarea';
+import { PromptInput } from './PromptInput';
 import { useLayoutEffect, useRef, useState, type ClipboardEventHandler, type ReactNode } from 'react';
 import {
   initialMrReview,
@@ -21,7 +22,7 @@ interface Choice extends DefinitionRef {
 }
 
 export function mentionChoices(
-  snapshot: Pick<DashboardSnapshot, 'projects' | 'goals' | 'routines' | 'rules' | 'savedChecks' | 'mrReview'>
+  snapshot: Pick<DashboardSnapshot, 'projects' | 'goals' | 'routines' | 'rules' | 'mrReview'>
 ): Choice[] {
   const rows: Choice[] = [];
   const projectNames = new Map(snapshot.projects.map((p) => [p.id, p.name]));
@@ -34,13 +35,12 @@ export function mentionChoices(
     add('routine', r.id, r.title, projectNames.get(r.projectId) || 'All projects');
   for (const p of snapshot.projects) add('project', p.id, p.name);
   for (const r of snapshot.rules) add('rule', r.id, r.title, r.targetRepo.split('/').pop());
-  for (const c of snapshot.savedChecks) add('check', c.id, c.title, projectNames.get(c.projectId));
   const mrChecks = (snapshot.mrReview ?? initialMrReview).checks.filter((c) => c.enabled);
   add(
     'mr_review',
     'defaults',
     'Merge request review',
-    mrChecks.map((c) => c.title).join(', ') || 'GitLab merge request review checks'
+    ['GitHub PRs and GitLab MRs', ...mrChecks.map((c) => c.title)].join(' · ')
   );
   add('agent', 'defaults', 'Agent defaults', 'Default provider, models and reasoning effort');
   const counts = new Map<string, number>();
@@ -66,11 +66,13 @@ export function searchMentions<T extends LaunchReference>(choices: T[], term: st
   const primary: T[] = [];
   const related: T[] = [];
   for (const c of choices) {
-    const name = (referenceNames[c.kind] + ' ' + c.title).toLowerCase();
+    // Keep saved MR mention tokens valid while giving PR searches the same priority.
+    const kind = c.kind === 'mr_review' ? 'mr review pr pull request' : referenceNames[c.kind].toLowerCase();
+    const name = kind + ' ' + c.title.toLowerCase();
     const alias = searchAliases[c.kind] ?? '';
     const all = name + ' ' + (c.context + ' ' + c.id + ' ' + alias).toLowerCase();
     if (
-      referenceNames[c.kind].toLowerCase().split(' ').includes(words[0]) &&
+      kind.split(' ').includes(words[0]) &&
       words.every((word) => all.includes(word))
     )
       exact.push(c);
@@ -86,7 +88,7 @@ export function resolveMentions(text: string, choices: Choice[], scope?: Definit
   const missing = scope && !selected.some((c) => refKey(c) === refKey(scope));
   const unresolved =
     !!missing ||
-    /@\[|\[(?:Goal|Project|Routine|Shared rule|Saved check|MR review|System) · |(^|[\s(,])@(?:[\p{L}\d_-]|$|\s)/u.test(rest);
+    /@\[|\[(?:Goal|Project|Routine|Shared rule|MR review|System) · |(^|[\s(,])@(?:[\p{L}\d_-]|$|\s)/u.test(rest);
   return { selected, unresolved, hasRequest: !!rest.trim() };
 }
 
@@ -153,14 +155,6 @@ export function UpgradeMentions({
     el.setSelectionRange(next.position, next.position);
     if (next.open) locate(el);
   });
-  const chat = !!composer?.chat;
-  useLayoutEffect(() => {
-    const el = input.current;
-    if (!chat || !el) return;
-    el.style.height = 'auto';
-    el.style.height = `${el.scrollHeight}px`;
-    el.style.overflowY = el.scrollHeight > el.clientHeight ? 'auto' : 'hidden';
-  }, [chat, value]);
   function replace(start: number, end: number, insert: string) {
     const next = value.slice(0, start) + insert + value.slice(end);
     caret.current = { position: start + insert.length, open: insert.endsWith('@') };
@@ -177,8 +171,8 @@ export function UpgradeMentions({
         {!composer && <label htmlFor={inputId}>{label}</label>}
         <Button
           type="button"
-          aria-label={composer ? 'Mention a workspace item' : undefined}
-          title={composer ? 'Mention a workspace item' : undefined}
+          aria-label={composer ? uiText('Mention a workspace item') : undefined}
+          title={composer ? uiText('Mention a workspace item') : undefined}
           variant={composer ? 'ghost' : 'outline'}
           size="sm"
           disabled={disabled}
@@ -194,7 +188,7 @@ export function UpgradeMentions({
             replace(start, el.selectionEnd, start && !/\s/.test(value[start - 1]) ? ' @' : '@');
           }}
         >
-          {composer ? '@' : '@ Mention'}
+          {composer ? '@' : uiText('@ Mention')}
         </Button>
       </div>
       <div
@@ -203,15 +197,16 @@ export function UpgradeMentions({
           if (!e.currentTarget.contains(e.relatedTarget)) setQuery(undefined);
         }}
       >
-        <Textarea
-          ref={input}
+        <PromptInput
+          input={input}
           id={inputId}
-          rows={chat ? 1 : 3}
+          chat={!!composer?.chat}
+          submitOnEnter={!!composer}
+          onSend={onPreview}
           className={composer ? 'mention-text composer-input' : 'mention-text'}
-          aria-label={composer ? composer.label ?? 'Task description' : undefined}
+          aria-label={composer ? composer.label ?? uiText('Task description') : undefined}
           onPaste={composer?.onPaste}
-          disabled={disabled && !chat}
-          readOnly={disabled && chat}
+          disabled={disabled}
           placeholder={placeholder}
           value={value}
           aria-autocomplete="list"
@@ -226,7 +221,6 @@ export function UpgradeMentions({
             if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) locate(e.currentTarget);
           }}
           onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing) return;
             const { selectionStart, selectionEnd } = e.currentTarget;
             if (composer && selectionStart === selectionEnd && e.key === 'Backspace') {
               const before = value.slice(0, selectionStart).replace(/ $/, '');
@@ -263,10 +257,6 @@ export function UpgradeMentions({
               e.preventDefault();
               return;
             }
-            if ((composer ? !e.shiftKey : e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-              e.preventDefault();
-              onPreview();
-            }
           }}
         />
         <MentionHighlights input={input} value={value} refs={selected} />
@@ -275,7 +265,7 @@ export function UpgradeMentions({
           <div
             className="mention-options"
             role="listbox"
-            aria-label={composer ? 'Workspace references' : 'Definitions'}
+            aria-label={composer ? uiText('Workspace references') : uiText('Definitions')}
             id={optionsId}
             ref={menu}
             onScroll={(e) => {
@@ -302,14 +292,13 @@ export function UpgradeMentions({
                 <small>{c.context}</small>
               </button>
             ))}
-            {!matches.length && <p>{composer?.message || 'No matches. Search by name, type or project.'}</p>}
+            {!matches.length && <p>{composer?.message || uiText('No matches. Search by name, type or project.')}</p>}
           </div>
         )}
       </div>
       {scope && !selected.some((c) => refKey(c) === refKey(scope)) && (
         <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => onChange(value)}>
-          Remove missing target
-        </Button>
+          {uiText('Remove missing target')}</Button>
       )}
       {selected.length > 0 && (
         <MentionArtifacts
@@ -323,8 +312,8 @@ export function UpgradeMentions({
       {composer && selected.some((c) => c.kind === 'run' || c.kind === 'pipeline') && (
         <p className="section-hint">
           {selected.some((c) => c.kind === 'pipeline')
-            ? 'The agent can inspect all pipeline stages, task results and saved conversations.'
-            : 'The agent can inspect the saved conversations for these runs.'}
+            ? uiText('The agent can inspect all pipeline stages, task results and saved conversations.')
+            : uiText('The agent can inspect the saved conversations for these runs.')}
         </p>
       )}
     </>

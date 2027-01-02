@@ -1,8 +1,18 @@
-import { useEffect, useMemo, useState } from 'react';
+import { uiText } from '../workspaceText';
+import { SnapshotControls } from './SnapshotControls';
+import { FileMedia } from './FileMedia';
+import { FileTextPreview } from './FilePreviewDrawer';
+import { FilePreviewError } from './FilePreviewError';
+import { isHtmlFile } from './HtmlPreview';
+import { SnapshotMarkdown } from './SnapshotMarkdown';
+import { useEffect, useMemo, useReducer, useState } from 'react';
 import { Check, Workflow } from 'lucide-react';
 import {
-  agentNames,
+  agentName,
   buildPipelinePreset,
+  initialAgents,
+  type AgentDefaults,
+  type AgentOptions,
   type LiveRunProgress,
   type Pipeline,
   type PipelineJudgment,
@@ -10,19 +20,21 @@ import {
   type PipelineStage,
   type PipelineStageKind,
   type PipelineTask,
-  type ProviderId,
+  type ProviderId, type RunProvider, type AcpAgent,
   type SoloSession,
   type StageWorkspacePolicy,
 } from '@rodeo/protocol';
-import { api } from '../api';
-import { Picker, Segments, agentOptions } from './Controls';
-import { ProviderGlyph, ProviderTag, RodeoIcon } from './Icons';
+import { api, pipelineFiles, type WorkspaceFile } from '../api';
+import { Picker, Segments, agentOptions, acpOptions } from './Controls';
+import { EffortGauge, ProviderGlyph, ProviderTag, RodeoIcon } from './Icons';
+import { PipelineAgentModelPicker, isBuiltInProvider, modelOptionSummary } from './LaunchOptions';
 import { MarkdownView } from './MarkdownView';
 import { TopologyCanvas } from './TopologyCanvas';
 import type { TopologyEditor } from './TopologyInspector';
+import { RunContext } from './RunContext';
 import { Transcript } from './Transcript';
 import { WorkspaceDiff } from './WorkspaceDiff';
-import { Button } from './ui/button';
+import { ActionButton, Button } from './ui/button';
 import { Input } from './ui/input';
 import './pipeline.css';
 
@@ -95,19 +107,19 @@ function describeOrchestrationDecision(pipeline: Pipeline): {
   if (integrateStage && scopedTasks.length >= 2) {
     const scopeList = scopedTasks
       .map((t) => {
-        const prov = t.provider && t.provider !== 'deferred' ? agentNames[t.provider] : 'Agent';
+        const prov = t.provider && t.provider !== 'deferred' ? agentName(t.provider) : 'Agent';
         return `${prov} (${t.allowedPaths!.join(', ')})`;
       })
       .join(', ');
     const integratorTask = integrateStage.tasks[0];
     const integratorName =
       integratorTask?.provider && integratorTask.provider !== 'deferred'
-        ? agentNames[integratorTask.provider]
+        ? agentName(integratorTask.provider)
         : 'Integrator';
     const auditorTask = judgeStage?.tasks[0];
     const auditorName =
       auditorTask?.provider && auditorTask.provider !== 'deferred'
-        ? agentNames[auditorTask.provider]
+        ? agentName(auditorTask.provider)
         : undefined;
     return {
       hasDownstreamIntegration: true,
@@ -126,7 +138,7 @@ function describeOrchestrationDecision(pipeline: Pipeline): {
 
   if (firstWork && firstWork.tasks.length >= 2 && !integrateStage) {
     const names = firstWork.tasks
-      .map((t) => (t.provider && t.provider !== 'deferred' ? agentNames[t.provider] : t.label))
+      .map((t) => (t.provider && t.provider !== 'deferred' ? agentName(t.provider) : t.label))
       .join(', ');
     return {
       hasDownstreamIntegration: false,
@@ -158,6 +170,9 @@ function isAuditJudgment(stage: PipelineStage, j: PipelineJudgment): boolean {
 
 interface PipelineWorkspaceProps {
   pipeline: Pipeline;
+  acpAgents?: AcpAgent[];
+  agentDefaults?: AgentDefaults;
+  agentModels?: Partial<Record<ProviderId, string[]>>;
   liveProgressMap: Record<string, LiveRunProgress>;
   defaultProvider: ProviderId;
   onUpdated: () => Promise<void> | void;
@@ -167,12 +182,17 @@ interface PipelineWorkspaceProps {
 
 export function PipelineWorkspace({
   pipeline,
+  acpAgents,
+  agentDefaults,
+  agentModels,
   liveProgressMap,
   defaultProvider,
   onUpdated,
   onSwitchedToSolo,
   notify,
 }: PipelineWorkspaceProps) {
+  const taskOptions = [...agentOptions, ...acpOptions(acpAgents, !!pipeline.imagePaths?.length)];
+  const fileSource = (taskId: string) => pipelineFiles(pipeline.id, taskId);
   const [editingTopology, setEditingTopology] = useState(pipeline.status === 'draft');
   const [localStages, setLocalStages] = useState<PipelineStage[]>(pipeline.stages);
   const [localCriteria, setLocalCriteria] = useState<string[]>(pipeline.criteria);
@@ -186,23 +206,20 @@ export function PipelineWorkspace({
   const [saving, setSaving] = useState(false);
   const [executing, setExecuting] = useState(false);
 
-  const [judgeChoice, setJudgeChoice] = useState<ProviderId>(defaultProvider);
+  const [judgeChoice, setJudgeChoice] = useState<RunProvider>(defaultProvider);
+  const [judgeOptions, setJudgeOptions] = useState<AgentOptions>({ model: '', effort: '' });
   const [judgeFocus, setJudgeFocus] = useState('');
-  const [synthProvider, setSynthProvider] = useState<ProviderId>(defaultProvider);
+  const [synthProvider, setSynthProvider] = useState<RunProvider>(defaultProvider);
+  const [synthOptions, setSynthOptions] = useState<AgentOptions>({ model: '', effort: '' });
 
   // Full-width Deliverable / File / Diff / Transcript Inspector (never crushes overview into 500px!)
   const [inspectedTaskId, setInspectedTaskId] = useState<string | null>(null);
   const [readerTab, setReaderTab] = useState<ReaderTab>('report');
-  const [selectedFilePath, setSelectedFilePath] = useState<string>('');
-  const [filePreview, setFilePreview] = useState<{
-    loading: boolean;
-    path: string;
-    content: string;
-    truncated?: boolean;
-    binary?: boolean;
-    entries?: string[];
-    error?: string;
-  } | null>(null);
+  const [{ path: selectedFilePath, parentId }, selectFile] = useState<{ path: string; parentId?: string }>({ path: '' });
+  const setSelectedFilePath = (path: string, parentId?: string) => selectFile({ path, parentId });
+  const [filePreview, setFilePreview] = useState<WorkspaceFile>();
+  const [fileError, setFileError] = useState<Error>();
+  const [fileRevision, refreshFile] = useReducer(n => n + 1, 0);
   const [inspectedSolo, setInspectedSolo] = useState<SoloSession | null>(null);
 
   const allTasks = useMemo(() => pipeline.stages.flatMap((s) => s.tasks), [pipeline.stages]);
@@ -252,6 +269,7 @@ export function PipelineWorkspace({
   }, [inspectedTaskId]);
 
   const inspectedTask = inspectedTaskId ? taskById.get(inspectedTaskId) : undefined;
+  const inspectedLive = inspectedTask?.sessionId ? liveProgressMap[inspectedTask.sessionId] : undefined;
   const inspectedStage = useMemo(
     () =>
       inspectedTask
@@ -260,6 +278,7 @@ export function PipelineWorkspace({
     [pipeline.stages, inspectedTask]
   );
 
+  const inspectedStep = inspectedLive && Math.floor(inspectedLive.stepCount / 4);
   useEffect(() => {
     if (!inspectedTask?.sessionId || readerTab !== 'transcript') return;
     let cancelled = false;
@@ -276,49 +295,33 @@ export function PipelineWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [inspectedTask?.id, inspectedTask?.sessionId, readerTab, pipeline.updatedAt]);
+  }, [inspectedTask?.id, inspectedTask?.sessionId, readerTab, pipeline.updatedAt, inspectedStep]);
 
   useEffect(() => {
     if (!inspectedTask || readerTab !== 'files') return;
     const files = inspectedTask.approachCard?.filesChanged || [];
     const targetPath = selectedFilePath || files[0] || '';
-    if (!targetPath) {
-      setFilePreview(null);
-      return;
-    }
+    setFileError(undefined);
+    setFilePreview(undefined);
+    if (!targetPath) return;
     let cancelled = false;
-    setFilePreview({ loading: true, path: targetPath, content: '' });
     void api
-      .getPipelineTaskFile(pipeline.id, inspectedTask.id, targetPath)
+      .getWorkspaceFile(pipelineFiles(pipeline.id, inspectedTask.id), targetPath, undefined, parentId)
       .then((res) => {
         if (cancelled) return;
         if (res.isDirectory && res.entries && res.entries.length === 1) {
-          setSelectedFilePath(res.entries[0]);
+          setSelectedFilePath(res.entries[0], res.id);
           return;
         }
-        setFilePreview({
-          loading: false,
-          path: res.path,
-          content: res.content,
-          truncated: res.truncated,
-          binary: res.binary,
-          entries: res.entries,
-        });
+        setFilePreview(res);
       })
-      .catch((err: any) => {
-        if (!cancelled) {
-          setFilePreview({
-            loading: false,
-            path: targetPath,
-            content: '',
-            error: err?.message || 'Could not load deliverable file.',
-          });
-        }
+      .catch((err: Error) => {
+        if (!cancelled) setFileError(err);
       });
     return () => {
       cancelled = true;
     };
-  }, [pipeline.id, inspectedTask?.id, readerTab, selectedFilePath]);
+  }, [pipeline.id, inspectedTask?.id, readerTab, selectedFilePath, parentId, fileRevision]);
 
   const openTaskInReader = (task: PipelineTask, tab: ReaderTab, filePath?: string) => {
     setInspectedTaskId(task.id);
@@ -352,7 +355,7 @@ export function PipelineWorkspace({
       await onUpdated();
       notify(`Switched topology to ${pattern.replace('_', ' & ')}`);
     } catch (err: any) {
-      notify(err?.message || 'Could not switch preset.');
+      notify(err?.message || uiText('Could not switch preset.'));
     } finally {
       setSaving(false);
     }
@@ -372,7 +375,7 @@ export function PipelineWorkspace({
       await onUpdated();
       notify(`Saved Pipeline Plan (v${pipeline.planRevision + 1})`);
     } catch (err: any) {
-      notify(err?.message || 'Could not save plan.');
+      notify(err?.message || uiText('Could not save plan.'));
     } finally {
       setSaving(false);
     }
@@ -397,9 +400,9 @@ export function PipelineWorkspace({
       );
       setEditingTopology(false);
       await onUpdated();
-      notify(pipeline.status === 'draft' ? 'Executing Pipeline…' : 'Resumed Pipeline stage…');
+      notify(pipeline.status === 'draft' ? uiText('Executing Pipeline…') : uiText('Resumed Pipeline stage…'));
     } catch (err: any) {
-      notify(err?.message || 'Could not execute pipeline.');
+      notify(err?.message || uiText('Could not execute pipeline.'));
     } finally {
       setExecuting(false);
     }
@@ -413,9 +416,9 @@ export function PipelineWorkspace({
       await api.iteratePipelineTopology(pipeline.id, prompt, iterateProvider);
       setIterateInput('');
       await onUpdated();
-      notify('Updated pipeline topology from your instructions');
+      notify(uiText('Updated pipeline topology from your instructions'));
     } catch (err: any) {
-      notify(err?.message || 'Topology iteration failed.');
+      notify(err?.message || uiText('Topology iteration failed.'));
     } finally {
       setIterating(false);
     }
@@ -426,14 +429,15 @@ export function PipelineWorkspace({
     try {
       await api.runPipelineJudge(pipeline.id, {
         provider: judgeChoice,
+        agentOptions: judgeOptions.model || judgeOptions.effort ? judgeOptions : undefined,
         instruction: judgeFocus.trim() || undefined,
         addAsSecondOpinion,
       });
       setJudgeFocus('');
       await onUpdated();
-      notify(`Dispatched ${agentNames[judgeChoice]} as Judge`);
+      notify(`Dispatched ${agentName(judgeChoice)} as Judge`);
     } catch (err: any) {
-      notify(err?.message || 'Could not start Judge.');
+      notify(err?.message || uiText('Could not start Judge.'));
     } finally {
       setExecuting(false);
     }
@@ -445,7 +449,7 @@ export function PipelineWorkspace({
       await onUpdated();
       notify(`Promoted "${task.label}" as the Pipeline deliverable`);
     } catch (err: any) {
-      notify(err?.message || 'Could not promote solution.');
+      notify(err?.message || uiText('Could not promote solution.'));
     }
   };
 
@@ -454,14 +458,15 @@ export function PipelineWorkspace({
     try {
       await api.synthesizePipeline(pipeline.id, {
         provider: synthProvider,
+        agentOptions: synthOptions.model || synthOptions.effort ? synthOptions : undefined,
         sourceTaskIds,
         instruction: planText,
         autoExecute: true,
       });
       await onUpdated();
-      notify(`Dispatched ${agentNames[synthProvider]} to execute revision / synthesis stage`);
+      notify(`Dispatched ${agentName(synthProvider)} to execute revision / synthesis stage`);
     } catch (err: any) {
-      notify(err?.message || 'Could not start synthesis stage.');
+      notify(err?.message || uiText('Could not start synthesis stage.'));
     } finally {
       setExecuting(false);
     }
@@ -484,8 +489,8 @@ export function PipelineWorkspace({
         id,
         label:
           stage.kind === 'judge'
-            ? `${agentNames[nextProv]} Judge`
-            : `${agentNames[nextProv]} Contender ${nextNum}`,
+            ? `${agentName(nextProv)} Judge`
+            : `${agentName(nextProv)} Contender ${nextNum}`,
         provider: nextProv,
         instruction: stage.tasks[0]?.instruction || 'Solve the stage objective independently.',
         status: 'draft',
@@ -521,7 +526,7 @@ export function PipelineWorkspace({
       tasks: [
         {
           id: `${sid}-t1`,
-          label: kind === 'judge' ? 'Arbiter / Judge' : `${agentNames[defaultProvider]} Task`,
+          label: kind === 'judge' ? uiText('Arbiter / Judge') : `${agentName(defaultProvider)} Task`,
           provider: kind === 'judge' ? 'deferred' : defaultProvider,
           instruction:
             kind === 'judge'
@@ -537,6 +542,9 @@ export function PipelineWorkspace({
   };
 
   const topologyEditor: TopologyEditor = {
+    taskOptions,
+    agentDefaults,
+    agentModels,
     stages: localStages,
     objective: localObjective,
     criteria: localCriteria,
@@ -589,14 +597,13 @@ export function PipelineWorkspace({
         <div className="pipeline-inspector-topbar">
           <div className="meta-inline" style={{ gap: 10, flexWrap: 'wrap' }}>
             <Button variant="outline" size="sm" onClick={() => setInspectedTaskId(null)}>
-              ← Overview
-            </Button>
+              {uiText('← Overview')}</Button>
 
-            <div className="pipeline-reader-switcher" role="tablist" aria-label="Switch agent">
+            <div className="pipeline-reader-switcher" role="tablist" aria-label={uiText('Switch agent')}>
               {completedOrActiveTasks.map((t) => {
                 const active = t.id === inspectedTask.id;
                 const provName =
-                  t.provider && t.provider !== 'deferred' ? agentNames[t.provider] : '';
+                  t.provider && t.provider !== 'deferred' ? agentName(t.provider) : '';
                 return (
                   <button
                     key={t.id}
@@ -628,7 +635,7 @@ export function PipelineWorkspace({
           </div>
 
           <Segments
-            label="Inspector view"
+            label={uiText('Inspector view')}
             value={readerTab}
             onChange={(next) => {
               setReaderTab(next);
@@ -637,14 +644,14 @@ export function PipelineWorkspace({
               }
             }}
             options={[
-              { value: 'report', label: 'Report' },
+              { value: 'report', label: uiText('Report') },
               ...(inspectedFiles.length > 0
                 ? [{ value: 'files' as ReaderTab, label: `Files (${inspectedFiles.length})` }]
                 : []),
-              ...(inspectedTask.worktreePath
-                ? [{ value: 'diff' as ReaderTab, label: 'Diff' }]
+              ...(inspectedTask.worktreePath && inspectedTask.worktreeSetup?.status !== 'removed'
+                ? [{ value: 'diff' as ReaderTab, label: uiText('Diff') }]
                 : []),
-              { value: 'transcript', label: 'Transcript' },
+              { value: 'transcript', label: uiText('Transcript') },
             ]}
           />
         </div>
@@ -662,7 +669,7 @@ export function PipelineWorkspace({
                 </div>
                 {inspectedFiles.length > 0 && (
                   <div className="meta-inline" style={{ gap: 5, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Files:</span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{uiText('Files:')}</span>
                     {inspectedFiles.map((fp) => (
                       <button
                         key={fp}
@@ -678,9 +685,10 @@ export function PipelineWorkspace({
               </div>
 
               {inspectedReportMarkdown ? (
-                <MarkdownView content={inspectedReportMarkdown} />
+                <MarkdownView source={fileSource(inspectedTask.id)} content={inspectedReportMarkdown} />
               ) : inspectedTask.approachCard ? (
                 <MarkdownView
+                  source={fileSource(inspectedTask.id)}
                   content={[
                     `### Summary\n${inspectedTask.approachCard.summary}`,
                     `### Approach\n${inspectedTask.approachCard.mechanism}`,
@@ -688,7 +696,7 @@ export function PipelineWorkspace({
                   ].join('\n\n')}
                 />
               ) : (
-                <div className="transcript-empty">No report output recorded yet.</div>
+                <div className="transcript-empty">{uiText('No report output recorded yet.')}</div>
               )}
             </div>
           )}
@@ -711,32 +719,61 @@ export function PipelineWorkspace({
                 </div>
               )}
 
-              {!filePreview || filePreview.loading ? (
-                <div className="transcript-empty">Loading deliverable file…</div>
-              ) : filePreview.error ? (
-                <div className="transcript-empty">{filePreview.error}</div>
+              {filePreview && (filePreview.version || filePreview.snapshots.length > 0) && (
+                <SnapshotControls
+                  key={filePreview.id}
+                  source={fileSource(inspectedTask.id)}
+                  file={filePreview}
+                  onChange={next => setFilePreview(current => current?.id === next.id ? next : current)}
+                  onRemoved={refreshFile}
+                />
+              )}
+              {fileError ? (
+                <FilePreviewError error={fileError} retry={refreshFile} />
+              ) : !filePreview ? (
+                <div className="transcript-empty">{uiText('Loading deliverable file…')}</div>
               ) : filePreview.entries && filePreview.entries.length > 0 ? (
                 <div className="pipeline-reader-prose">
-                  <div className="pipeline-eyebrow">Files inside {filePreview.path}</div>
+                  <div className="pipeline-eyebrow">{uiText('Files inside')} {filePreview.path}</div>
                   <div className="pipeline-file-chips">
                     {filePreview.entries.map((entry) => (
                       <button
                         key={entry}
                         type="button"
                         className="pipeline-file-chip mono"
-                        onClick={() => setSelectedFilePath(entry)}
+                        onClick={() => setSelectedFilePath(entry, filePreview.id)}
                       >
                         {entry}
                       </button>
                     ))}
                   </div>
                 </div>
+              ) : filePreview.mediaType ? (
+                <FileMedia key={filePreview.id} source={fileSource(inspectedTask.id)} file={filePreview} retry={refreshFile} />
               ) : filePreview.binary ? (
-                <div className="transcript-empty">Binary file ({filePreview.path}).</div>
+                <div className="transcript-empty">{uiText('Binary file (')}{filePreview.path}).</div>
+              ) : isHtmlFile(filePreview.path) && !filePreview.isDirectory ? (
+                <div className="pipeline-reader-prose">
+                  <div className="mono pipeline-file-heading">{filePreview.path}</div>
+                  {filePreview.content ? (
+                    <div className="pipeline-html-preview">
+                      <FileTextPreview key={filePreview.id} file={filePreview} />
+                    </div>
+                  ) : <p className="file-notice" role="status">{uiText('This file is empty.')}</p>}
+                </div>
               ) : /\.(md|mdx|markdown)$/i.test(filePreview.path) ? (
                 <div className="pipeline-reader-prose">
                   <div className="mono pipeline-file-heading">{filePreview.path}</div>
-                  <MarkdownView content={filePreview.content} />
+                  {filePreview.snapshot ? (
+                    <SnapshotMarkdown content={filePreview.content} />
+                  ) : (
+                    <MarkdownView
+                      source={fileSource(inspectedTask.id)}
+                      filePath={filePreview.path}
+                      parentId={filePreview.id}
+                      content={filePreview.content}
+                    />
+                  )}
                 </div>
               ) : (
                 <div className="pipeline-reader-prose">
@@ -762,24 +799,24 @@ export function PipelineWorkspace({
               />
             ) : (
               <div className="transcript-empty">
-                This stage ran in read-only mode (no git worktree diff).
-              </div>
+                {uiText('This stage ran in read-only mode (no git worktree diff).')}</div>
             ))}
 
           {readerTab === 'transcript' &&
-            (inspectedSolo ? (
+            (inspectedSolo && inspectedSolo.id === inspectedTask.sessionId ? (
               <div className="reading-column">
+                <RunContext session={inspectedSolo} live={inspectedLive} />
                 <Transcript
+                  source={fileSource(inspectedTask.id)}
                   messages={inspectedSolo.messages || []}
+                  session={inspectedSolo}
                   highlight=""
                   mode="compact"
-                  live={
-                    inspectedTask.sessionId ? liveProgressMap[inspectedTask.sessionId] : undefined
-                  }
+                  live={inspectedLive}
                 />
               </div>
             ) : (
-              <div className="transcript-empty">Loading agent execution transcript…</div>
+              <div className="transcript-empty">{uiText('Loading agent execution transcript…')}</div>
             ))}
         </div>
       </div>
@@ -798,7 +835,7 @@ export function PipelineWorkspace({
           style={{
             gridTemplateColumns: `repeat(${Math.max(1, pipeline.stages.length)}, minmax(0, 1fr))`,
           }}
-          aria-label="Pipeline stages"
+          aria-label={uiText('Pipeline stages')}
         >
           {pipeline.stages.map((s) => {
             const judgeVerdict =
@@ -823,13 +860,13 @@ export function PipelineWorkspace({
                 </div>
                 <div className="pipeline-step-sub">
                   {workspaceBadgeLabel(s.workspacePolicy)} ·{' '}
-                  {s.tasks.length === 1 ? '1 agent' : `${s.tasks.length} parallel`}
+                  {s.tasks.length === 1 ? uiText('1 agent') : `${s.tasks.length} parallel`}
                   {stepState === 'changes_requested'
-                    ? ' · Changes requested'
+                    ? (' ' + uiText('· Changes requested'))
                     : s.status === 'completed'
-                      ? ' · Done'
+                      ? (' ' + uiText('· Done'))
                       : s.status === 'running'
-                        ? ' · Running'
+                        ? (' ' + uiText('· Running'))
                         : ''}
                 </div>
               </button>
@@ -838,7 +875,7 @@ export function PipelineWorkspace({
         </div>
 
         <div className="pipeline-strategy-head">
-          <span className="pipeline-eyebrow">Strategy</span>
+          <span className="pipeline-eyebrow">{uiText('Strategy')}</span>
 
           <div className="pipeline-banner-actions">
             {pipeline.status === 'draft' && (
@@ -855,16 +892,16 @@ export function PipelineWorkspace({
                       true
                     );
                     await onUpdated();
-                    notify(`Switched to Solo Run (${agentNames[defaultProvider]})`);
+                    notify(`Switched to Solo Run (${agentName(defaultProvider)})`);
                     onSwitchedToSolo?.(res.run?.id || res.targetId);
                   } catch (err: any) {
-                    notify(err?.message || 'Could not switch to Solo run.');
+                    notify(err?.message || uiText('Could not switch to Solo run.'));
                   } finally {
                     setExecuting(false);
                   }
                 }}
               >
-                Run as Solo ({agentNames[defaultProvider]})
+                {uiText('Run as Solo (')}{agentName(defaultProvider)})
               </Button>
             )}
 
@@ -883,7 +920,7 @@ export function PipelineWorkspace({
                     notify(`Restored plan revision v${prevRev}`);
                   }}
                 >
-                  Undo (v{pipeline.planHistory.at(-2)?.revision})
+                  {uiText('Undo (v')}{pipeline.planHistory.at(-2)?.revision})
                 </Button>
               )}
 
@@ -895,12 +932,10 @@ export function PipelineWorkspace({
               >
                 {editingTopology ? (
                   <>
-                    <Check size={13.5} /> Done Editing
-                  </>
+                    <Check size={13.5} /> {uiText('Done Editing')}</>
                 ) : (
                   <>
-                    <Workflow size={13.5} /> Edit Strategy
-                  </>
+                    <Workflow size={13.5} /> {uiText('Edit Strategy')}</>
                 )}
               </Button>
             )}
@@ -912,22 +947,22 @@ export function PipelineWorkspace({
                 busyLabel={saving && 'Saving…'}
                 onClick={() => void savePlanEdits()}
               >
-                Save Edits
-              </Button>
+                {uiText('Save Edits')}</Button>
             )}
 
             {pipeline.status === 'running' ? (
-              <Button
+              <ActionButton
                 variant="outline"
                 size="sm"
-                onClick={async () => {
+                busyLabel={uiText('Stopping…')}
+                onFailure={notify}
+                action={async () => {
                   await api.stopPipeline(pipeline.id);
                   await onUpdated();
-                  notify('Paused active pipeline stage');
+                  notify(uiText('Paused active pipeline stage'));
                 }}
               >
-                Stop Stage
-              </Button>
+                {uiText('Stop Stage')}</ActionButton>
             ) : pipeline.status === 'draft' ? (
               <Button
                 variant="default"
@@ -935,25 +970,28 @@ export function PipelineWorkspace({
                 busyLabel={executing && 'Launching…'}
                 onClick={() => void handleStartOrResume()}
               >
-                <RodeoIcon name="checkCircle" size={13.5} /> Approve &amp; Launch
-              </Button>
-            ) : pipeline.status === 'paused_at_gate' && !waitingForJudgePick ? (
+                <RodeoIcon name="checkCircle" size={13.5} /> {uiText('Approve & Launch')}</Button>
+            ) : pipeline.status === 'error' || (pipeline.status === 'paused_at_gate' && !waitingForJudgePick) ? (
               <Button
                 variant="default"
                 size="sm"
                 busyLabel={executing && 'Continuing…'}
                 onClick={() => void handleStartOrResume(activeGateStage?.id)}
               >
-                <RodeoIcon name="run" size={13.5} /> Continue Stage
+                <RodeoIcon name="run" size={13.5} /> {pipeline.status === 'error' ? uiText('Retry Stage') : uiText('Continue Stage')}
               </Button>
             ) : null}
           </div>
         </div>
 
         <p className="pipeline-strategy-copy">{orchestrationMeta.explanation}</p>
+        {pipeline.status === 'draft' && pipeline.githubIssue && (
+          <p className="pipeline-strategy-copy">
+            {uiText('Launching will assign')} {pipeline.githubIssue.reference} {uiText('to you and mark it in progress on GitHub.')}</p>
+        )}
 
         {pipeline.criteria.length > 0 && !editingTopology && (
-          <ol className="pipeline-criteria-list" aria-label="Success criteria">
+          <ol className="pipeline-criteria-list" aria-label={uiText('Success criteria')}>
             {pipeline.criteria.map((c, idx) => (
               <li key={idx}>{c}</li>
             ))}
@@ -962,7 +1000,7 @@ export function PipelineWorkspace({
 
         {hasExtendedPrompt && !editingTopology && (
           <details className="pipeline-prompt-disclosure">
-            <summary>Show full problem prompt</summary>
+            <summary>{uiText('Show full problem prompt')}</summary>
             <div className="pipeline-prompt-full">{pipeline.objective}</div>
           </details>
         )}
@@ -993,11 +1031,11 @@ export function PipelineWorkspace({
                   >
                     {auditMode
                       ? isChangesRequested
-                        ? 'Changes Requested'
-                        : 'Approved'
+                        ? uiText('Changes Requested')
+                        : uiText('Approved')
                       : j.recommendation.action === 'synthesize'
-                        ? 'Synthesize Hybrid'
-                        : 'Judge Verdict'}
+                        ? uiText('Synthesize Hybrid')
+                        : uiText('Judge Verdict')}
                   </span>
                   {jt.provider && jt.provider !== 'deferred' && (
                     <ProviderTag provider={jt.provider} />
@@ -1017,7 +1055,7 @@ export function PipelineWorkspace({
                   size="sm"
                   onClick={() => openTaskInReader(jt, 'report')}
                 >
-                  Read Full {auditMode ? 'Audit' : 'Verdict'}
+                  {uiText('Read Full')} {auditMode ? uiText('Audit') : uiText('Verdict')}
                 </Button>
                 <Button
                   variant="ghost"
@@ -1028,8 +1066,7 @@ export function PipelineWorkspace({
                       ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                   }}
                 >
-                  Actions ↓
-                </Button>
+                  {uiText('Actions ↓')}</Button>
               </div>
             </div>
           );
@@ -1038,31 +1075,24 @@ export function PipelineWorkspace({
       {/* DEFERRED JUDGE PICKER GATE */}
       {waitingForJudgePick && (
         <div className="pipeline-judge-card">
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              gap: 12,
-              flexWrap: 'wrap',
-            }}
-          >
+          <div className="pipeline-judge-head">
             <div>
-              <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                Choose Which Agent Will Judge the Candidate Solutions
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Candidates are anonymized (Candidate A, B, …) in randomized order alongside check
-                evidence.
-              </div>
+              <div className="pipeline-judge-title">
+                {uiText('Choose Which Agent Will Judge the Candidate Solutions')}</div>
+              <div className="pipeline-judge-sub">
+                {uiText('Candidates are anonymized (Candidate A, B, …) in randomized order alongside check evidence.')}</div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <Picker
-                className="compact-select"
-                label="Judge agent"
-                value={judgeChoice}
-                onChange={(v) => setJudgeChoice(v as ProviderId)}
-                options={agentOptions}
+            <div className="pipeline-action-group">
+              <PipelineAgentModelPicker
+                label={uiText('Judge agent')}
+                provider={judgeChoice}
+                providerChoices={taskOptions}
+                agentDefaults={agentDefaults}
+                agentModels={agentModels}
+                options={judgeOptions}
+                disabled={executing}
+                onProviderChange={setJudgeChoice}
+                onOptionsChange={setJudgeOptions}
               />
               <Button
                 variant="default"
@@ -1070,14 +1100,13 @@ export function PipelineWorkspace({
                 busyLabel={executing && 'Judging…'}
                 onClick={() => void handleRunJudge(false)}
               >
-                <RodeoIcon name="audit" size={13.5} /> Run {agentNames[judgeChoice]} as Judge
-              </Button>
+                <RodeoIcon name="audit" size={13.5} /> {uiText('Run')} {agentName(judgeChoice)} {uiText('as Judge')}</Button>
             </div>
           </div>
           <Input
             value={judgeFocus}
             onChange={(e) => setJudgeFocus(e.target.value)}
-            placeholder="Optional judging focus (e.g. 'Prioritize unit economics realism, simplicity, and concrete evidence')…"
+            placeholder={uiText('Optional judging focus (e.g. \'Prioritize unit economics realism, simplicity, and concrete evidence\')…')}
           />
         </div>
       )}
@@ -1089,8 +1118,7 @@ export function PipelineWorkspace({
             <div className="pipeline-preset-bar">
               <div className="pipeline-preset-pills">
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginRight: 4 }}>
-                  Quick Reshape:
-                </span>
+                  {uiText('Quick Reshape:')}</span>
                 {(
                   [
                     ['compare', 'Compare Agents + Blinded Judge'],
@@ -1112,7 +1140,7 @@ export function PipelineWorkspace({
                 ))}
               </div>
               <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                Repo: {pipeline.repoPath.split('/').pop()} ({pipeline.baseBranch})
+                {uiText('Repo:')} {pipeline.repoPath.split('/').pop()} ({pipeline.baseBranch})
               </span>
             </div>
           )}
@@ -1129,11 +1157,11 @@ export function PipelineWorkspace({
                   void handleIterateWithAi();
                 }
               }}
-              placeholder="Reshape topology in any language (e.g. 'Make Stage 1 read-only with Claude, Codex & Antigravity, then synthesize')…"
+              placeholder={uiText('Reshape topology in any language (e.g. \'Make Stage 1 read-only with Claude, Codex & Antigravity, then synthesize\')…')}
             />
             <Picker
               className="compact-select"
-              label="Planner"
+              label={uiText('Planner')}
               value={iterateProvider}
               onChange={(v) => setIterateProvider(v as ProviderId)}
               options={agentOptions}
@@ -1145,8 +1173,7 @@ export function PipelineWorkspace({
               busyLabel={iterating && 'Reshaping…'}
               onClick={() => void handleIterateWithAi()}
             >
-              Reshape Topology
-            </Button>
+              {uiText('Reshape Topology')}</Button>
           </div>
 
           <TopologyCanvas editor={topologyEditor} />
@@ -1215,15 +1242,15 @@ export function PipelineWorkspace({
                           >
                             {auditMode
                               ? isChangesRequested
-                                ? 'Audit Decision · Changes Requested'
-                                : 'Audit Decision · Approved'
+                                ? uiText('Audit Decision · Changes Requested')
+                                : uiText('Audit Decision · Approved')
                               : j?.recommendation.action === 'synthesize'
-                                ? 'Judge Decision · Synthesize Hybrid'
+                                ? uiText('Judge Decision · Synthesize Hybrid')
                                 : j?.recommendation.action === 'tie'
-                                  ? 'Judge Decision · Tie'
+                                  ? uiText('Judge Decision · Tie')
                                   : targetTask
                                     ? `Judge Recommendation · ${targetTask.label}`
-                                    : 'Judge Evaluation'}
+                                    : uiText('Judge Evaluation')}
                           </span>
                           {jt.provider && jt.provider !== 'deferred' && (
                             <ProviderTag provider={jt.provider} />
@@ -1239,7 +1266,7 @@ export function PipelineWorkspace({
                             size="sm"
                             onClick={() => openTaskInReader(jt, 'report')}
                           >
-                            {auditMode ? 'Read Full Audit →' : 'Read Full Judge Report →'}
+                            {auditMode ? uiText('Read Full Audit →') : uiText('Read Full Judge Report →')}
                           </Button>
                           {jt.sessionId && (
                             <Button
@@ -1247,8 +1274,7 @@ export function PipelineWorkspace({
                               size="sm"
                               onClick={() => openTaskInReader(jt, 'transcript')}
                             >
-                              Transcript
-                            </Button>
+                              {uiText('Transcript')}</Button>
                           )}
                         </div>
                       </div>
@@ -1259,7 +1285,7 @@ export function PipelineWorkspace({
                             <span className="live-dot" />
                             <span>
                               {live?.headline ||
-                                'Evaluating upstream deliverables against acceptance criteria…'}
+                                uiText('Evaluating upstream deliverables against acceptance criteria…')}
                             </span>
                           </div>
                         </div>
@@ -1272,7 +1298,7 @@ export function PipelineWorkspace({
                       {j && (
                         <>
                           <div className="pipeline-decision-headline">
-                            <MarkdownView content={j.headline || j.rationale} />
+                            <MarkdownView source={fileSource(jt.id)} content={j.headline || j.rationale} />
                           </div>
 
                           {auditMode ? (
@@ -1306,8 +1332,7 @@ export function PipelineWorkspace({
                                 j.recommendation.requiredChanges.length > 0 && (
                                   <div className="pipeline-required-changes">
                                     <div className="pipeline-eyebrow">
-                                      Issues Flagged Before Promotion
-                                    </div>
+                                      {uiText('Issues Flagged Before Promotion')}</div>
                                     <ul>
                                       {j.recommendation.requiredChanges.map((item, idx) => (
                                         <li key={idx}>{item}</li>
@@ -1319,19 +1344,19 @@ export function PipelineWorkspace({
                           ) : (
                             <>
                               <div className="pipeline-prose-compact">
-                                <MarkdownView content={j.comparisonSummary} />
+                                <MarkdownView source={fileSource(jt.id)} content={j.comparisonSummary} />
                               </div>
 
                               <div style={{ overflowX: 'auto' }}>
                                 <table className="pipeline-score-table">
                                   <thead>
                                     <tr>
-                                      <th>Rank</th>
-                                      <th>Agent</th>
-                                      <th>Criteria Rubric</th>
-                                      <th>Strengths</th>
-                                      <th>Weaknesses &amp; Risks</th>
-                                      <th>Action</th>
+                                      <th>{uiText('Rank')}</th>
+                                      <th>{uiText('Agent')}</th>
+                                      <th>{uiText('Criteria Rubric')}</th>
+                                      <th>{uiText('Strengths')}</th>
+                                      <th>{uiText('Weaknesses & Risks')}</th>
+                                      <th>{uiText('Action')}</th>
                                     </tr>
                                   </thead>
                                   <tbody>
@@ -1365,7 +1390,7 @@ export function PipelineWorkspace({
                                                     color: 'var(--text-muted)',
                                                   }}
                                                 >
-                                                  Blinded as {sc.candidateLabel}
+                                                  {uiText('Blinded as')} {sc.candidateLabel}
                                                 </span>
                                               )}
                                             </div>
@@ -1406,8 +1431,7 @@ export function PipelineWorkspace({
                                                     openTaskInReader(candTask, 'report')
                                                   }
                                                 >
-                                                  Read
-                                                </Button>
+                                                  {uiText('Read')}</Button>
                                               )}
                                               {candTask && candTask.worktreePath && (
                                                 <Button
@@ -1423,8 +1447,8 @@ export function PipelineWorkspace({
                                                   onClick={() => void handlePromote(candTask)}
                                                 >
                                                   {pipeline.promotedTaskId === candTask.id
-                                                    ? 'Promoted'
-                                                    : 'Promote'}
+                                                    ? uiText('Promoted')
+                                                    : uiText('Promote')}
                                                 </Button>
                                               )}
                                             </div>
@@ -1441,20 +1465,17 @@ export function PipelineWorkspace({
                           <div className="pipeline-decision-actions">
                             {isChangesRequested ? (
                               <>
-                                <div
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 6,
-                                    flexWrap: 'wrap',
-                                  }}
-                                >
-                                  <Picker
-                                    className="compact-select"
-                                    label="Reviser"
-                                    value={synthProvider}
-                                    onChange={(v) => setSynthProvider(v as ProviderId)}
-                                    options={agentOptions}
+                                <div className="pipeline-action-group">
+                                  <PipelineAgentModelPicker
+                                    label={uiText('Reviser')}
+                                    provider={synthProvider}
+                                    providerChoices={taskOptions}
+                                    agentDefaults={agentDefaults}
+                                    agentModels={agentModels}
+                                    options={synthOptions}
+                                    disabled={executing}
+                                    onProviderChange={setSynthProvider}
+                                    onOptionsChange={setSynthOptions}
                                   />
                                   <Button
                                     variant="default"
@@ -1474,8 +1495,7 @@ export function PipelineWorkspace({
                                       )
                                     }
                                   >
-                                    <RodeoIcon name="spark" size={13} /> Dispatch Revision Stage
-                                  </Button>
+                                    <RodeoIcon name="spark" size={13} /> {uiText('Dispatch Revision Stage')}</Button>
                                 </div>
 
                                 {targetTask && pipeline.promotedTaskId !== targetTask.id && (
@@ -1484,8 +1504,7 @@ export function PipelineWorkspace({
                                     size="sm"
                                     onClick={() => void handlePromote(targetTask)}
                                   >
-                                    Accept &amp; Promote {targetTask.label} Anyway
-                                  </Button>
+                                    {uiText('Accept & Promote')} {targetTask.label} {uiText('Anyway')}</Button>
                                 )}
                               </>
                             ) : (
@@ -1498,25 +1517,23 @@ export function PipelineWorkspace({
                                       size="sm"
                                       onClick={() => void handlePromote(targetTask)}
                                     >
-                                      <RodeoIcon name="checkCircle" size={13.5} /> Promote{' '}
-                                      {auditMode ? 'Approved Deliverable' : 'Recommended Winner'} (
+                                      <RodeoIcon name="checkCircle" size={13.5} /> {uiText('Promote')}{' '}
+                                      {auditMode ? uiText('Approved Deliverable') : uiText('Recommended Winner')} (
                                       {targetTask.label})
                                     </Button>
                                   )}
 
-                                <div
-                                  style={{
-                                    display: 'inline-flex',
-                                    alignItems: 'center',
-                                    gap: 6,
-                                  }}
-                                >
-                                  <Picker
-                                    className="compact-select"
-                                    label="Synthesizer"
-                                    value={synthProvider}
-                                    onChange={(v) => setSynthProvider(v as ProviderId)}
-                                    options={agentOptions}
+                                <div className="pipeline-action-group">
+                                  <PipelineAgentModelPicker
+                                    label={uiText('Synthesizer')}
+                                    provider={synthProvider}
+                                    providerChoices={taskOptions}
+                                    agentDefaults={agentDefaults}
+                                    agentModels={agentModels}
+                                    options={synthOptions}
+                                    disabled={executing}
+                                    onProviderChange={setSynthProvider}
+                                    onOptionsChange={setSynthOptions}
                                   />
                                   <Button
                                     variant="outline"
@@ -1533,26 +1550,22 @@ export function PipelineWorkspace({
                                       )
                                     }
                                   >
-                                    <RodeoIcon name="spark" size={13} /> Synthesize Hybrid
-                                  </Button>
+                                    <RodeoIcon name="spark" size={13} /> {uiText('Synthesize Hybrid')}</Button>
                                 </div>
                               </>
                             )}
 
-                            <div
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                gap: 6,
-                                marginLeft: 'auto',
-                              }}
-                            >
-                              <Picker
-                                className="compact-select"
-                                label="2nd Opinion"
-                                value={judgeChoice}
-                                onChange={(v) => setJudgeChoice(v as ProviderId)}
-                                options={agentOptions}
+                            <div className="pipeline-action-group pipeline-action-end">
+                              <PipelineAgentModelPicker
+                                label={uiText('2nd Opinion')}
+                                provider={judgeChoice}
+                                providerChoices={taskOptions}
+                                agentDefaults={agentDefaults}
+                                agentModels={agentModels}
+                                options={judgeOptions}
+                                disabled={executing}
+                                onProviderChange={setJudgeChoice}
+                                onOptionsChange={setJudgeOptions}
                               />
                               <Button
                                 variant="ghost"
@@ -1560,8 +1573,7 @@ export function PipelineWorkspace({
                                 busyLabel={executing && 'Judging…'}
                                 onClick={() => void handleRunJudge(true)}
                               >
-                                + Second Opinion
-                              </Button>
+                                {uiText('+ Second Opinion')}</Button>
                             </div>
                           </div>
                         </>
@@ -1593,8 +1605,8 @@ export function PipelineWorkspace({
                   <span className="pipeline-stage-sub">
                     {workspaceBadgeLabel(stage.workspacePolicy)} ·{' '}
                     {stage.visibility === 'blinded'
-                      ? 'Independent workstreams'
-                      : 'Reconciles upstream outputs'}
+                      ? uiText('Independent workstreams')
+                      : uiText('Reconciles upstream outputs')}
                     {hasLaterCompletedIntegration ? ` · Merged in Stage ${laterIntegrationIdx + 1}` : ''}
                   </span>
                 </div>
@@ -1602,7 +1614,7 @@ export function PipelineWorkspace({
 
               {stage.dynamicAdaptationNote && (
                 <div style={{ fontSize: 12, color: 'var(--accent-bright)' }}>
-                  ⚡ Rodeo adapted this stage from upstream findings: {stage.dynamicAdaptationNote}
+                  {uiText('⚡ Rodeo adapted this stage from upstream findings:')} {stage.dynamicAdaptationNote}
                 </div>
               )}
 
@@ -1620,7 +1632,7 @@ export function PipelineWorkspace({
                   const canDirectlyPromote =
                     task.status === 'completed' &&
                     !isPromoted &&
-                    Boolean(task.worktreePath) &&
+                    Boolean(task.worktreePath) && task.worktreeSetup?.status !== 'removed' &&
                     !hasLaterCompletedIntegration;
                   const customDirective = customDirectiveOnly(
                     task.instruction,
@@ -1634,13 +1646,30 @@ export function PipelineWorkspace({
                       data-promoted={isPromoted}
                       data-running={task.status === 'running'}
                     >
-                      {/* PROVIDER + BADGES ROW, THEN A WRAPPING ROLE TITLE */}
+                      {/* PROVIDER + MODEL + BADGES ROW, THEN A WRAPPING ROLE TITLE */}
                       <div className="pipeline-task-head">
-                        {task.provider && task.provider !== 'deferred' ? (
-                          <ProviderTag provider={task.provider} />
-                        ) : (
-                          <span />
-                        )}
+                        <div className="meta-inline" style={{ gap: 6, minWidth: 0 }}>
+                          {task.provider && task.provider !== 'deferred' && (
+                            <ProviderTag provider={task.provider} />
+                          )}
+                          {isBuiltInProvider(task.provider) &&
+                            (task.agentOptions?.model || task.agentOptions?.effort) && (
+                              <span className="pipeline-model-pill mono">
+                                <span>
+                                  {
+                                    modelOptionSummary(
+                                      task.provider,
+                                      agentDefaults?.[task.provider] ?? initialAgents[task.provider],
+                                      task.agentOptions
+                                    ).summary
+                                  }
+                                </span>
+                                {task.agentOptions.effort && (
+                                  <EffortGauge level={task.agentOptions.effort} size={10.5} />
+                                )}
+                              </span>
+                            )}
+                        </div>
 
                         <div className="meta-inline" style={{ gap: 6 }}>
                           {isPromoted && (
@@ -1648,8 +1677,7 @@ export function PipelineWorkspace({
                               className="tag-soft"
                               style={{ color: 'var(--success)', fontWeight: 600 }}
                             >
-                              ★ Promoted
-                            </span>
+                              {uiText('★ Promoted')}</span>
                           )}
                           {task.allowedPaths && task.allowedPaths.length > 0 && (
                             <span className="mono pipeline-scope-text">
@@ -1674,8 +1702,7 @@ export function PipelineWorkspace({
                           )}
                           {task.status === 'failed' && (
                             <span className="tag-soft" style={{ color: 'var(--warn)' }}>
-                              failed
-                            </span>
+                              {uiText('failed')}</span>
                           )}
                         </div>
                       </div>
@@ -1688,10 +1715,10 @@ export function PipelineWorkspace({
                         <div className="pipeline-live-box">
                           <div className="pipeline-live-head">
                             <span className="live-dot" />
-                            <span>{live?.headline || 'Starting agent session…'}</span>
+                            <span>{task.worktreeSetup?.status === 'running' ? task.worktreeSetup.message : live?.headline || uiText('Starting agent session…')}</span>
                             {live?.stepCount ? (
                               <span className="mono pipeline-live-steps">
-                                {live.stepCount} {live.stepCount === 1 ? 'step' : 'steps'}
+                                {live.stepCount} {live.stepCount === 1 ? uiText('step') : uiText('steps')}
                               </span>
                             ) : null}
                           </div>
@@ -1706,6 +1733,7 @@ export function PipelineWorkspace({
                         </div>
                       )}
 
+                      {task.worktreeSetup?.status === 'removed' && <p>{task.worktreeSetup.message}</p>}
                       {task.error && (
                         <div style={{ fontSize: 12, color: 'var(--warn)' }}>{task.error}</div>
                       )}
@@ -1714,21 +1742,21 @@ export function PipelineWorkspace({
                       {task.approachCard && (
                         <div className="pipeline-finding-body">
                           <div className="pipeline-finding-lead">
-                            <MarkdownView content={task.approachCard.summary} />
+                            <MarkdownView source={fileSource(task.id)} content={task.approachCard.summary} />
                           </div>
 
                           {(task.approachCard.mechanism || task.approachCard.tradeoffs) && (
                             <details className="pipeline-more-details">
-                              <summary>Approach &amp; caveats</summary>
+                              <summary>{uiText('Approach & caveats')}</summary>
                               <div className="pipeline-more-content">
                                 {task.approachCard.mechanism && (
                                   <div>
-                                    <strong>Approach:</strong> {task.approachCard.mechanism}
+                                    <strong>{uiText('Approach:')}</strong> {task.approachCard.mechanism}
                                   </div>
                                 )}
                                 {task.approachCard.tradeoffs && (
                                   <div>
-                                    <strong>Caveats:</strong> {task.approachCard.tradeoffs}
+                                    <strong>{uiText('Caveats:')}</strong> {task.approachCard.tradeoffs}
                                   </div>
                                 )}
                               </div>
@@ -1739,7 +1767,7 @@ export function PipelineWorkspace({
 
                       {customDirective && (
                         <details className="pipeline-more-details" open={!task.approachCard}>
-                          <summary>Agent instructions</summary>
+                          <summary>{uiText('Agent instructions')}</summary>
                           <div className="pipeline-more-content">{customDirective}</div>
                         </details>
                       )}
@@ -1764,15 +1792,14 @@ export function PipelineWorkspace({
                               className="pipeline-file-chip mono"
                               onClick={() => openTaskInReader(task, 'files', files[0])}
                             >
-                              +{files.length - 4} more
-                            </button>
+                              +{files.length - 4} {uiText('more')}</button>
                           )}
                         </div>
                       )}
 
                       {!!task.scopeViolations?.length && (
                         <div style={{ fontSize: 11.5, color: 'var(--warn)' }}>
-                          Out-of-scope edits: {task.scopeViolations.join(', ')}
+                          {uiText('Out-of-scope edits:')} {task.scopeViolations.join(', ')}
                         </div>
                       )}
 
@@ -1784,8 +1811,7 @@ export function PipelineWorkspace({
                               size="sm"
                               onClick={() => openTaskInReader(task, 'report')}
                             >
-                              Read Report
-                            </Button>
+                              {uiText('Read Report')}</Button>
                           )}
                           {files.length > 0 && (
                             <Button
@@ -1793,17 +1819,16 @@ export function PipelineWorkspace({
                               size="sm"
                               onClick={() => openTaskInReader(task, 'files', files[0])}
                             >
-                              Files ({files.length})
+                              {uiText('Files (')}{files.length})
                             </Button>
                           )}
-                          {task.worktreePath && (
+                          {task.worktreePath && task.worktreeSetup?.status !== 'removed' && (
                             <Button
                               variant="ghost"
                               size="sm"
                               onClick={() => openTaskInReader(task, 'diff')}
                             >
-                              Diff
-                            </Button>
+                              {uiText('Diff')}</Button>
                           )}
                           {task.sessionId && (
                             <Button
@@ -1811,8 +1836,7 @@ export function PipelineWorkspace({
                               size="sm"
                               onClick={() => openTaskInReader(task, 'transcript')}
                             >
-                              Transcript
-                            </Button>
+                              {uiText('Transcript')}</Button>
                           )}
                         </div>
 
@@ -1822,8 +1846,7 @@ export function PipelineWorkspace({
                             size="sm"
                             onClick={() => void handlePromote(task)}
                           >
-                            Promote
-                          </Button>
+                            {uiText('Promote')}</Button>
                         )}
                       </div>
                     </article>

@@ -11,7 +11,7 @@ import Fastify from 'fastify';
 import { accountManager, projectCheckFailure, registerAccounts } from '../src/apple/accounts.js';
 import { profile, acquire, newVolume, profileBusy } from '../src/apple/profiles.js';
 import { clientArgs } from '../src/apple/environment.js';
-import { appleProviderConfigured } from '../src/apple/gateway.js';
+import { isolatedProviderConfigured } from '../src/apple/gateway.js';
 import { loginPort, signInBridge } from '../src/apple/signinBridge.js';
 import { launch, manageVolume } from '../src/apple/launch.js';
 
@@ -82,7 +82,7 @@ test('a quota rejection keeps the sign-in across restarts until a project test s
   assert.equal(state.issue, 'quota');
   assert.equal(state.mode, 'profile');
   assert.equal(state.ready, false);
-  assert.equal(appleProviderConfigured('agy'), false);
+  assert.equal(isolatedProviderConfigured('agy'), false);
   assert.doesNotMatch(
     JSON.stringify(state) + readFileSync(join(dir, 'vm-accounts', 'agy.json')),
     /private-identity/
@@ -92,7 +92,7 @@ test('a quota rejection keeps the sign-in across restarts until a project test s
   manager.start('agy', 'test');
   while (manager.read('agy').busy) await delay(5);
   assert.equal(manager.read('agy').issue, undefined);
-  assert.equal(appleProviderConfigured('agy'), true);
+  assert.equal(isolatedProviderConfigured('agy'), true);
   assert.deepEqual(calls, ['create', 'login', 'test claude-opus', 'test gemini-pro']);
 });
 
@@ -122,11 +122,15 @@ test('only verified profiles enable native VM turns, with no fallback after expi
   const app = Fastify();
   registerAccounts(app, manager);
   t.after(() => app.close());
-  const post = (origin: string, action: string) =>
+  const { meshSockets } = await import('../src/runtime/access.js');
+  const remoteHost = '12345678-1234-1234-1234-123456789abc.remote.rdo.run';
+  let remote = false;
+  app.addHook('onRequest', async req => { if (remote) meshSockets.add(req.raw.socket); });
+  const post = (origin: string, action: string, host = 'localhost:4310') =>
     app.inject({
       method: 'POST',
       url: '/api/system/vm-accounts',
-      headers: { host: 'localhost:4310', origin, 'x-rodeo-account': '1' },
+      headers: { host, origin, 'x-rodeo-account': '1' },
       payload: { provider: 'claude', action },
     });
   const untilDone = async () => {
@@ -134,10 +138,14 @@ test('only verified profiles enable native VM turns, with no fallback after expi
   };
   assert.equal((await post('https://external.example', 'connect')).statusCode, 403);
   assert.equal((await post('http://localhost:4310', 'wrong')).statusCode, 400);
-  assert.equal((await post('http://localhost:4310', 'connect')).statusCode, 200);
+  assert.equal((await post('https://' + remoteHost, 'connect', remoteHost)).statusCode, 403);
+  remote = true;
+  assert.equal((await post('https://external.example', 'connect', remoteHost)).statusCode, 403);
+  assert.equal((await post('https://' + remoteHost, 'connect', remoteHost)).statusCode, 200);
+  remote = false;
   await untilDone();
   assert.equal(manager.read('claude').ready, true);
-  assert.equal(appleProviderConfigured('claude'), true);
+  assert.equal(isolatedProviderConfigured('claude'), true);
   assert.equal(profile('agy'), undefined);
   const files = readdirSync(join(dir, 'vm-accounts'));
   assert.deepEqual(files, ['claude.json']);
@@ -152,11 +160,11 @@ test('only verified profiles enable native VM turns, with no fallback after expi
   failCheck = true;
   manager.start('claude', 'test');
   await untilDone();
-  assert.equal(appleProviderConfigured('claude'), false);
+  assert.equal(isolatedProviderConfigured('claude'), false);
   assert.doesNotMatch(JSON.stringify(manager.read('claude')), /sensitive output/);
   manager.start('claude', 'disconnect');
   await untilDone();
-  assert.equal(appleProviderConfigured('claude'), false);
+  assert.equal(isolatedProviderConfigured('claude'), false);
   assert.deepEqual(calls, ['create', 'login', 'test', 'test', 'logout', 'delete']);
 });
 test('cancelled login closes and removes the new volume, and queued turns cannot race', async (t) => {
@@ -295,8 +303,8 @@ test('credential VM rejects host arguments and exposes only built-in workspace t
 });
 
 test(
-  'fresh Apple profiles reach native browser handoff without a Mac account and can log out',
-  { skip: process.platform !== 'darwin' || process.arch !== 'arm64', timeout: 65000 },
+  'fresh profiles reach native browser handoff without a host account and can log out',
+  { skip: (process.platform !== 'darwin' || process.arch !== 'arm64') && process.env.RODEO_TEST_RUNNER !== '1', timeout: 65000 },
   async (t) => {
     isolated(t);
     for (const provider of ['agy', 'claude'] as const) {

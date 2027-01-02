@@ -4,6 +4,10 @@ import type { DashboardSnapshot, SearchHit } from '@rodeo/protocol';
 import {
   buildWorkspaceDestinations,
   filterWorkspaceDestinations,
+  matchComposerFocusShortcut,
+  matchSearchShortcut,
+  recentDestinations,
+  rememberItem,
   sessionHighlightForQuery,
   shortcutKey,
 } from '../src/components/WorkspaceSearch.tsx';
@@ -17,7 +21,6 @@ function sampleSnapshot(): DashboardSnapshot {
         emblem: 'generic',
         repos: ['/work/atlas'],
         primaryRepo: '/work/atlas',
-        ciBranches: ['main'],
         ciStatus: 'passing',
         dataSources: [],
         shipCommands: [],
@@ -27,11 +30,8 @@ function sampleSnapshot(): DashboardSnapshot {
     ],
     goals: [{ id: 'g1', projectId: 'atlas', title: 'Reduce latency' } as any],
     routines: [],
-    savedChecks: [],
     inbox: [],
     approvals: [],
-    playbooks: [],
-    monitors: [],
     rules: [],
     runtimes: {
       claude: { installed: true, activeCount: 0 },
@@ -135,10 +135,98 @@ test('shortcutKey formats platform-appropriate Inbox and Jump shortcuts', () => 
   assert.equal(inbox.detail, 'Workspace · ⌘ P');
 });
 
-test('Command-K finds System usage by token and cost keywords', () => {
+test('matchSearchShortcut keeps Ctrl+E free on macOS and binds Cmd+E to recent items', () => {
+  const base = { shiftKey: false, altKey: false, isComposing: false, defaultPrevented: false };
+  assert.equal(matchSearchShortcut({ ...base, key: 'e', metaKey: true, ctrlKey: false }, 'MacIntel'), 'recent');
+  assert.equal(matchSearchShortcut({ ...base, key: 'e', metaKey: false, ctrlKey: true }, 'MacIntel'), null);
+  assert.equal(matchSearchShortcut({ ...base, key: 'e', metaKey: false, ctrlKey: true }, 'Linux x86_64'), 'recent');
+  assert.equal(matchSearchShortcut({ ...base, key: 'e', metaKey: true, ctrlKey: false }, 'Win32'), null);
+  assert.equal(matchSearchShortcut({ ...base, key: 'k', metaKey: true, ctrlKey: false }, 'MacIntel'), 'workspace');
+});
+
+test('matchComposerFocusShortcut binds / outside inputs and Cmd/Ctrl+I across fields without hijacking macOS Ctrl+I', () => {
+  const base = { shiftKey: false, altKey: false, isComposing: false, defaultPrevented: false };
+  assert.equal(matchComposerFocusShortcut({ ...base, key: '/', metaKey: false, ctrlKey: false }, false, 'MacIntel'), 'slash');
+  assert.equal(matchComposerFocusShortcut({ ...base, key: '/', metaKey: false, ctrlKey: false }, true, 'MacIntel'), null);
+  assert.equal(matchComposerFocusShortcut({ ...base, key: 'i', metaKey: true, ctrlKey: false }, true, 'MacIntel'), 'modifier');
+  assert.equal(matchComposerFocusShortcut({ ...base, key: 'i', metaKey: false, ctrlKey: true }, false, 'MacIntel'), null);
+  assert.equal(matchComposerFocusShortcut({ ...base, key: 'i', metaKey: false, ctrlKey: true }, true, 'Linux x86_64'), 'modifier');
+});
+
+test('Inbox search routes approval and report queries to their respective tabs', () => {
   const items = buildWorkspaceDestinations(sampleSnapshot());
-  for (const query of ['System Usage', 'token history', 'token cost', 'USD']) {
-    assert.equal(filterWorkspaceDestinations(items, query)[0].view, 'usage');
+  assert.equal(filterWorkspaceDestinations(items, 'approvals')[0]?.view, 'inbox');
+  const [reports] = filterWorkspaceDestinations(items, 'scheduled reports');
+  assert.equal(reports.view, 'briefings');
+  assert.equal(reports.detail, 'Inbox');
+});
+
+test('Command-K finds token usage under System', () => {
+  const items = buildWorkspaceDestinations(sampleSnapshot());
+  for (const query of ['System Usage', 'token usage', 'token consumption', 'token history', 'token cost', 'USD']) {
+    const [result] = filterWorkspaceDestinations(items, query);
+    assert.equal(result.view, 'usage');
+    assert.equal(result.title, 'Usage');
+    assert.equal(result.detail, 'System');
+  }
+});
+
+test('Command-K finds System integrations by provider even before either is enabled', () => {
+  const items = buildWorkspaceDestinations(sampleSnapshot());
+  for (const query of ['integrations', 'system integrations', 'GitLab settings', 'GitHub Issues', 'Jira']) {
+    const [result] = filterWorkspaceDestinations(items, query);
+    assert.equal(result.view, 'integrations');
+    assert.equal(result.detail, 'System');
+  }
+});
+
+test('Command-K finds enabled apps by name and keeps their settings under System', () => {
+  const items = buildWorkspaceDestinations({
+    ...sampleSnapshot(), workQueue: { enabled: ['github', 'github-pr', 'gitlab', 'jira'], items: [], errors: {} },
+  });
+  assert.deepEqual(filterWorkspaceDestinations(items, 'Apps').map(item => item.title), ['GitHub', 'GitLab', 'Jira']);
+  for (const name of ['GitHub', 'GitLab', 'Jira']) {
+    const [app] = filterWorkspaceDestinations(items, name);
+    assert.equal(app.view, name.toLowerCase());
+    assert.match(app.detail, /^Apps · /);
+    assert.equal(filterWorkspaceDestinations(items, name + ' settings')[0].view, 'integrations');
+  }
+  assert.equal(filterWorkspaceDestinations(items, 'GitHub PRs')[0].detail, 'Apps · Pull Requests');
+});
+
+test('Command-K opens the GitHub Issues queue when enabled and still finds its settings', () => {
+  const items = buildWorkspaceDestinations({
+    ...sampleSnapshot(), workQueue: { enabled: ['github'], items: [], errors: {} },
+  });
+  assert.equal(filterWorkspaceDestinations(items, 'GitHub Issues')[0].view, 'github');
+  assert.equal(filterWorkspaceDestinations(items, 'GitHub settings')[0].view, 'integrations');
+});
+
+test('Command-K finds pull requests and shared checks independently of GitHub Issues', () => {
+  const items = buildWorkspaceDestinations({
+    ...sampleSnapshot(), workQueue: { enabled: ['github-pr'], items: [], errors: {} },
+  });
+  for (const query of ['GitHub Pull Requests', 'PRs', 'PR review', 'Code review checks'])
+    assert.equal(filterWorkspaceDestinations(items, query)[0].view, 'github-pr');
+  assert.equal(filterWorkspaceDestinations(items, 'GitHub Issues')[0].view, 'integrations');
+  assert.equal(filterWorkspaceDestinations(items, 'GitHub settings')[0].view, 'integrations');
+});
+
+test('Command-K lists GitHub once and directs issue and PR searches to the matching tab', () => {
+  const snapshot: DashboardSnapshot = {
+    ...sampleSnapshot(), workQueue: { enabled: ['github-pr', 'github', 'gitlab'], items: [], errors: {} },
+  };
+  const destinations = buildWorkspaceDestinations(snapshot);
+  const github = destinations.filter(item => item.view === 'github' || item.view === 'github-pr');
+  assert.equal(github.length, 1);
+  assert.equal(github[0].title, 'GitHub');
+  assert.match(github[0].detail, /Issues.*Pull Requests/);
+  for (const [query, view] of [
+    ['GitHub Pull Requests', 'github-pr'], ['PRs', 'github-pr'], ['PR review', 'github-pr'],
+    ['GitHub', 'github'], ['GitHub Issues', 'github'], ['GitHub settings', 'integrations'],
+  ]) {
+    const [result] = filterWorkspaceDestinations(destinations, query);
+    assert.equal(result.view, view, query);
   }
 });
 
@@ -240,6 +328,100 @@ test('Command-K merges FTS5 full-transcript hits into existing sessions and appe
 test('the host without Goals omits its navigation and records from workspace search', () => {
   const snapshot = sampleSnapshot();
   const list = buildWorkspaceDestinations({ ...snapshot, investigationsEnabled: false });
-  assert.ok(!list.some(({ view }) => ['goals', 'problems', 'results'].includes(view)));
+  assert.ok(!list.some(({ view }) => view === 'goals'));
   assert.ok(list.some(({ view }) => view === 'runs'));
+});
+
+test('ticket references, URLs and titles find linked sessions independently of the prompt', () => {
+  const snapshot = sampleSnapshot();
+  const ticket = {
+    id: 'jira-acme-9', source: 'jira' as const, reference: 'LOGIN-9', title: 'Resolve sign-in delays',
+    url: 'https://acme.atlassian.net/browse/LOGIN-9',
+  };
+  snapshot.runs[0].ticket = ticket;
+  snapshot.pipelines = [{
+    id: 'pipe-1', title: 'Try two agents', projectId: 'atlas', updatedAt: snapshot.runs[0].updatedAt, ticket,
+  }] as DashboardSnapshot['pipelines'];
+  const destinations = buildWorkspaceDestinations(snapshot);
+  for (const query of ['login-9', 'acme.atlassian.net', 'sign-in delays']) {
+    const hits = filterWorkspaceDestinations(destinations, query);
+    assert.deepEqual(hits.map(hit => hit.id).sort(), ['pipe-1', 'run-1']);
+    assert.ok(hits.every(hit => hit.detail.includes('LOGIN-9')));
+  }
+});
+
+test('Command-E follows visits across runs, pipelines and goals, skipping the active item', () => {
+  const snapshot = sampleSnapshot();
+  snapshot.pipelines = [{
+    id: 'pipe-1', title: 'Compare fixes', projectId: 'atlas', updatedAt: snapshot.runs[0].updatedAt,
+  }] as DashboardSnapshot['pipelines'];
+  const visits = ['runs:solo-1', 'goals:g1', 'pipelines:pipe-1', 'runs:solo-2', 'runs:solo-1'];
+  const history = visits.reduce(rememberItem, [] as string[]);
+  const items = buildWorkspaceDestinations(snapshot);
+  const previous = recentDestinations(items, history, 'runs:solo-1', '');
+  assert.deepEqual(previous.map(item => item.id), ['run-2', 'pipe-1', 'g1']);
+  const back = rememberItem(history, 'runs:solo-2');
+  assert.equal(recentDestinations(items, back, 'runs:solo-2', '')[0].id, 'run-1');
+  assert.equal(recentDestinations(items, back, undefined, '')[0].id, 'run-2');
+});
+
+test('Command-E filters visited items locally in visit order and skips unavailable items', () => {
+  const snapshot = sampleSnapshot();
+  snapshot.runs[0].title = 'Renamed session';
+  const items = buildWorkspaceDestinations(snapshot);
+  const keys = ['runs:missing', 'runs:solo-internal', 'runs:solo-1', 'runs:solo-2'];
+  const matches = recentDestinations(items, keys, undefined, 'ATLAS session');
+  assert.deepEqual(matches.map(item => item.title), ['Renamed session', 'Audit billing webhook retries']);
+  assert.deepEqual(recentDestinations(items, keys, undefined, 'websocket'), []);
+  assert.deepEqual(recentDestinations(items, [], undefined, ''), []);
+});
+
+test('recent history keeps the last 25 distinct items', () => {
+  let keys: string[] = [];
+  for (let i = 0; i < 30; i++) keys = rememberItem(keys, 'runs:' + i);
+  keys = rememberItem(keys, 'runs:5');
+  assert.equal(keys.length, 25);
+  assert.equal(keys[0], 'runs:5');
+  assert.equal(keys.at(-1), 'runs:6');
+});
+
+test('Command-K indexes unified Claim DAG hypotheses, parts, and delivered branches under Goals', () => {
+  const snapshot = sampleSnapshot();
+  snapshot.goalParts = {
+    g1: {
+      status: 'ready',
+      done: 2,
+      total: 2,
+      working: 0,
+      used: 6,
+      limit: 40,
+      asks: 1,
+      revision: 14,
+      flowName: 'Autonomous Deep Solve',
+      branch: 'rodeo/goal/reduce-latency-9f8e7d6',
+      items: [
+        { id: 'h-cache', title: 'Cold Cache Premise', kind: 'finding', state: 'done' },
+        { id: 'pool-fix', title: 'Connection Pool Warmup', state: 'done' },
+      ],
+    },
+  };
+  const destinations = buildWorkspaceDestinations(snapshot);
+  const byHypothesis = filterWorkspaceDestinations(destinations, 'Cold Cache');
+  assert.equal(byHypothesis[0]?.id, 'g1/parts');
+  assert.match(byHypothesis[0]?.detail ?? '', /Claim Hypothesis · Reduce latency/);
+
+  const byBranch = filterWorkspaceDestinations(destinations, 'reduce-latency-9f8e7d6');
+  assert.ok(byBranch.some((item) => item.id === 'g1/parts'));
+});
+
+test('a routine is found by its name and by what it does', () => {
+  const snapshot = sampleSnapshot();
+  snapshot.routines = [
+    { id: 'lint', projectId: 'atlas', title: 'Lint', shape: 'command', checkCommand: 'npm run lint', readings: [] },
+    { id: 'review', projectId: 'all', title: 'Review', shape: 'prompt', description: 'Review open requests', readings: [] },
+  ] as unknown as DashboardSnapshot['routines'];
+  const items = buildWorkspaceDestinations(snapshot);
+  const found = (query: string) => filterWorkspaceDestinations(items, query).filter((i) => i.view === 'routines').map((i) => i.id);
+  for (const query of ['lint', 'routine lint', 'npm run lint', 'lint atlas']) assert.deepEqual(found(query), ['lint'], query);
+  assert.deepEqual(found('open requests'), ['review']);
 });

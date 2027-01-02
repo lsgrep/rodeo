@@ -1,5 +1,8 @@
 # Interface and terminal fonts
 
+The sign-in buttons use a [Google Sans](https://fonts.google.com/specimen/Google+Sans)
+Medium subset for the provider labels ([SIL Open Font License](GoogleSans-OFL.txt)).
+
 JetBrains Mono NL Light, Regular, Medium, SemiBold and Bold, version 2.304, are distributed under the
 [SIL Open Font License](JetBrainsMono-OFL.txt). The original TTF files from
 [JetBrains](https://github.com/JetBrains/JetBrainsMono/tree/v2.304/fonts/ttf)
@@ -17,9 +20,27 @@ The web interface also includes Latin WOFF2 files for weights 300–700 from
 [Cascadia Mono](https://www.npmjs.com/package/@fontsource/cascadia-mono/v/5.3.1)
 ([SIL Open Font License](cascadia-mono-OFL.txt)),
 [Source Code Pro](https://www.npmjs.com/package/@fontsource/source-code-pro/v/5.3.2)
-([SIL Open Font License](source-code-pro-OFL.txt)) and
+([SIL Open Font License](source-code-pro-OFL.txt)),
 [Red Hat Mono](https://www.npmjs.com/package/@fontsource/red-hat-mono/v/5.3.1)
-([SIL Open Font License](red-hat-mono-OFL.txt)).
+([SIL Open Font License](red-hat-mono-OFL.txt)),
+[Monaspace Neon](https://www.npmjs.com/package/@fontsource/monaspace-neon/v/5.3.1)
+([SIL Open Font License](monaspace-neon-OFL.txt)),
+[Monaspace Argon](https://www.npmjs.com/package/@fontsource/monaspace-argon/v/5.3.1)
+([SIL Open Font License](monaspace-argon-OFL.txt)),
+[Monaspace Krypton](https://www.npmjs.com/package/@fontsource/monaspace-krypton/v/5.3.1)
+([SIL Open Font License](monaspace-krypton-OFL.txt)),
+[Maple Mono](https://www.npmjs.com/package/@fontsource/maple-mono/v/5.3.1)
+([SIL Open Font License](maple-mono-OFL.txt)),
+[Intel One Mono](https://www.npmjs.com/package/@fontsource/intel-one-mono/v/5.3.1)
+([SIL Open Font License](intel-one-mono-OFL.txt)),
+[Martian Mono](https://www.npmjs.com/package/@fontsource/martian-mono/v/5.3.1)
+([SIL Open Font License](martian-mono-OFL.txt)),
+[Victor Mono](https://www.npmjs.com/package/@fontsource/victor-mono/v/5.3.1)
+([SIL Open Font License](victor-mono-OFL.txt)),
+[Inconsolata](https://www.npmjs.com/package/@fontsource/inconsolata/v/5.3.1)
+([SIL Open Font License](inconsolata-OFL.txt)) and
+[Roboto Mono](https://www.npmjs.com/package/@fontsource/roboto-mono/v/5.3.1)
+([SIL Open Font License](roboto-mono-OFL.txt)).
 
 JetBrainsMonoNL-NerdSymbols.woff2 contains the additional glyphs from
 [JetBrainsMonoNLNerdFontMono-Regular.ttf](https://github.com/ryanoasis/nerd-fonts/tree/v3.5.1/patched-fonts/JetBrainsMono/NoLigatures)

@@ -1,6 +1,8 @@
+import { displayPreference } from './displayPreferences';
 import { getDesktopBridge } from './desktop';
 
 export const themes = [
+  { id: 'graphite', name: 'Warm Graphite', light: false },
   { id: 'midnight', name: 'Midnight Violet', light: false },
   { id: 'obsidian', name: 'Obsidian Pitch', light: false },
   { id: 'tokyo', name: 'Tokyo Dusk', light: false },
@@ -9,7 +11,6 @@ export const themes = [
   { id: 'nordic', name: 'Polar Night', light: false },
   { id: 'copper', name: 'Aged Bronze', light: false },
   { id: 'ember', name: 'Crimson Ember', light: false },
-  { id: 'graphite', name: 'Warm Graphite', light: false },
   { id: 'slate', name: 'Natural Slate', light: false },
   { id: 'charcoal', name: 'Neutral Charcoal', light: false },
   { id: 'navy', name: 'Gilded Navy', light: false },
@@ -29,18 +30,36 @@ export const themes = [
 
 export type ThemeId = (typeof themes)[number]['id'];
 export const themeKey = 'rodeo.theme';
-export const defaultTheme: ThemeId = 'midnight';
+export const defaultDarkTheme: ThemeId = 'graphite';
+export const defaultLightTheme: ThemeId = 'daylight';
+export const defaultTheme: ThemeId = defaultDarkTheme;
 
 export function themeById(id?: string | null) {
   return themes.find((theme) => theme.id === id);
 }
 
-export function storedTheme(fallback: ThemeId = defaultTheme): ThemeId {
+export function systemTheme(): ThemeId {
   try {
-    return themeById(window.localStorage.getItem(themeKey))?.id ?? fallback;
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: light)').matches) {
+      return defaultLightTheme;
+    }
   } catch {
-    return fallback;
+    // Fall back to dark when matchMedia is unavailable.
   }
+  return defaultDarkTheme;
+}
+
+export function storedTheme(fallback: ThemeId = systemTheme()): ThemeId {
+  return displayPreference(themeKey, themes.map(item => item.id)) ?? fallback;
+}
+
+function cssColorToHex(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed;
+  const rgb = trimmed.match(/^rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)/);
+  if (!rgb) return undefined;
+  const toHex = (n: string) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0');
+  return `#${toHex(rgb[1]!)}${toHex(rgb[2]!)}${toHex(rgb[3]!)}`;
 }
 
 export function applyTheme(id: ThemeId) {
@@ -48,10 +67,15 @@ export function applyTheme(id: ThemeId) {
   if (root.dataset.theme !== id) root.dataset.theme = id;
   const isDark = !themeById(id)?.light;
   root.classList.toggle('dark', isDark);
+
   const desktop = getDesktopBridge();
-  if (desktop) {
-    const backgroundColor = getComputedStyle(root).getPropertyValue('--bg-base').trim();
-    void desktop.setTheme({ isDark, backgroundColor });
+  if (desktop?.setTheme) {
+    const computed = typeof getComputedStyle === 'function'
+      ? getComputedStyle(root).getPropertyValue('--bg-base')
+        || getComputedStyle(root).getPropertyValue('--bg-canvas')
+        || getComputedStyle(root).backgroundColor
+      : '';
+    void desktop.setTheme({ isDark, backgroundColor: cssColorToHex(computed) });
   }
 }
 
@@ -72,21 +96,34 @@ export const fonts = [
   { id: 'source-light', name: 'Source Code Pro Light' },
   { id: 'redhat', name: 'Red Hat Mono' },
   { id: 'redhat-light', name: 'Red Hat Mono Light' },
+  { id: 'monaspace-neon', name: 'Monaspace Neon' },
+  { id: 'monaspace-neon-light', name: 'Monaspace Neon Light' },
+  { id: 'monaspace-argon', name: 'Monaspace Argon' },
+  { id: 'monaspace-argon-light', name: 'Monaspace Argon Light' },
+  { id: 'monaspace-krypton', name: 'Monaspace Krypton' },
+  { id: 'monaspace-krypton-light', name: 'Monaspace Krypton Light' },
+  { id: 'maple', name: 'Maple Mono' },
+  { id: 'maple-light', name: 'Maple Mono Light' },
+  { id: 'intel', name: 'Intel One Mono' },
+  { id: 'intel-light', name: 'Intel One Mono Light' },
+  { id: 'martian', name: 'Martian Mono' },
+  { id: 'martian-light', name: 'Martian Mono Light' },
+  { id: 'victor', name: 'Victor Mono' },
+  { id: 'victor-light', name: 'Victor Mono Light' },
+  { id: 'inconsolata', name: 'Inconsolata' },
+  { id: 'inconsolata-light', name: 'Inconsolata Light' },
+  { id: 'roboto-mono', name: 'Roboto Mono' },
+  { id: 'roboto-mono-light', name: 'Roboto Mono Light' },
 ] as const;
 
 export type FontId = (typeof fonts)[number]['id'];
 export const fontKey = 'rodeo.font';
 
 export function storedFont(fallback: FontId = fonts[0].id): FontId {
-  try {
-    const saved = window.localStorage.getItem(fontKey);
-    return fonts.find((font) => font.id === saved)?.id ?? fallback;
-  } catch {
-    return fallback;
-  }
+  return displayPreference(fontKey, fonts.map(item => item.id)) ?? fallback;
 }
 
-export const siteTheme = () => storedTheme('obsidian');
+export const siteTheme = () => storedTheme();
 export const siteFont = () => storedFont('geist');
 
 export function applyFont(id: FontId) {

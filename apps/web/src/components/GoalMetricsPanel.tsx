@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { useState } from 'react';
 import { Check, ArrowDown, ArrowUp } from 'lucide-react';
 import { goalMetrics, metricTargets, type Goal } from '@rodeo/protocol';
@@ -27,15 +28,15 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
     setError('');
   }
   return (
-    <section className="metric-panel goal-metrics" aria-label="Goal metrics">
+    <section className="metric-panel goal-metrics" aria-label={uiText('Goal metrics')}>
       <div className="goal-metric-line">
         <strong>
           {metrics.length === 1
-            ? 'Target'
+            ? uiText('Target')
             : metrics.filter((m) => m.reached).length + ' of ' + metrics.length + ' targets met'}
         </strong>
         <Button size="sm" variant="ghost" onClick={() => (editing ? close() : edit(true))}>
-          {editing ? 'Cancel' : 'Log values'}
+          {editing ? uiText('Cancel') : uiText('Log values')}
         </Button>
       </div>
       <div className="goal-readings">
@@ -47,16 +48,16 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
                 <div>
                   <div className="metric-name">
                     {m.metricLabel}
-                    {m.reached && <Check size={14} aria-label="Target met" />}
+                    {m.reached && <Check size={14} aria-label={uiText('Target met')} />}
                   </div>
                   <div className="metric-nums">
                     {m.currentValue ? (
                       <strong className="metric-current mono">{m.currentValue}</strong>
                     ) : (
-                      <small>Awaiting first reading</small>
+                      <small>{uiText('Awaiting first reading')}</small>
                     )}
                     <span className="metric-target">
-                      <Icon size={13} aria-label={m.direction + ' is better'} /> Target <b>{m.targetValue}</b>
+                      <Icon size={13} aria-label={m.direction + ' is better'} /> {uiText('Target')} <b>{m.targetValue}</b>
                     </span>
                   </div>
                 </div>
@@ -64,7 +65,7 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
                   <Input
                     aria-label={'New value for ' + m.metricLabel}
                     className="reading-input"
-                    placeholder="New value"
+                    placeholder={uiText('New value')}
                     value={Object.hasOwn(values, m.metricLabel) ? values[m.metricLabel] : ''}
                     onChange={(e) => setValues({ ...values, [m.metricLabel]: e.target.value })}
                   />
@@ -84,12 +85,12 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
                   </div>
                   <div className="goal-metric-line metric-caption">
                     <span>
-                      From {m.baseline}
+                      {uiText('From')} {m.baseline}
                       {m.at &&
                         ' · ' +
                           new Date(m.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
                     </span>
-                    <span>{m.reached ? 'Met' : m.progress + '%'}</span>
+                    <span>{m.reached ? uiText('Met') : m.progress + '%'}</span>
                   </div>
                 </>
               )}
@@ -101,7 +102,7 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
         <>
           {error && <p role="alert">{error}</p>}
           <div className="goal-metric-line">
-            <small>Leave unchanged values blank.</small>
+            <small>{uiText('Leave unchanged values blank.')}</small>
             <ActionButton
               size="sm"
               busyLabel="Logging…"
@@ -113,8 +114,7 @@ export function GoalMetricsPanel({ goal, refresh }: { goal: Goal; refresh: Refre
                 await refresh();
               }}
             >
-              Log measurements
-            </ActionButton>
+              {uiText('Log measurements')}</ActionButton>
           </div>
         </>
       )}
@@ -142,7 +142,7 @@ export function RunMetricLog({
     <div className="run-metric-log">
       {selected && (
         <Picker
-          label="Goal metric"
+          label={uiText('Goal metric')}
           value={selected}
           onChange={(v) => {
             choose(v);
@@ -155,8 +155,8 @@ export function RunMetricLog({
         <Input
           value={value}
           onChange={(e) => write(e.target.value)}
-          aria-label="Metric value"
-          placeholder={selected ? 'Log value' : 'Log metric (e.g. 1,680 clicks)'}
+          aria-label={uiText('Metric value')}
+          placeholder={selected ? uiText('Log value') : uiText('Log metric (e.g. 1,680 clicks)')}
         />
         <ActionButton
           variant="outline"
@@ -168,11 +168,10 @@ export function RunMetricLog({
             await api.logRunMetric(runId, value.trim(), undefined, selected);
             write('');
             await refresh();
-            toast(goal ? 'Recorded metric on run and goal' : 'Recorded metric on run');
+            toast(goal ? uiText('Recorded metric on run and goal') : uiText('Recorded metric on run'));
           }}
         >
-          Log
-        </ActionButton>
+          {uiText('Log')}</ActionButton>
       </div>
     </div>
   );

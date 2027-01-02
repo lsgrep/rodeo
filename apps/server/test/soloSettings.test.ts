@@ -16,7 +16,6 @@ test('switching model and effort resumes the same Solo and leaves other sessions
   });
   execFileSync('git', ['init', '-q', '-b', 'main', repo]);
   await mkdir(join(home, '.local/bin'), { recursive: true });
-  process.env.PATH = join(home, '.local/bin') + ':' + process.env.PATH;
   await writeFile(join(home, '.local/bin/codex'), `#!/bin/sh
 [ "$1" = exec ] || exit 0
 printf '%s\\n' "$@" > "$HOME/args"
@@ -29,8 +28,8 @@ echo '{"type":"turn.completed"}'
   const db = new RodeoDb(repo);
   const defaults = { model: 'default-model', effort: 'medium' };
   db.versions.writeAgents({ ...initialAgents, codex: defaults });
-  db.upsertSolo({
-    id: 'codex', nativeId: 'old-codex', provider: 'codex', title: 'Other', origin: 'discovered', cwd: repo,
+  for (const provider of ['codex', 'acp-custom'] as const) db.upsertSolo({
+    id: provider, nativeId: 'old-' + provider, provider, title: 'Other', origin: 'discovered', cwd: repo,
     summary: '', leaseMode: 'idle', diffStat: '', status: 'idle', updatedAt: new Date().toISOString(),
   });
   db.db.close();
@@ -43,12 +42,9 @@ echo '{"type":"turn.completed"}'
   const headers = { host: 'localhost', authorization: 'Bearer ' + (await readFile(join(data, 'auth.token'), 'utf8')).trim() };
   const post = (path: string, payload: object) => host.app.inject({ method: 'POST', url: '/api/solos' + path, headers, payload });
   const read = async (id: string): Promise<SoloSession> => (await host.app.inject({ url: '/api/sessions/' + id, headers })).json().solo;
-  const launch = await host.app.inject({
-    method: 'POST', url: '/api/runs/launch', headers,
-    payload: { mode: 'solo', provider: 'codex', repoPath: repo, instruction: 'Start', settings: { model: 'first', effort: '' } },
-  });
+  const launch = await post('', { provider: 'codex', repoPath: repo, prompt: 'Start', settings: { model: 'first', effort: '' } });
   assert.equal(launch.statusCode, 200, launch.body);
-  const { targetId: id } = launch.json();
+  const { id } = launch.json().solo;
   const finished = async () => {
     while ((await read(id)).status === 'running') await delay(20);
     const solo = await read(id);
@@ -61,6 +57,7 @@ echo '{"type":"turn.completed"}'
   assert.equal((await post(path, next)).statusCode, 200);
   assert.equal((await post(path, { ...next, model: '--help' })).statusCode, 400);
   assert.equal((await post(path, { ...next, effort: 'bad' })).statusCode, 400);
+  assert.equal((await post('/acp-custom/settings', next)).statusCode, 400);
   assert.equal((await post('/missing/settings', next)).statusCode, 404);
   assert.deepEqual((await read('codex')).settings, initialAgents.codex);
   assert.deepEqual((await read(id)).settings, next);
@@ -69,7 +66,7 @@ echo '{"type":"turn.completed"}'
   assert.equal(resumed.nativeId, 'native-thread');
   assert.deepEqual(resumed.settings, next);
   assert.match(await readFile(join(home, 'args'), 'utf8'),
-    /^exec\nresume\n[\s\S]*--model\nsecond\n-c\nmodel_reasoning_effort="high"\nnative-thread\nContinue/);
+    /^exec\nresume\n[\s\S]*--model\nsecond\n-c\nmodel_reasoning_effort="high"\n--\nnative-thread\nContinue/);
   assert.equal((await post(path, initialAgents.codex)).statusCode, 200);
   assert.deepEqual((await read(id)).settings, initialAgents.codex);
 });

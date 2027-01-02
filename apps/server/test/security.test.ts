@@ -38,16 +38,24 @@ test('only authenticated local clients may use HTTP and terminal routes', async 
   await once(new WebSocket(ws, ['rodeo', token], { origin: url }), 'open');
 });
 
-test('mesh transport cannot claim local privileges using loopback headers', async t => {
+test('remote owners can manage their workspace while device authentication stays local', async t => {
   const app = Fastify();
   t.after(() => app.close());
   app.addHook('onRequest', async req => { meshSockets.add(req.raw.socket); });
   protectHost(app, 'a'.repeat(64));
-  const routes = ['/api/cloud/status', '/api/system/vm-accounts', '/api/integrations/jira', '/api/health'];
-  for (const url of routes) app.get(url, () => 'ok');
-  for (const url of routes) {
+  const blocked = ['/api/cloud/status', '/api/cloud/login', '/auth/callback'];
+  const allowed = ['/api/system/vm-accounts', '/api/system/acp', '/api/system/transfer/export', '/api/integrations', '/api/health'];
+  for (const url of [...blocked, ...allowed]) app.get(url, () => 'ok');
+  const writes = ['/api/integrations/jira', '/api/projects/example', '/api/definitions/example'];
+  for (const url of writes) app.put(url, () => 'ok');
+  for (const url of [...blocked, ...allowed]) {
     const res = await app.inject({ url, headers: { host: 'localhost:4310', authorization: 'Bearer ' + 'a'.repeat(64) } });
-    assert.equal(res.statusCode, url === '/api/health' ? 200 : 403);
+    assert.equal(res.statusCode, blocked.includes(url) ? 403 : 200);
+  }
+  for (const url of writes) {
+    const origin = 'https://12345678-1234-1234-1234-123456789abc.remote.rdo.run';
+    assert.equal((await app.inject({ method: 'PUT', url, headers: { origin } })).statusCode, 200);
+    assert.equal((await app.inject({ method: 'PUT', url, headers: { origin: 'https://foreign.example' } })).statusCode, 403);
   }
 });
 

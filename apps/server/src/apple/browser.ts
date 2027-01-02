@@ -1,11 +1,11 @@
 import { once } from 'node:events';
 import { createServer, type Socket } from 'node:net';
 import { chromium } from 'playwright-core';
-import { startAppleRun } from './environment.js';
+import { startIsolatedRun } from './environment.js';
 
 // No browser port is published. Bridge one Playwright connection over a private
 // Unix socket. Asset interception stays in browserEvidence on the host.
-export async function appleBrowser(args: string[], signal: AbortSignal) {
+export async function isolatedBrowser(args: string[], signal: AbortSignal) {
   let guest: Socket | undefined;
   let resolve!: (socket: Socket) => void;
   let reject!: (error: Error) => void;
@@ -13,7 +13,7 @@ export async function appleBrowser(args: string[], signal: AbortSignal) {
     resolve = ok;
     reject = fail;
   });
-  const vm = await startAppleRun({
+  const vm = await startIsolatedRun({
     kind: 'browser',
     args,
     signal,
@@ -28,7 +28,7 @@ export async function appleBrowser(args: string[], signal: AbortSignal) {
   vm.child.stderr.resume();
   const local = createServer();
   const timeout = setTimeout(() => reject(Error('Chromium VM timed out.')), 20000);
-  void vm.finished.finally(() => reject(Error('Chromium VM stopped.'))).catch(() => {});
+  void vm.finished.then(() => reject(Error('Chromium stopped.')), reject);
   try {
     const channel = await ready;
     local.once('connection', (socket) => {
@@ -47,6 +47,7 @@ export async function appleBrowser(args: string[], signal: AbortSignal) {
   } catch (e) {
     guest?.destroy();
     vm.cancel();
+    await vm.finished.catch(() => {});
     throw e;
   } finally {
     local.close();

@@ -79,6 +79,96 @@
 @font-face { font-family: "Red Hat Mono Light"; font-weight: 600; src: url("/fonts/red-hat-mono-500.woff2") format("woff2"); font-display: swap; }
 @font-face { font-family: "Red Hat Mono Light"; font-weight: 700; src: url("/fonts/red-hat-mono-600.woff2") format("woff2"); font-display: swap; }
 
+@font-face { font-family: "Monaspace Neon"; font-weight: 400; src: url("/fonts/monaspace-neon-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon"; font-weight: 500; src: url("/fonts/monaspace-neon-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon"; font-weight: 600; src: url("/fonts/monaspace-neon-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon"; font-weight: 700; src: url("/fonts/monaspace-neon-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Monaspace Neon Light"; font-weight: 400; src: url("/fonts/monaspace-neon-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon Light"; font-weight: 500; src: url("/fonts/monaspace-neon-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon Light"; font-weight: 600; src: url("/fonts/monaspace-neon-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Neon Light"; font-weight: 700; src: url("/fonts/monaspace-neon-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Monaspace Argon"; font-weight: 400; src: url("/fonts/monaspace-argon-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon"; font-weight: 500; src: url("/fonts/monaspace-argon-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon"; font-weight: 600; src: url("/fonts/monaspace-argon-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon"; font-weight: 700; src: url("/fonts/monaspace-argon-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Monaspace Argon Light"; font-weight: 400; src: url("/fonts/monaspace-argon-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon Light"; font-weight: 500; src: url("/fonts/monaspace-argon-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon Light"; font-weight: 600; src: url("/fonts/monaspace-argon-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Argon Light"; font-weight: 700; src: url("/fonts/monaspace-argon-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Monaspace Krypton"; font-weight: 400; src: url("/fonts/monaspace-krypton-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton"; font-weight: 500; src: url("/fonts/monaspace-krypton-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton"; font-weight: 600; src: url("/fonts/monaspace-krypton-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton"; font-weight: 700; src: url("/fonts/monaspace-krypton-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Monaspace Krypton Light"; font-weight: 400; src: url("/fonts/monaspace-krypton-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton Light"; font-weight: 500; src: url("/fonts/monaspace-krypton-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton Light"; font-weight: 600; src: url("/fonts/monaspace-krypton-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Monaspace Krypton Light"; font-weight: 700; src: url("/fonts/monaspace-krypton-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Maple Mono"; font-weight: 400; src: url("/fonts/maple-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono"; font-weight: 500; src: url("/fonts/maple-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono"; font-weight: 600; src: url("/fonts/maple-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono"; font-weight: 700; src: url("/fonts/maple-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Maple Mono Light"; font-weight: 400; src: url("/fonts/maple-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono Light"; font-weight: 500; src: url("/fonts/maple-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono Light"; font-weight: 600; src: url("/fonts/maple-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Maple Mono Light"; font-weight: 700; src: url("/fonts/maple-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Intel One Mono"; font-weight: 400; src: url("/fonts/intel-one-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono"; font-weight: 500; src: url("/fonts/intel-one-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono"; font-weight: 600; src: url("/fonts/intel-one-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono"; font-weight: 700; src: url("/fonts/intel-one-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Intel One Mono Light"; font-weight: 400; src: url("/fonts/intel-one-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono Light"; font-weight: 500; src: url("/fonts/intel-one-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono Light"; font-weight: 600; src: url("/fonts/intel-one-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Intel One Mono Light"; font-weight: 700; src: url("/fonts/intel-one-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Martian Mono"; font-weight: 400; src: url("/fonts/martian-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono"; font-weight: 500; src: url("/fonts/martian-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono"; font-weight: 600; src: url("/fonts/martian-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono"; font-weight: 700; src: url("/fonts/martian-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Martian Mono Light"; font-weight: 400; src: url("/fonts/martian-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono Light"; font-weight: 500; src: url("/fonts/martian-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono Light"; font-weight: 600; src: url("/fonts/martian-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Martian Mono Light"; font-weight: 700; src: url("/fonts/martian-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Victor Mono"; font-weight: 400; src: url("/fonts/victor-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono"; font-weight: 500; src: url("/fonts/victor-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono"; font-weight: 600; src: url("/fonts/victor-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono"; font-weight: 700; src: url("/fonts/victor-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Victor Mono Light"; font-weight: 400; src: url("/fonts/victor-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono Light"; font-weight: 500; src: url("/fonts/victor-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono Light"; font-weight: 600; src: url("/fonts/victor-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Victor Mono Light"; font-weight: 700; src: url("/fonts/victor-mono-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Inconsolata"; font-weight: 400; src: url("/fonts/inconsolata-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata"; font-weight: 500; src: url("/fonts/inconsolata-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata"; font-weight: 600; src: url("/fonts/inconsolata-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata"; font-weight: 700; src: url("/fonts/inconsolata-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Inconsolata Light"; font-weight: 400; src: url("/fonts/inconsolata-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata Light"; font-weight: 500; src: url("/fonts/inconsolata-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata Light"; font-weight: 600; src: url("/fonts/inconsolata-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Inconsolata Light"; font-weight: 700; src: url("/fonts/inconsolata-600.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Roboto Mono"; font-weight: 400; src: url("/fonts/roboto-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono"; font-weight: 500; src: url("/fonts/roboto-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono"; font-weight: 600; src: url("/fonts/roboto-mono-600.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono"; font-weight: 700; src: url("/fonts/roboto-mono-700.woff2") format("woff2"); font-display: swap; }
+
+@font-face { font-family: "Roboto Mono Light"; font-weight: 400; src: url("/fonts/roboto-mono-300.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono Light"; font-weight: 500; src: url("/fonts/roboto-mono-400.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono Light"; font-weight: 600; src: url("/fonts/roboto-mono-500.woff2") format("woff2"); font-display: swap; }
+@font-face { font-family: "Roboto Mono Light"; font-weight: 700; src: url("/fonts/roboto-mono-600.woff2") format("woff2"); font-display: swap; }
+
 :root { --mono-fallback: "JetBrains Mono NL", "SF Mono", Menlo, Consolas, monospace; }
 :root, [data-font="jetbrains"] { --font-mono: var(--mono-fallback); }
 [data-font="jetbrains-light"] { --font-mono: "JetBrains Mono NL Light", var(--mono-fallback); }
@@ -96,3 +186,21 @@
 [data-font="source-light"] { --font-mono: "Source Code Pro Light", var(--mono-fallback); }
 [data-font="redhat"] { --font-mono: "Red Hat Mono", var(--mono-fallback); }
 [data-font="redhat-light"] { --font-mono: "Red Hat Mono Light", var(--mono-fallback); }
+[data-font="monaspace-neon"] { --font-mono: "Monaspace Neon", var(--mono-fallback); }
+[data-font="monaspace-neon-light"] { --font-mono: "Monaspace Neon Light", var(--mono-fallback); }
+[data-font="monaspace-argon"] { --font-mono: "Monaspace Argon", var(--mono-fallback); }
+[data-font="monaspace-argon-light"] { --font-mono: "Monaspace Argon Light", var(--mono-fallback); }
+[data-font="monaspace-krypton"] { --font-mono: "Monaspace Krypton", var(--mono-fallback); }
+[data-font="monaspace-krypton-light"] { --font-mono: "Monaspace Krypton Light", var(--mono-fallback); }
+[data-font="maple"] { --font-mono: "Maple Mono", var(--mono-fallback); }
+[data-font="maple-light"] { --font-mono: "Maple Mono Light", var(--mono-fallback); }
+[data-font="intel"] { --font-mono: "Intel One Mono", var(--mono-fallback); }
+[data-font="intel-light"] { --font-mono: "Intel One Mono Light", var(--mono-fallback); }
+[data-font="martian"] { --font-mono: "Martian Mono", var(--mono-fallback); }
+[data-font="martian-light"] { --font-mono: "Martian Mono Light", var(--mono-fallback); }
+[data-font="victor"] { --font-mono: "Victor Mono", var(--mono-fallback); }
+[data-font="victor-light"] { --font-mono: "Victor Mono Light", var(--mono-fallback); }
+[data-font="inconsolata"] { --font-mono: "Inconsolata", var(--mono-fallback); }
+[data-font="inconsolata-light"] { --font-mono: "Inconsolata Light", var(--mono-fallback); }
+[data-font="roboto-mono"] { --font-mono: "Roboto Mono", var(--mono-fallback); }
+[data-font="roboto-mono-light"] { --font-mono: "Roboto Mono Light", var(--mono-fallback); }

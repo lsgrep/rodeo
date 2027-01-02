@@ -40,5 +40,16 @@ test('review runs stay linked to their merge request, newest first, and the run 
   assert.ok(after.get('g/p!7')![0].startedAt > before);
 
   db.setRunPrUrl('run-b', 'https://git.example.com/g/p/-/merge_requests/7');
+  const ticket = { id: 'github-I_42', source: 'github' as const, reference: 'acme/web#42', url: 'https://github.com/acme/web/issues/42' };
+  db.setRunTicket('run-b', ticket);
+  assert.equal(db.workItemForRun('run-b'), 'g/p!7');
+  assert.deepEqual(db.getRun('run-b')?.ticket, ticket);
+  db.touchWorkItemRun('run-b');
+  assert.equal(db.workItemRuns().get(ticket.id)?.[0].startedAt, now);
+  const moved = { ...ticket, reference: 'acme/site#42', url: 'https://github.com/acme/site/issues/42' };
+  db.refreshTickets([moved]);
+  assert.deepEqual(db.getRun('run-b')?.ticket, moved);
+  db.setRunTicket('run-b', null);
+  assert.equal(db.workItemForRun('run-b'), 'g/p!7');
   assert.equal(db.getRun('run-b')!.prUrl, 'https://git.example.com/g/p/-/merge_requests/7');
 });

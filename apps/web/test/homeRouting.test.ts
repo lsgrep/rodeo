@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { HomePage } from '../src/components/HomePage.tsx';
+import { demoClip, demoPoster, sitePaths } from '../src/siteLinks.ts';
 import {
   arenaHref,
   machineId,
@@ -52,9 +53,12 @@ test('home and /arena routing preserves home section anchors and redirects legac
     '#system',
     '#usage',
     '#token-usage',
+    '#integrations',
     '#upgrades',
     '#logs',
     '#gitlab',
+    '#github-pr',
+    '#github',
     '#jira',
   ]) {
     assert.equal(isWorkspaceHash(legacyHash), true, `expected ${legacyHash} to be recognized as workspace hash`);
@@ -79,20 +83,31 @@ test('SPA click interception respects modifier keys and non-primary mouse button
   assert.equal(shouldInterceptNavigation({ button: 0, defaultPrevented: true }), false);
 });
 
-test('HomePage links to desktop releases and the npm CLI and shows demos without monetization surfaces', () => {
+test('HomePage links to desktop releases and both CLI install guides and shows demos without monetization surfaces', () => {
   const html = renderToStaticMarkup(React.createElement(HomePage));
   assert.match(html, /https:\/\/github\.com\/lsgrep\/rodeo\/releases\/latest/);
   assert.ok(html.includes('href="https://www.npmjs.com/package/rdo.run"'));
   assert.ok(html.includes('npm install -g rdo.run'));
-  assert.ok(html.includes('href="https://github.com/lsgrep/rodeo#install-from-source"'));
+  for (const section of ['npm', 'source']) {
+    assert.ok(html.includes(`href="https://rdo.run/docs/cli/#${section}"`));
+  }
   assert.doesNotMatch(html, /rdo\.run\.tgz/);
   assert.doesNotMatch(html, /Enter Arena|href="\/arena|googletagmanager/);
   assert.match(html, /Workspace demos/);
+  for (const path of Object.values(sitePaths)) {
+    assert.ok(html.includes(`href="https://rdo.run${path}"`), path);
+    assert.ok(!html.includes(`href="${path}"`), path);
+  }
   assert.equal(html.match(/<details>/g)?.length, 6);
   assert.match(html, /Pipeline editor/);
-  assert.match(html, /Multiply yourself\./);
-  assert.match(html, /Ship faster\./);
-  assert.match(html, /Orchestration to see its Problems, Actions and Results/);
+  assert.match(html, /<h1>Ship at scale<br\/><span>with agents\.<\/span><\/h1>/);
+  assert.match(html, /class="hero-e2e-badge" href="https:\/\/rdo\.run\/remote-access\/"/);
+  assert.match(html, /<p class="home-lead">Coordinate coding agents locally.*end-to-end encrypted remote access\.<\/p>/);
+  assert.ok(html.includes(`src="${demoPoster('workspace')}"`));
+  for (const id of ['workspace', 'quick-launch', 'pipeline', 'search', 'handoff', 'review']) {
+    assert.ok(html.includes(`href="${demoClip(id)}"`), id);
+  }
+  assert.match(html, /All work.*problems, actions and results/);
   assert.match(html, /rodeo connect/);
   assert.doesNotMatch(html, /Task Master|swarms|E2EE|Continue with GitHub/i);
   assert.match(html, /Blind cross-vendor judging &amp; hybrid synthesis/);
@@ -101,7 +116,7 @@ test('HomePage links to desktop releases and the npm CLI and shows demos without
 });
 
 test('remote workspaces select the Mac by hostname and share local arena paths', () => {
-  for (const id of ['mac-1', 'mac-2']) {
+  for (const id of ['cedar-ridge', 'silver-mesa-2', '12345678-1234-4abc-9876-123456789abc']) {
     const url = new URL(arenaHref('runs/r1'), 'https://' + id + '.remote.rdo.run');
     assert.equal(machineId(url.hostname), id);
     assert.equal(url.href, 'https://' + id + '.remote.rdo.run/arena#runs/r1');

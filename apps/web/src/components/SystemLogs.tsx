@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Picker, projectOptions } from './Controls';
@@ -79,9 +80,9 @@ export function SystemLogs({ projects, openLogs }: { projects: Project[]; openLo
     <section className={openLogs ? 'recent-logs' : 'view-container system-overview system-logs'}>
       {openLogs ? (
         <div className="system-line system-heading">
-          <h3>Recent activity</h3>
+          <h3>{uiText('Recent activity')}</h3>
           <Button variant="ghost" size="sm" onClick={openLogs}>
-            View logs <RodeoIcon name="arrowRight" size={13} />
+            {uiText('View logs')} <RodeoIcon name="arrowRight" size={13} />
           </Button>
         </div>
       ) : (
@@ -90,9 +91,8 @@ export function SystemLogs({ projects, openLogs }: { projects: Project[]; openLo
             <div>
               <h2 className="page-title">
                 <RodeoIcon name="terminal" size={19} />
-                System logs
-              </h2>
-              <p className="page-sub">Latest 500 events across all projects · Local time</p>
+                {uiText('System logs')}</h2>
+              <p className="page-sub">{uiText('Latest 500 events across all projects · Local time')}</p>
             </div>
             <div className="log-controls">
               <span
@@ -102,50 +102,50 @@ export function SystemLogs({ projects, openLogs }: { projects: Project[]; openLo
                 {state}
               </span>
               <Button variant="outline" size="sm" onClick={() => setPaused((v) => !v)}>
-                {paused ? 'Resume' : 'Pause'}
+                {paused ? uiText('Resume') : uiText('Pause')}
               </Button>
             </div>
           </div>
           <div className="log-filters">
             <Input
               type="search"
-              aria-label="Search logs"
+              aria-label={uiText('Search logs')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search logs…"
+              placeholder={uiText('Search logs…')}
             />
             <Picker
-              label="Log source"
+              label={uiText('Log source')}
               value={source}
               onChange={(next) => setSource(next)}
               options={[
-                { value: '', label: 'All sources' },
-                ...['Server', 'Scheduler', 'Runs', 'Checks', 'Upgrades', 'History'].map(
+                { value: '', label: uiText('All sources') },
+                ...['Server', 'Scheduler', 'Runs', 'Upgrades', 'History'].map(
                   (value) => ({ value, label: value })
                 ),
               ]}
             />
             <Picker
-              label="Log level"
+              label={uiText('Log level')}
               value={level}
               onChange={(next) => setLevel(next)}
               options={[
-                { value: '', label: 'All levels' },
-                { value: 'info', label: 'Info' },
-                { value: 'warning', label: 'Warnings' },
-                { value: 'error', label: 'Errors' },
+                { value: '', label: uiText('All levels') },
+                { value: 'info', label: uiText('Info') },
+                { value: 'warning', label: uiText('Warnings') },
+                { value: 'error', label: uiText('Errors') },
               ]}
             />
             <Picker
-              label="Log project"
+              label={uiText('Log project')}
               value={project}
               onChange={(next) => setProject(next)}
-              options={[{ value: '', label: 'All projects' }, ...projectOptions(projects)]}
+              options={[{ value: '', label: uiText('All projects') }, ...projectOptions(projects)]}
             />
           </div>
         </>
       )}
-      <ol className="log-feed" aria-label="System activity">
+      <ol className="log-feed" aria-label={uiText('System activity')}>
         {rows.map((entry) => {
           const when = new Date(entry.createdAt);
           return (
@@ -169,12 +169,12 @@ export function SystemLogs({ projects, openLogs }: { projects: Project[]; openLo
       {!rows.length && (
         <p className="page-sub log-empty">
           {status === 'offline'
-            ? 'Could not reach the server. Retrying…'
+            ? uiText('Could not reach the server. Retrying…')
             : status === 'loading'
-              ? <><Orbit /> Loading events…</>
+              ? <><Orbit /> {uiText('Loading events…')}</>
               : entries.length
-                ? 'No events match these filters.'
-                : 'No activity recorded yet.'}
+                ? uiText('No events match these filters.')
+                : uiText('No activity recorded yet.')}
         </p>
       )}
     </section>

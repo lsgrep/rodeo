@@ -1,14 +1,19 @@
-import { createServer } from 'node:net';
+import { createServer, type Server } from 'node:net';
 import { acquire, profile, saveProfile, type Account } from './profiles.js';
+import type { GuestClient } from './gateway.js';
 import { launch, type Task } from './launch.js';
 
 type Agent = Extract<Task, { kind: 'agent' }>;
+type Guest = Extract<Task, { kind: 'guestSolo' }>;
 
 // Construct the signed-in client's arguments from the supported project turn
 // options. Never forward unrestricted flags, command paths, or extra configs.
-export function clientArgs(provider: Account, task: Agent) {
-  const flags = task.patch || task.probe ? task.args.slice(0, -1) : task.args;
-  const prompt = task.patch || task.probe ? task.args.at(-1)! : undefined;
+export function clientArgs(provider: Account, task: Agent | Pick<Guest, 'kind' | 'args'>) {
+  const guest = task.kind === 'guestSolo';
+  const inline = !guest && (task.patch || task.probe);
+  const flags = inline ? task.args.slice(0, -1) : task.args;
+  const prompt = inline ? task.args.at(-1)! : undefined;
+  const noWorkspace = !guest && !!task.noWorkspace;
   const args: string[] = [];
   for (const flag of ['--model', '--effort', '--json-schema', '--input-format', '--output-format']) {
     const index = flags.indexOf(flag);
@@ -16,13 +21,13 @@ export function clientArgs(provider: Account, task: Agent) {
   }
   if (provider === 'claude') {
     // Claude reserves "workspace" and silently omits servers using that name.
-    const noWorkspace = !!task.noWorkspace;
     const project = 'rodeo_workspace';
-    const tools: string[] = noWorkspace ? [] : [`mcp__${project}__shell`, `mcp__${project}__attachment`];
+    const tools: string[] = noWorkspace ? [] : [`mcp__${project}__shell`];
+    if (!guest && !noWorkspace) tools.push(`mcp__${project}__attachment`);
     const mcpServers: Record<string, unknown> = noWorkspace
       ? {}
       : { [project]: { command: '/usr/local/bin/node', args: ['/input/relay.cjs'] } };
-    if (task.session) {
+    if (!guest && task.session) {
       mcpServers.rodeo = { type: 'http', url: 'http://127.0.0.1:18081/read' };
       tools.push('mcp__rodeo__read');
     }
@@ -30,6 +35,7 @@ export function clientArgs(provider: Account, task: Agent) {
     args.push(
       '-p',
       '--restricted',
+      ...(guest ? ['--bare'] : []),
       '--tools',
       '',
       '--disable-slash-commands',
@@ -44,7 +50,9 @@ export function clientArgs(provider: Account, task: Agent) {
         ? []
         : [
             '--append-system-prompt',
-            'Your project is in a separate VM. Use the workspace shell tool for ALL project reads, web requests, editing and testing. Use the attachment tool for attached images.',
+            guest
+              ? 'Use only the rodeo_workspace shell tool for files and commands in the temporary offline folder.'
+              : 'Your project is in a separate container. Use the workspace shell tool for ALL project reads, web requests, editing and testing. Use the attachment tool for attached images.',
           ])
     );
     if (prompt !== undefined) args.push('--', prompt);
@@ -56,7 +64,7 @@ export function clientArgs(provider: Account, task: Agent) {
       '--disable-slash-commands',
       '--settings',
       JSON.stringify({
-        permissions: { allow: task.noWorkspace ? [] : ['mcp(workspace/*)'], deny },
+        permissions: { allow: noWorkspace ? [] : ['mcp(workspace/*)'], deny },
         allowNonWorkspaceAccess: false,
       })
     );
@@ -77,7 +85,7 @@ export function workspaceBridge(worker: Awaited<ReturnType<typeof launch>>) {
   });
 }
 
-// Only stdio MCP crosses between VMs. The project guest receives no account
+// Only stdio MCP crosses between containers. The project guest receives no account
 // volume. Its stdin closes to produce the diff only on successful completion.
 export async function pairedRun(provider: Account, volume: string, task: Agent) {
   let commit = false;
@@ -86,8 +94,10 @@ export async function pairedRun(provider: Account, volume: string, task: Agent) 
     args: [],
     repo: task.repo,
     images: task.images,
+    files: task.files,
     signal: task.signal,
     patch: task.patch,
+    offline: task.offline,
     allowImport: () => commit,
   });
   worker.child.stderr.resume();
@@ -97,7 +107,7 @@ export async function pairedRun(provider: Account, volume: string, task: Agent) 
     await Promise.race([
       worker.ready,
       worker.finished.then(() => {
-        throw Error('Project VM stopped during setup.');
+        throw Error('Project container stopped during setup.');
       }),
     ]);
     const cli = await launch({
@@ -120,16 +130,16 @@ export async function pairedRun(provider: Account, volume: string, task: Agent) 
         const child = cli.child;
         if (child.exitCode === 78) {
           saveProfile(provider, { volume, ready: false });
-          throw Error('VM sign-in expired. Reconnect in System → Agents.');
+          throw Error('Container sign-in expired. Reconnect in System → Agents.');
         }
         if (child.exitCode !== 0 || child.killed || task.signal?.aborted) return { changed: false };
         if (worker.child.exitCode !== null || worker.child.signalCode)
-          throw Error('Project VM stopped unexpectedly.');
+          throw Error('Project container stopped unexpectedly.');
         commit = true;
         worker.child.stdin.end();
         const result = await worker.finished;
         if (worker.child.exitCode !== 0 || worker.child.killed)
-          throw Error('Project VM could not finish the turn.');
+          throw Error('Project container could not finish the turn.');
         return result;
       } finally {
         if (!commit) {
@@ -147,13 +157,36 @@ export async function pairedRun(provider: Account, volume: string, task: Agent) 
   }
 }
 
-export async function startAppleRun(task: Task) {
+// Guest clients always take the disposable, model-only path. There is no
+// branch here that can reopen a signed-in account or snapshot a project.
+export async function startGuestRun(
+  client: GuestClient,
+  args: string[],
+  workspace: Server,
+  signal: AbortSignal
+) {
+  signal.throwIfAborted();
+  const { provider } = client;
+  if ('volume' in client || !['codex', 'claude', 'agy'].includes(provider))
+    throw Error('Guest isolation unavailable.');
+  return launch({
+    kind: 'guestSolo',
+    provider,
+    workspace,
+    signal,
+    model: await client.model(),
+    args: provider === 'codex' ? args : clientArgs(provider, { kind: 'guestSolo', args }),
+  });
+}
+
+export async function startIsolatedRun(task: Task) {
   if (task.kind !== 'agent' || task.provider === 'codex' || !profile(task.provider)) return launch(task);
   const provider = task.provider;
   const release = await acquire(provider, task.signal);
   try {
     const selected = profile(provider);
-    if (!selected?.ready || !selected.volume) throw Error('Connect the VM account in System → Agents.');
+    if (!selected?.ready || !selected.volume)
+      throw Error('Connect the container account in System → Agents.');
     if (task.noWorkspace && !task.patch) {
       const cli = await launch({
         kind: 'account',
@@ -167,7 +200,7 @@ export async function startAppleRun(task: Task) {
       const finished = cli.finished.then((res) => {
         if (cli.child.exitCode === 78) {
           saveProfile(provider, { volume: selected.volume, ready: false });
-          throw Error('VM sign-in expired. Reconnect in System → Agents.');
+          throw Error('Container sign-in expired. Reconnect in System → Agents.');
         }
         return res;
       });

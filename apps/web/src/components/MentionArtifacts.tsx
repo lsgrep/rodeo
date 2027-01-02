@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import React, { useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { referenceNames, type LaunchReference, type ReferenceKind } from '@rodeo/protocol';
 import { RodeoIcon, type IconName } from './Icons';
@@ -5,7 +6,7 @@ import { RodeoIcon, type IconName } from './Icons';
 export const referenceIcons: Record<ReferenceKind, IconName> = {
   problem: 'branch',
   run: 'run',
-  pipeline: 'branch',
+  pipeline: 'pipeline',
   finding: 'search',
   action: 'run',
   result: 'goal',
@@ -29,7 +30,6 @@ export const referenceIcons: Record<ReferenceKind, IconName> = {
   goal: 'goal',
   routine: 'routine',
   rule: 'rules',
-  check: 'check',
 };
 
 // Titles never contain brackets, so any resolved reference is a complete @[…] run.
@@ -171,7 +171,7 @@ export function MentionArtifacts({
   onRemove: (ref: LaunchReference) => void;
 }) {
   return (
-    <div className="mention-targets" role="group" aria-label="Referenced items">
+    <div className="mention-targets" role="group" aria-label={uiText('Referenced items')}>
       {refs.map((ref) => {
         const context = ref.context === ref.title ? '' : ref.context;
         return (

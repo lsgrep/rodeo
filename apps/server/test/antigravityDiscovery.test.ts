@@ -62,6 +62,12 @@ test('Antigravity discovery preserves full public turns and hides helper jobs, i
         tool_calls: [{ name: 'read_file', args: { path: 'note.md' } }],
       },
       { type: 'GENERIC', content: 'Result' },
+      { type: 'GENERIC', content: 'ran tool', exit_code: 2, media: [{ mime: 'image/png' }] },
+      { type: 'ERROR_MESSAGE', error: 'Quota exceeded', error_code: '429' },
+      {
+        type: 'SYSTEM_MESSAGE',
+        content: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>Context compacted</SYSTEM_MESSAGE>',
+      },
       { type: 'PLANNER_RESPONSE', content: 'Final message' },
     ],
     true
@@ -79,7 +85,16 @@ test('Antigravity discovery preserves full public turns and hides helper jobs, i
   const messages = index.loadIndexedSessionMessages(real.id, 'agy');
   assert.deepEqual(
     messages.map((m) => m.text),
-    [prompt, 'read_file {"path":"note.md"}', 'Result', 'Final message']
+    [
+      prompt,
+      '✻ Thinking: private',
+      'read_file {"path":"note.md"}',
+      'Result',
+      'Command exited with code 2.\nran tool\n[Media: 1 attachment]',
+      'error: [429] Quota exceeded',
+      'System: Context compacted',
+      'Final message',
+    ]
   );
   assert.deepEqual(
     index.loadIndexedSessionMessages(real.id, 'agy', undefined, 220, false).map((m) => m.text),

@@ -375,3 +375,110 @@ test('plain help and status contain no terminal escape sequences', async () => {
   await runCli(['status'], d);
   assert.equal(out.join('\n'), stripVTControlCharacters(out.join('\n')));
 });
+
+test('devices lists, toggles enforcement, revokes, and resets local trust', async (t) => {
+  let enforced = true;
+  let devices = [
+    {
+      deviceId: 'iphone-1',
+      publicKey: 'ed25519:AAA',
+      role: 'admin' as const,
+      name: 'Sam iPhone',
+      addedAt: '2026-12-30T10:00:00.000Z',
+      expired: false,
+    },
+  ];
+  const url = await fakeRodeo(t, (req, res) => {
+    if (req.url === '/api/health') return json(res, { ok: true, repoRoot: '/work' });
+    if (req.url === '/api/cloud/devices' && req.method === 'GET') {
+      return json(res, { enforced, devices });
+    }
+    if (req.url === '/api/cloud/devices/enforce' && req.method === 'POST') {
+      let raw = '';
+      req.on('data', (c) => (raw += c));
+      req.on('end', () => {
+        enforced = Boolean(JSON.parse(raw).enforced);
+        json(res, { enforced, devices });
+      });
+      return;
+    }
+    if (req.url === '/api/cloud/devices/iphone-1' && req.method === 'DELETE') {
+      devices = [];
+      return json(res, { removed: true, enforced, devices });
+    }
+    if (req.url === '/api/cloud/devices/reset' && req.method === 'POST') {
+      enforced = false;
+      devices = [];
+      return json(res, { enforced, devices });
+    }
+    json(res, {}, 404);
+  });
+
+  const list = deps(url);
+  assert.equal(await runCli(['devices'], list.d), 0);
+  assert.match(list.out.join('\n'), /Enforced \(Mac allowlist\)/);
+  assert.match(list.out.join('\n'), /Sam iPhone \(iphone-1\)/);
+
+  const off = deps(url);
+  assert.equal(await runCli(['devices', 'enforce', 'off'], off.d), 0);
+  assert.match(off.out.join('\n'), /enforcement disabled/i);
+
+  const revoke = deps(url);
+  assert.equal(await runCli(['devices', 'revoke', 'iphone-1'], revoke.d), 0);
+  assert.match(revoke.out.join('\n'), /Revoked device iphone-1/);
+
+  const reset = deps(url);
+  assert.equal(await runCli(['devices', 'reset'], reset.d), 0);
+  assert.match(reset.out.join('\n'), /Cleared all locally approved devices/);
+});
+
+test('pair displays QR code, waits for phone scan, and confirms or rejects locally', async (t) => {
+  let polls = 0;
+  let confirmed = false;
+  let cancelled = false;
+  const session = {
+    sessionId: 'sess-1',
+    state: 'waiting',
+    macId: 'd1',
+    macName: 'Sam’s MacBook Pro',
+    macPublicKey: 'ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    expiresAt: '2026-12-30T10:05:00.000Z',
+    uri: 'rodeo://pair?v=1&m=d1&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&n=nonce123&s=sess-1&e=1798596300',
+  };
+  const claim = {
+    deviceId: 'iphone-1',
+    publicKey: 'ed25519:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+    deviceName: 'Sam iPhone',
+    claimedAt: '2026-12-30T10:00:10.000Z',
+    confirmCode: '482910',
+  };
+  const url = await fakeRodeo(t, (req, res) => {
+    if (req.url === '/api/health') return json(res, { ok: true, repoRoot: '/work' });
+    if (req.url === '/api/cloud/status') return json(res, signedIn);
+    if (req.url === '/api/cloud/pair/start' && req.method === 'POST') return json(res, session);
+    if (req.url === '/api/cloud/pair/sess-1/status') {
+      return json(res, ++polls < 2 ? session : { ...session, state: 'pending_confirm', claim });
+    }
+    if (req.url === '/api/cloud/pair/sess-1/confirm' && req.method === 'POST') {
+      confirmed = true;
+      return json(res, { ...session, state: 'completed', claim });
+    }
+    if (req.url === '/api/cloud/pair/sess-1/cancel' && req.method === 'POST') {
+      cancelled = true;
+      return json(res, { ...session, state: 'cancelled', claim });
+    }
+    json(res, {}, 404);
+  });
+
+  const approve = deps(url, { confirm: async () => true });
+  assert.equal(await runCli(['pair'], approve.d), 0);
+  assert.ok(confirmed);
+  assert.match(approve.out.join('\n'), /482910/);
+  assert.match(approve.out.join('\n'), /Paired "Sam iPhone"/);
+
+  polls = 0;
+  const reject = deps(url, { confirm: async () => false });
+  assert.equal(await runCli(['pair'], reject.d), 1);
+  assert.ok(cancelled);
+  assert.match(reject.out.join('\n'), /Pairing rejected/);
+});

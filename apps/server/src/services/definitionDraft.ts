@@ -2,6 +2,7 @@ import { targetSchema, extraTargets, validateTargets } from './goalMetrics.js';
 import type { DefinitionDraft, ProviderId } from '@rodeo/protocol';
 import { z } from 'zod';
 import { fail } from '../db/systemVersions.js';
+import { onFail, reportSources, triggerKind } from './routineChoices.js';
 import { validCron } from './routineEngine.js';
 
 const request = z
@@ -24,12 +25,14 @@ const goalList = z
 const routine = z
   .object({
     title,
-    triggerKind: z.enum(['manual', 'schedule', 'event', 'check']),
+    shape: z.enum(['prompt', 'command', 'metrics']).default('prompt'),
+    triggerKind,
     cronExpr: text.nullish(),
     catchUpOnWake: z.boolean().default(true),
-    provider: z.enum(['claude', 'codex', 'agy']).optional(),
-    shape: z.enum(['prompt', 'saved_check']).default('prompt'),
     checkCommand: text.nullish(),
+    reportSources: reportSources.nullish(),
+    onFail: onFail.nullish(),
+    provider: z.enum(['claude', 'codex', 'agy']).optional(),
     promptTemplate: z.string().trim().max(12000).default(''),
   })
   .strict();
@@ -41,10 +44,11 @@ const instructions = {
     'For example, reach 2000 accounts and 70 DAU means two metrics (Accounts and DAU), both higher, with empty baselines. For qualitative outcomes return metrics: [] and keep the owner’s wording. Never invent a completion percentage or request a number.',
   ],
   routine: [
-    'Return {title,triggerKind,cronExpr,catchUpOnWake,provider,shape,promptTemplate,checkCommand}.',
-    'triggerKind is manual by default, event for GitHub CI failure, schedule for a numeric five-field cronExpr in local time (Sunday 0), or check for a shell failure. Omit cronExpr unless scheduled. catchUpOnWake defaults to true.',
-    'Omit provider unless explicitly requested. Use claude, codex or agy (Antigravity) when named. Use shape prompt and a standalone agent instruction for promptTemplate, preserving constraints. Use saved_check only for explicit command snapshots.',
-    'Only supply checkCommand for check or saved_check, copying an exact command the user supplied. Never generate shell commands. For blueprints or custom workspace and approval settings, refer the user to Advanced settings.',
+    'Return {title,shape,triggerKind,cronExpr,catchUpOnWake,checkCommand,reportSources,onFail,provider,promptTemplate}.',
+    'shape is what the routine does. Use prompt to ask an agent, with a standalone instruction in promptTemplate that preserves constraints. This is the default. Use command only when the user supplied an exact shell command and copy it into checkCommand. Never generate shell commands. Use metrics only to read numbers from these reportSources: supabase (accounts and signups), ga4 (visitors and sessions), searchConsole (Google Search clicks and impressions), chatSessions (sessions with chat).',
+    'triggerKind is manual by default, schedule for a numeric five-field cronExpr in local time (Sunday 0), or event when an agent should start after a GitHub CI failure. Omit cronExpr unless scheduled. catchUpOnWake defaults to true.',
+    'onFail is for command and metrics only: save (only keep the result), inbox (tell the user) or agent (ask an agent to fix it). Omit it unless the user says what a failure should lead to. With agent, put their instructions for the fix in promptTemplate. Otherwise omit promptTemplate for command and metrics.',
+    'Omit provider unless explicitly requested. Use claude, codex or agy (Antigravity) when named. For blueprints or custom workspace and approval settings, refer the user to Advanced settings.',
   ],
 };
 
@@ -101,21 +105,27 @@ export async function draftDefinition(
   const result = routine.safeParse(raw);
   if (!result.success)
     fail('Could not draft the routine. Describe when to run and what to do.', 422);
-  const { cronExpr, checkCommand, ...values } = result.data;
-  const scheduled = values.triggerKind === 'schedule';
-  const command = values.triggerKind === 'check' || values.shape === 'saved_check';
-  if (scheduled ? !validCron(cronExpr) : !!cronExpr)
-    fail('Specify a schedule in local time or choose a manual trigger.', 422);
-  if (command ? !checkCommand || !prompt.includes(checkCommand) : !!checkCommand)
-    fail('Include the exact shell command or enter it in Advanced settings.', 422);
-  if (values.shape === 'prompt' && !values.promptTemplate)
-    fail('Describe what the agent should do.', 422);
+  const { cronExpr, checkCommand, reportSources: sources, onFail: asked, promptTemplate, ...values } = result.data;
+  const agent = values.shape === 'prompt';
+  if (values.triggerKind === 'schedule' ? !validCron(cronExpr) : !!cronExpr)
+    fail('Say when it should run, in local time, or run it by hand.', 422);
+  if (values.triggerKind === 'event' && !agent)
+    fail('Only an agent can start when CI fails. Choose a schedule or run it by hand.', 422);
+  if (values.shape === 'command' ? !checkCommand || !prompt.includes(checkCommand) : !!checkCommand)
+    fail('Include the exact shell command, or choose Run a command and enter it.', 422);
+  if ((values.shape === 'metrics') !== !!sources)
+    fail('Name the numbers to read, or choose Read metrics.', 422);
+  if (agent && !promptTemplate) fail('Describe what the agent should do.', 422);
+  const onFailure = agent ? undefined : (asked ?? 'inbox');
   return {
     kind,
     ...values,
     provider: values.provider ?? defaultProvider,
     cronExpr: cronExpr ?? undefined,
     checkCommand: checkCommand ?? undefined,
+    reportSources: sources ?? undefined,
+    onFail: onFailure,
+    promptTemplate: agent || onFailure === 'agent' ? promptTemplate : '',
   };
 }
 

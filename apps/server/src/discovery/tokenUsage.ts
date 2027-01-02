@@ -155,6 +155,20 @@ async function readTranscript(file: string, provider: ProviderId): Promise<Trans
   return { thread, parent, events: [...events] };
 }
 
+// Price only this transcript, independently of pagination and other sessions.
+export async function sessionCost(file: string | undefined, provider: ProviderId) {
+  if (!file?.endsWith('.jsonl')) return {};
+  const { events } = await readTranscript(file, provider);
+  let usd: number | undefined;
+  let partial = false;
+  for (const [, usage] of events) {
+    const amount = estimateUsd(usage);
+    if (amount === undefined) partial = true;
+    else usd = (usd ?? 0) + amount;
+  }
+  return usd === undefined ? {} : { usd, partial };
+}
+
 function calendarDay(date: Date) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0')].join('-');

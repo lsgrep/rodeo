@@ -6,9 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { hasPostgres, postgresRequest, postgresEvidence } from '../src/services/postgresEvidence.js';
-import { investigationTools, projectReportRead } from '../src/services/investigationReports.js';
 import { reportSettings } from '../src/services/productReport.js';
-import { allowedRead } from '../src/services/actionEvidence.js';
 
 function repo(t: TestContext, stop?: () => void) {
   const primaryRepo = mkdtempSync(join(tmpdir(), 'rodeo-report-'));
@@ -27,9 +25,6 @@ test('Only project-local ignored files and valid connection settings enable acti
   writeFileSync(file, 'DATABASE_URL=postgresql://agent:secret-value@localhost:5432/app');
   assert.equal(await hasPostgres(config), true);
   assert.equal(await hasPostgres({ ...config, postgres: false }), false);
-  const tools = await investigationTools(config);
-  assert.equal(tools.postgres, true);
-  assert.ok(!JSON.stringify(tools).includes('secret-value'));
   symlinkSync(file, join(config.primaryRepo, '.env.local'));
   assert.equal(await hasPostgres(config), false);
   rmSync(join(config.primaryRepo, '.env.local'));
@@ -78,12 +73,8 @@ test('Invalid overrides and explicit opt-outs prevent repository database fallba
 });
 test('PostgreSQL accepts inventory or two literal activity targets at most', () => {
   const window = '2025-01-01 2025-01-28 ';
-  const tools = { analytics: false, accounts: false, search: false, attribution: false };
-  assert.equal(allowedRead(tools, { action: 'postgres', argument: 'inventory' }), false);
-  assert.equal(
-    allowedRead({ ...tools, postgres: true }, { action: 'postgres', argument: window + 'events.created_at' }),
-    true
-  );
+  assert.ok(postgresRequest('inventory'));
+  assert.ok(postgresRequest(window + 'events.created_at'));
   for (const arg of [
     'SELECT 1',
     'inventory;',
@@ -174,7 +165,7 @@ test(
       join(cwd, '.env.local'),
       'DATABASE_URL=postgresql://fixture:secret-value@127.0.0.1:' + port + '/postgres'
     );
-    const inventory = await projectReportRead(config, 'postgres', 'inventory');
+    const inventory = await postgresEvidence(config, 'inventory');
     assert.match(inventory.text, /actions.occurred_at/);
     assert.match(inventory.text, /usage_ledger.usage_date/);
     assert.doesNotMatch(inventory.text, /private_view|api_tokens|private-id|secret-value|message/);
@@ -182,9 +173,8 @@ test(
     assert.doesNotMatch(inventory.text, /access_token_id/);
     assert.match(inventory.text, /GameRounds.startedAt:playerId.*moveCount/);
     assert.match(inventory.text, /visits.occurred:member_id/);
-    const compare = await projectReportRead(
+    const compare = await postgresEvidence(
       config,
-      'postgres',
       '2025-01-01 2025-01-01 GameRounds.startedAt:playerId visits.occurred:member_id'
     );
     assert.match(compare.text, /2025-01-01 [|] 3\/2\/1 [|] 2\/1 [|] 1/);

@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useState } from 'react';
+import { uiText } from '../workspaceText';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
 type Mermaid = (typeof import('mermaid'))['default'];
 let loading: Promise<Mermaid> | undefined;
@@ -48,37 +49,45 @@ function useThemeKey() {
 }
 
 export function MermaidDiagram({ code }: { code: string }) {
-  const id = 'mermaid-' + useId().replace(/\W/g, '');
+  const baseId = 'mermaid-' + useId().replace(/\W/g, '');
+  const renderSeq = useRef(0);
+  const firstRender = useRef(true);
   const theme = useThemeKey();
   // undefined while rendering, null when the source is not a valid diagram (for example while it streams in).
   const [svg, setSvg] = useState<string | null>();
   useEffect(() => {
     let live = true;
-    loadMermaid()
-      .then(async (mermaid) => {
-        mermaid.initialize({
-          startOnLoad: false,
-          securityLevel: 'strict',
-          theme: 'base',
-          themeVariables: themeVariables(),
-        });
-        if (!(await mermaid.parse(code, { suppressErrors: true }))) return null;
-        return (await mermaid.render(id, code)).svg;
-      })
-      .then(
-        (result) => live && setSvg(result),
-        () => live && setSvg(null)
-      );
+    const delay = firstRender.current ? 0 : 180;
+    firstRender.current = false;
+    const timer = window.setTimeout(() => {
+      const renderId = `${baseId}-${++renderSeq.current}`;
+      loadMermaid()
+        .then(async (mermaid) => {
+          mermaid.initialize({
+            startOnLoad: false,
+            securityLevel: 'strict',
+            theme: 'base',
+            themeVariables: themeVariables(),
+          });
+          if (!(await mermaid.parse(code, { suppressErrors: true }))) return null;
+          return (await mermaid.render(renderId, code)).svg;
+        })
+        .then(
+          (result) => live && setSvg(result),
+          () => live && setSvg(null)
+        );
+    }, delay);
     return () => {
       live = false;
+      window.clearTimeout(timer);
     };
-  }, [code, theme, id]);
+  }, [code, theme, baseId]);
   if (svg === null)
     return (
       <pre className="md-pre">
         <code className="mono">{code}</code>
       </pre>
     );
-  if (svg === undefined) return <div className="md-mermaid md-mermaid-loading">Rendering diagram…</div>;
+  if (svg === undefined) return <div className="md-mermaid md-mermaid-loading">{uiText('Rendering diagram…')}</div>;
   return <div className="md-mermaid" dangerouslySetInnerHTML={{ __html: svg }} />;
 }

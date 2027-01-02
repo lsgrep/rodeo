@@ -1,5 +1,3 @@
-import type { SessionSortMode } from '@rodeo/protocol';
-
 const SHORT_MONTHS = [
   'Jan',
   'Feb',
@@ -63,19 +61,6 @@ export function formatRelativeAndDate(iso?: string): string {
   return `${monDay}, ${d.getFullYear()} ${hhmm}`;
 }
 
-export function formatCompactDate(iso?: string): string {
-  if (!iso) return '';
-  const ms = Date.parse(iso);
-  if (Number.isNaN(ms)) return '';
-  const d = new Date(ms);
-  const now = new Date();
-  const rel = formatRelativeOnly(iso);
-  if (isSameLocalDay(d, now)) {
-    return `${rel} · ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  }
-  return `${SHORT_MONTHS[d.getMonth()]} ${d.getDate()} · ${rel}`;
-}
-
 export function formatMessageTimestamp(iso?: string): string {
   if (!iso) return '';
   const ms = Date.parse(iso);
@@ -90,30 +75,4 @@ export function formatMessageTimestamp(iso?: string): string {
   return d.getFullYear() === now.getFullYear()
     ? `${monDay}, ${hms}`
     : `${monDay} ${d.getFullYear()}, ${hms}`;
-}
-
-export function sortEntitiesByRecency<
-  T extends { updatedAt?: string; lastUsedAt?: string; createdAt?: string }
->(items: T[], mode: SessionSortMode): T[] {
-  const parse = (s?: string) => {
-    if (!s) return 0;
-    const n = Date.parse(s);
-    return Number.isNaN(n) ? 0 : n;
-  };
-  return [...items].sort((a, b) => {
-    if (mode === 'recent_used') {
-      const ua = Math.max(parse(a.lastUsedAt), parse(a.updatedAt));
-      const ub = Math.max(parse(b.lastUsedAt), parse(b.updatedAt));
-      if (ua !== ub) return ub - ua;
-      return parse(b.updatedAt) - parse(a.updatedAt);
-    }
-    if (mode === 'oldest') {
-      return (
-        (parse(a.updatedAt) || Number.MAX_SAFE_INTEGER) -
-        (parse(b.updatedAt) || Number.MAX_SAFE_INTEGER)
-      );
-    }
-    // latest_activity / relevance fallback
-    return parse(b.updatedAt) - parse(a.updatedAt);
-  });
 }

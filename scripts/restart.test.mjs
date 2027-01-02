@@ -20,20 +20,25 @@ async function until(check, message) {
   assert.fail(message);
 }
 
-async function launch(env) {
+async function launch(env, onHost = () => {}) {
   const child = spawn(process.execPath, ['--import', 'tsx', 'apps/server/src/main.ts'], {
     env, stdio: ['ignore', 'pipe', 'inherit'], timeout: 25000,
   });
   let hostPid;
-  for await (const line of createInterface({ input: child.stdout })) {
-    const pid = line.match(/Session host PID (\d+)/);
-    if (pid) hostPid = Number(pid[1]);
-    const url = line.match(/Listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
-    if (!url) continue;
-    assert.ok(hostPid);
-    return { child, url, hostPid };
-  }
-  assert.fail('Listener exited during startup');
+  return new Promise((resolve, reject) => {
+    const lines = createInterface({ input: child.stdout });
+    lines.on('line', line => {
+      const pid = line.match(/Session host PID (\d+)/);
+      if (pid) {
+        hostPid = Number(pid[1]);
+        onHost(hostPid);
+      }
+      const url = line.match(/Listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1];
+      if (url && hostPid) resolve({ child, url, hostPid });
+    });
+    child.once('error', reject);
+    lines.once('close', () => reject(new Error('Listener exited during startup')));
+  });
 }
 
 async function terminate(child, signal = 'SIGTERM') {
@@ -55,10 +60,11 @@ set -e
 echo "$$" >> "$HOME/started"
 echo '{"type":"system","subtype":"init","session_id":"fixed-native-id"}'
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"before restart"}]}}'
-while ! test -f "$HOME/go"; do sleep .05; done
+parent=$PPID
+while ! test -f "$HOME/go"; do test -d "$HOME" && kill -0 "$parent" 2>/dev/null || exit 0; sleep .05; done
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"during outage"}]}}'
 touch "$HOME/wrote"
-while ! test -f "$HOME/finish"; do sleep .05; done
+while ! test -f "$HOME/finish"; do test -d "$HOME" || exit 0; sleep .05; done
 echo '{"type":"assistant","message":{"content":[{"type":"text","text":"after restart"}]}}'
 echo '{"type":"result","result":"complete"}'
 `, { mode: 0o755 });
@@ -92,16 +98,21 @@ echo '{"type":"result","result":"complete"}'
     }
   });
   async function start() {
-    ({ child, hostPid, url } = await launch(env));
+    ({ child, url } = await launch(env, pid => { hostPid = pid; }));
     env.PORT = new URL(url).port;
   }
+  async function crashHost() {
+    await stop('SIGKILL');
+    process.kill(hostPid, 'SIGKILL');
+    await until(hostExited, 'session host did not exit');
+  }
   const auth = () => ({ authorization: 'Bearer ' + readFileSync(join(home, '.rodeo/auth.token'), 'utf8').trim() });
-  async function api(path, body) {
+  async function api(path, body, expectedStatus = 200) {
     const res = await fetch(url + '/api/' + path, !body ? { headers: auth() } : {
       method: 'POST', headers: { ...auth(), 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
     const value = await res.json();
-    assert.equal(res.status, 200, JSON.stringify(value).slice(0, 300));
+    assert.equal(res.status, expectedStatus, JSON.stringify(value).slice(0, 300));
     return value;
   }
   async function connect() {
@@ -121,10 +132,10 @@ echo '{"type":"result","result":"complete"}'
     assert.equal(hostPid, other.hostPid);
     assert.notEqual(url, other.url);
   } else await start();
-  return { start, stop, api, connect, repo, home, hostExited };
+  return { start, stop, crashHost, api, connect, repo, home, hostExited, host: () => hostPid, listener: child };
 }
 
-test('the private mesh socket serves health but blocks local account routes', { timeout: 25000 }, async t => {
+test('the private mesh socket serves owner dashboard reads but blocks device sign-in', { timeout: 25000 }, async t => {
   const { home } = await setup(t);
   const id = createHash('sha256').update(join(home, '.rodeo')).digest('hex').slice(0, 32);
   const socketPath = '/tmp/rodeo-' + process.getuid() + '-' + id + '/mesh';
@@ -135,14 +146,44 @@ test('the private mesh socket serves health but blocks local account routes', { 
     }).on('error', reject).end();
   });
   assert.equal(await get('/api/health'), 200);
+  assert.equal(await get('/api/system/vm-accounts'), 200);
   assert.equal(await get('/api/cloud/status'), 403);
-  assert.equal(await get('/api/system/vm-accounts'), 403);
+  assert.equal(await get('/auth/callback'), 403);
 });
 
 test('two listeners starting together share one database owner', { timeout: 25000 }, async t => {
   const { api } = await setup(t, true);
   await delay(550);
   assert.equal((await api('health')).ok, true);
+});
+
+test('a killed session host is replaced on the same port without replaying a turn', { timeout: 25000 }, async t => {
+  const { api, host, repo, home, connect } = await setup(t);
+  const { solo } = await api('solos', { provider: 'claude', prompt: 'lost host fixture', repoPath: repo });
+  const detail = () => api('sessions/' + solo.id);
+  await until(async () => (await detail()).solo.nativeId === 'fixed-native-id', 'agent never started');
+  const original = host();
+  process.kill(original, 'SIGKILL');
+  await until(() => host() !== original, 'listener did not replace the host');
+  assert.equal((await api('health')).ok, true);
+  const recovered = await detail();
+  assert.equal(recovered.solo.nativeId, 'fixed-native-id');
+  assert.notEqual(recovered.solo.status, 'running');
+  assert.match(readFileSync(join(home, 'started'), 'utf8'), /^\d+\n$/);
+  await connect();
+});
+
+test('repeated host failures stop the listener after three recovery attempts', { timeout: 25000 }, async t => {
+  const { host, listener, api } = await setup(t);
+  for (let i = 0; i < 3; i++) {
+    const old = host();
+    process.kill(old, 'SIGKILL');
+    await until(() => host() !== old, 'host was not replaced');
+    assert.equal((await api('health')).ok, true);
+  }
+  const exited = once(listener, 'exit');
+  process.kill(host(), 'SIGKILL');
+  assert.deepEqual(await exited, [1, null]);
 });
 
 test('same headless turn, output and progress survive a killed listener', { timeout: 25000 }, async t => {
@@ -166,6 +207,53 @@ test('same headless turn, output and progress survive a killed listener', { time
   writeFileSync(join(home, 'finish'), '');
   await until(async () => (await detail()).solo.status === 'completed', 'turn did not finalize');
   assert.match(await texts(), /before restart[\s\S]*during outage[\s\S]*after restart/);
+});
+
+test('Solo queue survives a killed database owner before and during delivery', { timeout: 25000 }, async t => {
+  const { api, crashHost, start, repo, home } = await setup(t);
+  const { solo } = await api('solos', { provider: 'claude', prompt: 'first', repoPath: repo });
+  const base = 'solos/' + solo.id;
+  const detail = async () => (await api('sessions/' + solo.id)).solo;
+  const launches = () => readFileSync(join(home, 'started'), 'utf8').trim().split('\n').length;
+  await until(async () => (await detail()).messages.at(-1).text.includes('before restart'), 'first turn missing');
+  const png = 'iVBORw0KGgo=';
+  const second = await api(base + '/messages', { text: 'second', images: ['data:image/png;base64,' + png] });
+  const third = await api(base + '/messages', { text: 'third', texts: ['saved notes'] });
+  const pending = [
+    { id: second.queuedId, text: 'second · 1 image' },
+    { id: third.queuedId, text: 'third · Pasted text' },
+  ];
+  await crashHost();
+  await start();
+  assert.deepEqual((await detail()).queuedMessages, pending);
+  assert.equal(launches(), 1);
+
+  const queue = base + '/queue/' + second.queuedId;
+  await api(queue + '/resume', {});
+  await until(async () => launches() === 2 && (await detail()).messages.at(-1).text.includes('before restart'), 'second turn missing');
+  await api(queue + '/remove', {}, 409);
+  await crashHost();
+  await start();
+  const recovered = await detail();
+  assert.deepEqual(recovered.queuedMessages, [{ ...pending[0], interrupted: true }, pending[1]]);
+  assert.match(recovered.messages.at(-1).text, /before restart/);
+  const image = recovered.messages.find(m => m.id === second.queuedId).text.split('\n').at(-1);
+  assert.equal(readFileSync(image).toString('base64'), png);
+  await api(queue + '/resume', {}, 409);
+  await api(base + '/queue/' + third.queuedId + '/resume', {}, 409);
+  assert.equal(launches(), 2);
+
+  writeFileSync(join(home, 'go'), '');
+  writeFileSync(join(home, 'finish'), '');
+  await api(queue + '/retry', {});
+  await until(async () => (await detail()).status === 'completed', 'queue did not finish');
+  const done = await detail();
+  assert.equal(launches(), 4);
+  assert.deepEqual(done.queuedMessages, []);
+  const prompts = done.messages.filter(m => m.provider === 'user').map(m => m.text);
+  assert.deepEqual(prompts.map(p => p.split('\n')[0]), ['first', 'second', 'second', 'third']);
+  assert.equal(prompts[1], prompts[2]);
+  assert.match(prompts[3], /saved notes/);
 });
 
 test('a turn can finish offline and the idle host retires after saving it', { timeout: 25000 }, async t => {
@@ -200,7 +288,8 @@ test('Stop still controls the original process after reconnecting', { timeout: 2
 });
 
 test('the same interactive shell survives a graceful restart', { timeout: 25000 }, async t => {
-  const { stop, start, connect, repo } = await setup(t);
+  const { api, stop, start, connect, repo } = await setup(t);
+  await api('projects', { name: 'Terminal fixture', primaryRepo: repo });
   const attach = { type: 'pty.attach', cwd: repo, provider: 'zsh' };
   const first = await connect();
   first.send(attach);

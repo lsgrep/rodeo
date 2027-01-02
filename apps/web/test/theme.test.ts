@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  applyFont, applyTheme, defaultTheme, fontKey, fonts, storedFont, storedTheme, themeKey, themes,
+  applyFont, applyTheme, defaultDarkTheme, defaultLightTheme, defaultTheme,
+  fontKey, fonts, siteTheme, storedFont, storedTheme, systemTheme, themeKey, themes,
 } from '../src/theme.ts';
 
 const requiredThemeTokens = [
@@ -112,6 +113,37 @@ test('theme preview updates the document and light controls without changing the
   assert.equal(storedTheme(), defaultTheme);
 });
 
+test('default theme uses Warm Graphite for dark and Soft Daylight for light', (t) => {
+  assert.equal(defaultDarkTheme, 'graphite');
+  assert.equal(defaultLightTheme, 'daylight');
+  assert.equal(defaultTheme, 'graphite');
+
+  const storage = new Map<string, string>();
+  let prefersLight = false;
+  Object.assign(globalThis, {
+    window: {
+      localStorage: { getItem: (key: string) => storage.get(key) },
+      matchMedia: (query: string) => ({ matches: query === '(prefers-color-scheme: light)' && prefersLight }),
+    },
+  });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  assert.equal(systemTheme(), 'graphite');
+  assert.equal(storedTheme(), 'graphite');
+  assert.equal(siteTheme(), 'graphite');
+
+  prefersLight = true;
+  assert.equal(systemTheme(), 'daylight');
+  assert.equal(storedTheme(), 'daylight');
+  assert.equal(siteTheme(), 'daylight');
+
+  storage.set(themeKey, 'midnight');
+  assert.equal(storedTheme(), 'midnight');
+  assert.equal(siteTheme(), 'midnight');
+});
+
 test('every theme defines accessible CSS tokens and matching light-scheme overrides', () => {
   const css = readFileSync(new URL('../src/themes.css', import.meta.url), 'utf8');
   const lightBlockMatch = css.match(/:is\(([^)]+)\)\s*\{\s*color-scheme:\s*light;/);
@@ -156,6 +188,29 @@ test('every theme defines accessible CSS tokens and matching light-scheme overri
       contrastRatio(tokens.get('--action-text')!, tokens.get('--action')!) >= 4.5,
       `theme ${theme.id} action button text contrast must be >= 4.5`
     );
+  }
+});
+
+test('syntax colours stay readable on the code background of every theme', () => {
+  const css = readFileSync(new URL('../src/themes.css', import.meta.url), 'utf8');
+  const roles = ['keyword', 'function', 'type', 'string', 'number', 'meta'];
+  const palette = (block: string) => new Map(
+    Array.from(block.matchAll(/--syntax-([a-z]+):\s*(#[0-9a-fA-F]{6});/g), (m) => [m[1], m[2]])
+  );
+  const dark = palette(css.match(/:root, \[data-theme\] \{([^}]+)\}/)![1]);
+  const light = palette(css.match(/color-scheme:\s*light;([^}]+)\}/)![1]);
+  assert.deepEqual([...dark.keys()], roles);
+  assert.deepEqual([...light.keys()], roles);
+
+  for (const theme of themes) {
+    const block = css.match(new RegExp(`\\[data-theme="${theme.id}"\\]\\s*\\{([^}]+)\\}`))![1];
+    const background = block.match(/--bg-input:\s*(#[0-9a-fA-F]{6});/)![1];
+    for (const [role, colour] of theme.light ? light : dark) {
+      assert.ok(
+        contrastRatio(colour, background) >= 4.5,
+        `theme ${theme.id} syntax ${role} contrast on the code background must be >= 4.5`
+      );
+    }
   }
 });
 

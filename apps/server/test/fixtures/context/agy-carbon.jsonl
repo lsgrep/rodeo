@@ -1,0 +1,2 @@
+{"step_index":0,"type":"USER_INPUT","content":"Test"}
+{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-carbon-medium","input_tokens":2909,"cache_read_tokens":135590,"output_tokens":142}

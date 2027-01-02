@@ -1,18 +1,23 @@
+import { uiText } from '../workspaceText';
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Autocomplete } from '@base-ui/react/autocomplete';
 import { Dialog } from '@base-ui/react/dialog';
 import {
-  agentNames,
+  agentName,
   initialMrReview,
   type DashboardSnapshot,
+  type IntegrationId,
   type Project,
-  type ProviderId,
+  type RunProvider,
   type SearchHit,
 } from '@rodeo/protocol';
 import { api } from '../api';
+import { githubTabs, ticketSearchText, workApps } from '../workQueue';
 import { formatRelativeOnly } from '../utils/time';
 import { WorkMark } from './ActivityMotion';
 import { ProviderGlyph, RodeoIcon, type IconName } from './Icons';
+import { subtitle } from './routineText';
+import { Button } from './ui/button';
 
 function renderHighlightedSnippet(snippet: string): ReactNode {
   if (!snippet) return null;
@@ -32,25 +37,26 @@ function renderHighlightedSnippet(snippet: string): ReactNode {
 export type WorkspaceDestination = {
   view:
     | 'inbox'
-    | 'results'
-    | 'problems'
+    | 'briefings'
+    | 'memory'
     | 'projects'
     | 'goals'
     | 'pipelines'
     | 'routines'
     | 'runs'
-    | 'checks'
-    | 'gitlab'
+    | IntegrationId
     | 'system'
     | 'usage'
+    | 'integrations'
     | 'logs'
     | 'upgrades';
   icon: IconName;
-  provider?: ProviderId | 'shell';
+  provider?: RunProvider | 'shell';
   title: string;
   detail: string;
   snippet?: string;
   searchText?: string;
+  githubPulls?: boolean;
   matchedByFts?: boolean;
   ftsRank?: number;
   updatedAt?: string;
@@ -60,11 +66,50 @@ export type WorkspaceDestination = {
   project?: string;
 };
 
+export function isMacPlatform(
+  platform = typeof navigator !== 'undefined' ? navigator.platform : ''
+) {
+  return /Mac/i.test(platform);
+}
+
 export function shortcutKey(
   key: string,
   platform = typeof navigator !== 'undefined' ? navigator.platform : ''
 ) {
-  return (/Mac/i.test(platform) ? '⌘ ' : 'Ctrl ') + key.toUpperCase();
+  return (isMacPlatform(platform) ? '⌘ ' : 'Ctrl ') + key.toUpperCase();
+}
+
+export function matchSearchShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'isComposing' | 'defaultPrevented'>,
+  platform = typeof navigator !== 'undefined' ? navigator.platform : ''
+): SearchMode | null {
+  if (e.isComposing || e.defaultPrevented) return null;
+  const key = e.key.toLowerCase();
+  if (key === 'k') {
+    return e.metaKey || e.ctrlKey ? 'workspace' : null;
+  }
+  if (key === 'e' && !e.shiftKey && !e.altKey) {
+    const recentMod = isMacPlatform(platform) ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    return recentMod ? 'recent' : null;
+  }
+  return null;
+}
+
+export function matchComposerFocusShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'metaKey' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'isComposing' | 'defaultPrevented'>,
+  editable: boolean,
+  platform = typeof navigator !== 'undefined' ? navigator.platform : ''
+): 'modifier' | 'slash' | null {
+  if (e.isComposing || e.defaultPrevented || e.shiftKey || e.altKey) return null;
+  const key = e.key.toLowerCase();
+  if (key === 'i') {
+    const mod = isMacPlatform(platform) ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+    return mod ? 'modifier' : null;
+  }
+  if (e.key === '/' && !e.metaKey && !e.ctrlKey && !editable) {
+    return 'slash';
+  }
+  return null;
 }
 
 function escapeRegExp(value: string) {
@@ -123,78 +168,132 @@ export function buildWorkspaceDestinations(
     {
       view: 'inbox',
       icon: 'inbox',
-      title: 'Inbox',
+      title: uiText('Inbox'),
       detail: 'Workspace · ' + shortcutKey('P', platform),
-      searchText: 'Inbox Quick Launch Workspace composer waiting',
+      searchText: 'Inbox Quick Launch Workspace composer waiting actions approvals alerts',
     },
-    { view: 'goals', icon: 'goal', title: 'Goals', detail: 'Workspace · Problems' },
+    {
+      view: 'briefings',
+      icon: 'audit',
+      title: uiText('Briefings'),
+      detail: uiText('Inbox'),
+      searchText: 'Briefings scheduled routine reports',
+    },
+    { view: 'goals', icon: 'goal', title: uiText('Goals'), detail: uiText('Workspace · Problems') },
     {
       view: 'pipelines',
-      icon: 'branch',
-      title: 'Pipelines',
-      detail: 'Workspace · Multi-agent stages & blinded judging',
+      icon: 'pipeline',
+      title: uiText('Pipelines'),
+      detail: uiText('Workspace · Multi-agent stages & blinded judging'),
       searchText: 'Pipelines multi-agent compare judge stages approve gate',
     },
     {
       view: 'runs',
       icon: 'run',
-      title: 'Runs',
-      detail: 'Workspace · Sessions',
+      title: uiText('Runs'),
+      detail: uiText('Workspace · Sessions'),
       searchText: 'Runs Studio Sessions transcripts live TUI',
     },
-    { view: 'system', icon: 'audit', title: 'Overview', detail: 'System' },
+    { view: 'system', icon: 'audit', title: uiText('Overview'), detail: uiText('System') },
     {
-      view: 'usage', icon: 'check', title: 'Usage', detail: 'System',
+      view: 'usage', icon: 'check', title: uiText('Usage'), detail: uiText('System'),
       searchText: 'System token usage consumption history input output cache agents daily monthly charts estimated costs dollars USD',
     },
-    { view: 'upgrades', icon: 'spark', title: 'Upgrades', detail: 'System' },
     {
-      view: 'gitlab',
+      view: 'integrations',
+      icon: 'plug',
+      title: uiText('Integrations'),
+      detail: uiText('System'),
+      searchText: 'System Integrations settings GitLab GitHub Issues Pull Requests PRs Jira',
+    },
+    { view: 'upgrades', icon: 'spark', title: uiText('Upgrades'), detail: uiText('System') },
+    {
+      view: snapshot.workQueue?.enabled.includes('github-pr') && !snapshot.workQueue.enabled.includes('gitlab') ? 'github-pr' : 'gitlab',
       icon: 'diff',
-      title: 'Merge request review checks',
+      title: uiText('Code review checks'),
+      searchText: 'Code review checks MR merge request PR pull request',
       detail:
-        'MR review · ' +
+        'GitLab and GitHub · ' +
         (snapshot.mrReview ?? initialMrReview).checks.filter((c) => c.enabled).length +
         ' active',
     },
-    { view: 'logs', icon: 'terminal', title: 'Logs', detail: 'System' },
+    { view: 'logs', icon: 'terminal', title: uiText('Logs'), detail: uiText('System') },
   ];
+  const github = githubTabs.filter(tab => snapshot.workQueue?.enabled.includes(tab.source));
+  if (github.length) {
+    const pulls = github.some(tab => tab.source === 'github-pr');
+    const labels = github.map(tab => tab.label).join(' · ');
+    items.push({
+      view: github[0].source, ...workApps.github, detail: `Apps · ${labels}`, githubPulls: pulls,
+      searchText: `Apps GitHub ${labels}` + (pulls ? ' PRs code review checks' : ''),
+    });
+  }
+  if (snapshot.workQueue?.enabled.includes('gitlab')) {
+    items.push({ view: 'gitlab', ...workApps.gitlab, detail: uiText('Apps · Merge Requests') });
+  }
+  if (snapshot.workQueue?.enabled.includes('jira')) {
+    items.push({ view: 'jira', ...workApps.jira, detail: uiText('Apps · Issues') });
+  }
   for (const p of snapshot.projects)
     items.push({
       view: 'projects',
       icon: 'project',
       title: p.name,
-      detail: 'Project',
+      detail: uiText('Project'),
       id: p.id,
       project: p.id,
     });
-  for (const [view, icon, kind, rows] of [
-    [
-      'results',
-      'goal',
-      'Result',
-      (snapshot.goalResults ?? []).map((r) => ({
-        id: r.actionId + '/' + r.id,
-        projectId: r.projectId,
-        title: r.verdict + ' · ' + (r.window?.end ?? r.at.slice(0, 10)) + ' · ' + r.actionTitle,
-      })),
-    ],
-    ['problems', 'branch', 'Action', snapshot.goalActions ?? []],
-    ['problems', 'branch', 'Implementation', snapshot.goalActions?.flatMap((a) => a.plans) ?? []],
-    ['problems', 'branch', 'Problem', snapshot.problems ?? []],
-    ['goals', 'goal', 'Goal', snapshot.goals],
-    ['routines', 'routine', 'Routine', snapshot.routines],
-    ['checks', 'check', 'Check', snapshot.savedChecks],
-  ] as const) {
-    for (const row of rows)
-      items.push({
-        view,
-        icon,
-        title: row.title,
-        detail: kind + ' · ' + (projects.get(row.projectId) ?? 'All projects'),
-        id: row.id,
-        project: row.projectId,
-      });
+  for (const row of snapshot.goals) {
+    items.push({
+      view: 'goals',
+      icon: 'goal',
+      title: row.title,
+      detail: 'Goal · ' + (projects.get(row.projectId) ?? 'All projects'),
+      id: row.id,
+      project: row.projectId,
+    });
+  }
+
+  for (const r of snapshot.routines) {
+    const detail = 'Routine · ' + (projects.get(r.projectId) ?? 'All projects');
+    items.push({
+      view: 'routines',
+      icon: 'routine',
+      title: r.title,
+      detail,
+      searchText: [r.title, detail, subtitle(r)].filter(Boolean).join(' '),
+      id: r.id,
+      project: r.projectId,
+    });
+  }
+
+  // Index unified Claim DAG nodes (hypotheses, parts, delivered branches) for Cmd+K search.
+  if (snapshot.goalParts) {
+    const goalById = new Map(snapshot.goals.map((g) => [g.id, g]));
+    for (const [gId, summary] of Object.entries(snapshot.goalParts)) {
+      const g = goalById.get(gId);
+      if (!g) continue;
+      const projName = projects.get(g.projectId) ?? 'All projects';
+      for (const claim of summary.items ?? []) {
+        const kindLabel =
+          claim.kind === 'finding'
+            ? 'Claim Hypothesis'
+            : claim.kind === 'effect'
+              ? 'External Step'
+              : 'Goal Part';
+        items.push({
+          view: 'goals',
+          icon: 'goal',
+          title: claim.title,
+          detail: [kindLabel, g.title, projName].filter(Boolean).join(' · '),
+          searchText: [claim.title, kindLabel, g.title, summary.flowName, summary.branch, projName]
+            .filter(Boolean)
+            .join(' '),
+          id: `${gId}/parts`,
+          project: g.projectId,
+        });
+      }
+    }
   }
 
   const ftsById = new Map<string, { hit: SearchHit; rank: number }>();
@@ -209,10 +308,10 @@ export function buildWorkspaceDestinations(
     const rel = formatRelativeOnly(pipe.updatedAt);
     items.push({
       view: 'pipelines',
-      icon: 'branch',
+      icon: 'pipeline',
       title: pipe.title,
-      detail: ['Pipeline', projName, pipe.strategySummary, rel].filter(Boolean).join(' · '),
-      searchText: [pipe.title, pipe.objective, pipe.strategySummary, projName, 'Pipeline'].filter(Boolean).join(' '),
+      detail: ['Pipeline', projName, pipe.ticket?.reference, pipe.strategySummary, rel].filter(Boolean).join(' · '),
+      searchText: [pipe.title, pipe.objective, pipe.strategySummary, ticketSearchText(pipe.ticket), projName, 'Pipeline'].filter(Boolean).join(' '),
       updatedAt: pipe.updatedAt,
       id: pipe.id,
       project: pipe.projectId,
@@ -231,9 +330,9 @@ export function buildWorkspaceDestinations(
     const projName =
       projects.get(r.projectId) ||
       (r.repoPath ? r.repoPath.split('/').filter(Boolean).at(-1) : undefined);
-    const agentLabel = r.provider === 'shell' ? 'Ship' : agentNames[r.provider];
+    const agentLabel = r.provider === 'shell' ? 'Ship' : agentName(r.provider);
     const rel = formatRelativeOnly(r.updatedAt);
-    const detail = ['Session', agentLabel, projName, rel].filter(Boolean).join(' · ');
+    const detail = ['Session', agentLabel, projName, r.ticket?.reference, rel].filter(Boolean).join(' · ');
     const headLower = (r.title + ' ' + detail).toLowerCase();
     const missingTokens = tokens.filter((t) => !headLower.includes(t));
 
@@ -255,6 +354,7 @@ export function buildWorkspaceDestinations(
       snippet,
       searchText: [
         r.title,
+        ticketSearchText(r.ticket),
         detail,
         'Session Run',
         agentLabel,
@@ -288,9 +388,9 @@ export function buildWorkspaceDestinations(
     const projName =
       (projId && projects.get(projId)) ||
       (s.cwd ? s.cwd.split('/').filter(Boolean).at(-1) : undefined);
-    const agentLabel = agentNames[s.provider];
+    const agentLabel = agentName(s.provider);
     const rel = formatRelativeOnly(s.updatedAt);
-    const detail = ['Session', agentLabel, projName, rel].filter(Boolean).join(' · ');
+    const detail = ['Session', agentLabel, projName, s.ticket?.reference, rel].filter(Boolean).join(' · ');
     const headLower = (s.title + ' ' + detail).toLowerCase();
     const missingTokens = tokens.filter((t) => !headLower.includes(t));
     const snippet =
@@ -308,6 +408,7 @@ export function buildWorkspaceDestinations(
       snippet,
       searchText: [
         s.title,
+        ticketSearchText(s.ticket),
         detail,
         'Session Run',
         agentLabel,
@@ -338,7 +439,7 @@ export function buildWorkspaceDestinations(
     const projName =
       (projId && projects.get(projId)) ||
       (hit.cwd ? hit.cwd.split('/').filter(Boolean).at(-1) : undefined);
-    const agentLabel = hit.provider ? agentNames[hit.provider] : undefined;
+    const agentLabel = hit.provider ? agentName(hit.provider) : undefined;
     const rel = hit.updatedAt ? formatRelativeOnly(hit.updatedAt) : '';
     const detail = ['Session', agentLabel, projName, rel]
       .filter(Boolean)
@@ -375,7 +476,7 @@ export function buildWorkspaceDestinations(
   }
 
   if (snapshot.investigationsEnabled === false) {
-    return items.filter(({ view }) => view !== 'goals' && view !== 'problems' && view !== 'results');
+    return items.filter(({ view }) => view !== 'goals');
   }
   return items;
 }
@@ -399,6 +500,7 @@ export function filterWorkspaceDestinations(
   }
 
   const tokens = q.split(/\s+/).filter(Boolean);
+  const wantsPulls = /\b(prs?|pulls?|requests?|reviews?)\b/.test(q);
   const scored: { item: WorkspaceDestination; score: number; index: number; ts: number }[] = [];
 
   for (let i = 0; i < items.length; i++) {
@@ -407,6 +509,7 @@ export function filterWorkspaceDestinations(
     const tokenMatch = tokens.every((t) => haystack.includes(t));
     if (!tokenMatch && !item.matchedByFts) continue;
 
+    const openPulls = item.githubPulls && wantsPulls;
     const titleLower = item.title.toLowerCase();
     const headLower = titleLower + ' ' + item.detail.toLowerCase();
     let score = 20;
@@ -414,14 +517,15 @@ export function filterWorkspaceDestinations(
     else if (titleLower.startsWith(q)) score = 85;
     else if (titleLower.includes(q)) score = 75;
     else if (tokens.every((t) => titleLower.includes(t))) score = 65;
-    else if (tokens.every((t) => headLower.includes(t))) score = 50;
+    else if (openPulls || tokens.every((t) => headLower.includes(t))) score = 50;
     else if (item.matchedByFts) score = 38;
     else score = 28;
 
     if (item.matchedByFts && score < 75) score += 4;
 
     const ts = item.updatedAt ? Date.parse(item.updatedAt) || 0 : 0;
-    scored.push({ item, score, index: i, ts });
+    const destination: WorkspaceDestination = openPulls ? { ...item, view: 'github-pr', detail: uiText('Apps · Pull Requests') } : item;
+    scored.push({ item: destination, score, index: i, ts });
   }
 
   scored.sort((a, b) => {
@@ -440,7 +544,7 @@ function SessionProviderGlyph({
   provider,
   fallbackIcon,
 }: {
-  provider?: ProviderId | 'shell';
+  provider?: RunProvider | 'shell';
   fallbackIcon: IconName;
 }) {
   if (provider && provider !== 'shell') {
@@ -453,14 +557,70 @@ function SessionProviderGlyph({
   return <RodeoIcon name={fallbackIcon} size={16} />;
 }
 
+const recentStorageKey = 'rodeo.recentItems';
+export const recentLimit = 25;
+
+function readRecentKeys(): string[] {
+  try {
+    const keys = JSON.parse(sessionStorage.getItem(recentStorageKey) ?? '[]');
+    if (Array.isArray(keys) && keys.every(key => typeof key === 'string')) return keys.slice(0, recentLimit);
+  } catch {
+    // History still works in memory when storage is unavailable.
+  }
+  return [];
+}
+
+export function rememberItem(keys: string[], key: string) {
+  if (keys[0] === key) return keys;
+  return [key, ...keys.filter(previous => previous !== key)].slice(0, recentLimit);
+}
+
+export function recentDestinations(
+  items: WorkspaceDestination[],
+  keys: string[],
+  currentKey: string | undefined,
+  query: string
+) {
+  const byKey = new Map<string, WorkspaceDestination>();
+  for (const item of items) {
+    if (item.id) byKey.set(item.view + ':' + (item.sessionKey ?? item.id), item);
+  }
+  const tokens = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return keys.flatMap(key => {
+    const item = byKey.get(key);
+    if (!item || key === currentKey) return [];
+    const text = (item.title + ' ' + item.detail + ' ' + item.view).toLowerCase();
+    return tokens.every(token => text.includes(token)) ? [item] : [];
+  });
+}
+
+type SearchMode = 'workspace' | 'recent';
+
 export function WorkspaceSearch({
   snapshot,
+  currentKey,
+  olderItems,
   jump,
 }: {
   snapshot: DashboardSnapshot;
+  currentKey?: string;
+  olderItems: WorkspaceDestination[];
   jump: (destination: WorkspaceDestination) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [recentKeys, setRecentKeys] = useState(readRecentKeys);
+  useEffect(() => {
+    if (currentKey) setRecentKeys(keys => rememberItem(keys, currentKey));
+  }, [currentKey]);
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(recentStorageKey, JSON.stringify(recentKeys));
+    } catch {
+      // Storage can be disabled.
+    }
+  }, [recentKeys]);
+
+  const [mode, setMode] = useState<SearchMode | null>(null);
+  const recent = mode === 'recent';
   const [query, setQuery] = useState('');
   const [ftsState, setFtsState] = useState<{ query: string; hits: SearchHit[] }>({
     query: '',
@@ -468,21 +628,20 @@ export function WorkspaceSearch({
   });
   const input = useRef<HTMLInputElement>(null);
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    setOpen(nextOpen);
-    if (!nextOpen) {
-      setQuery('');
-      setFtsState({ query: '', hits: [] });
-    }
-  };
+  function changeMode(next: SearchMode | null) {
+    setMode(next);
+    setQuery('');
+    setFtsState({ query: '', hits: [] });
+    if (next) input.current?.focus();
+  }
 
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== 'k' || e.isComposing || e.defaultPrevented)
-        return;
-      if (open) {
+      const next = matchSearchShortcut(e);
+      if (!next) return;
+      if (mode) {
         e.preventDefault();
-        if (!e.repeat) handleOpenChange(false);
+        if (!e.repeat) changeMode(mode === next ? null : next);
         return;
       }
       if (
@@ -491,59 +650,80 @@ export function WorkspaceSearch({
       )
         return;
       e.preventDefault();
-      if (!e.repeat) handleOpenChange(true);
+      if (!e.repeat) changeMode(next);
     }
     window.addEventListener('keydown', shortcut);
     return () => window.removeEventListener('keydown', shortcut);
-  }, [open]);
+  }, [mode]);
 
   const trimmedQuery = query.trim();
   useEffect(() => {
-    if (!open || trimmedQuery.length < 2) {
+    if (mode !== 'workspace' || trimmedQuery.length < 2) {
       setFtsState((prev) => (prev.hits.length ? { query: '', hits: [] } : prev));
       return;
     }
-    let active = true;
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       api
-        .search({ q: trimmedQuery, hideInternal: true, limit: 25 })
+        .search({ q: trimmedQuery, hideInternal: true, limit: 25 }, controller.signal)
         .then((res) => {
-          if (active) setFtsState({ query: trimmedQuery, hits: res.hits });
+          if (!controller.signal.aborted) setFtsState({ query: trimmedQuery, hits: res.hits });
         })
         .catch(() => {
-          // Local session search continues to work even if FTS request fails.
+          // Local session search continues to work even if FTS request fails or aborts.
         });
     }, 120);
     return () => {
-      active = false;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [open, trimmedQuery]);
+  }, [mode, trimmedQuery]);
 
-  const activeFtsHits = ftsState.query === trimmedQuery ? ftsState.hits : [];
-  const items = useMemo(
-    () => buildWorkspaceDestinations(snapshot, activeFtsHits, trimmedQuery),
-    [snapshot, activeFtsHits, trimmedQuery]
+  const workspaceQuery = recent ? '' : trimmedQuery;
+  const baseDestinations = useMemo(
+    () => (mode ? buildWorkspaceDestinations(snapshot) : []),
+    [mode, snapshot]
   );
+  const items = useMemo(() => {
+    if (!mode) return [];
+    if (recent) return [...olderItems, ...baseDestinations];
+    const hits = ftsState.query === workspaceQuery ? ftsState.hits : [];
+    if (!hits.length) return baseDestinations;
+    return buildWorkspaceDestinations(snapshot, hits, '');
+  }, [mode, snapshot, olderItems, recent, ftsState, workspaceQuery, baseDestinations]);
   const filtered = useMemo(
-    () => filterWorkspaceDestinations(items, trimmedQuery),
-    [items, trimmedQuery]
+    () => {
+      if (recent) return recentDestinations(items, recentKeys, currentKey, trimmedQuery);
+      const top = filterWorkspaceDestinations(items, trimmedQuery);
+      if (!workspaceQuery) return top;
+      const tokens = workspaceQuery.toLowerCase().split(/\s+/).filter(Boolean);
+      return top.map((item) => {
+        if (item.snippet || item.view !== 'runs' || !item.searchText) return item;
+        const headLower = (item.title + ' ' + item.detail).toLowerCase();
+        const missing = tokens.filter((t) => !headLower.includes(t));
+        if (!missing.length) return item;
+        const snippet = buildLocalSnippet(item.searchText, missing);
+        return snippet ? { ...item, snippet } : item;
+      });
+    },
+    [recent, items, recentKeys, currentKey, trimmedQuery, workspaceQuery]
   );
+  const label = recent ? uiText('Recent items') : uiText('Jump to');
 
   return (
-    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
+    <Dialog.Root open={mode !== null} onOpenChange={open => changeMode(open ? 'workspace' : null)}>
       <Dialog.Trigger
         className="jump-trigger"
-        aria-label="Jump to a page, item, or session"
+        aria-label={uiText('Jump to a page, item, or session')}
         aria-keyshortcuts="Meta+K Control+K"
       >
         <RodeoIcon name="search" size={14} />
-        <span>Jump to…</span>
+        <span>{uiText('Jump to…')}</span>
         <kbd>{shortcutKey('K')}</kbd>
       </Dialog.Trigger>
       <Dialog.Portal>
         <Dialog.Backdrop className="modal-backdrop" />
-        <Dialog.Popup className="modal jump-popup" initialFocus={input} aria-label="Jump to">
+        <Dialog.Popup className="modal jump-popup" initialFocus={input} aria-label={label}>
           <Autocomplete.Root<WorkspaceDestination>
             inline
             open
@@ -561,25 +741,27 @@ export function WorkspaceSearch({
               <RodeoIcon name="search" size={18} />
               <Autocomplete.Input
                 ref={input}
-                aria-label="Search workspace and sessions"
-                placeholder="Search sessions, projects, goals, routines, checks…"
+                aria-label={recent ? label : uiText('Search workspace and sessions')}
+                placeholder={recent ? label : uiText('Search sessions, projects, goals, routines…')}
               />
-              <Dialog.Close aria-label="Close search">Esc</Dialog.Close>
+              <Dialog.Close aria-label={uiText('Close search')}>{uiText('Esc')}</Dialog.Close>
             </div>
-            <Autocomplete.Empty className="ui-empty">No matches</Autocomplete.Empty>
-            <Autocomplete.List className="ui-options" aria-label="Workspace results">
+            <Autocomplete.Empty className="ui-empty">
+              {recent && !trimmedQuery ? uiText('No other recent items') : uiText('No matches')}
+            </Autocomplete.Empty>
+            <Autocomplete.List className="ui-options" aria-label={recent ? label : uiText('Workspace results')}>
               {(item: WorkspaceDestination) => (
                 <Autocomplete.Item
                   className="ui-item"
                   value={item}
                   key={item.view + ':' + (item.id ?? item.title)}
                   onClick={() => {
-                    const highlight = sessionHighlightForQuery(item, query);
-                    handleOpenChange(false);
+                    const highlight = recent ? '' : sessionHighlightForQuery(item, query);
+                    changeMode(null);
                     jump(highlight ? { ...item, highlight } : item);
                   }}
                 >
-                  {item.id && (item.view === 'goals' || item.view === 'problems') && snapshot.workSignals?.[item.id] ? (
+                  {item.id && item.view === 'goals' && snapshot.workSignals?.[item.id] ? (
                     <WorkMark signal={snapshot.workSignals[item.id]} />
                   ) : item.view === 'runs' && item.id ? (
                     <SessionProviderGlyph provider={item.provider} fallbackIcon={item.icon} />
@@ -599,9 +781,18 @@ export function WorkspaceSearch({
               )}
             </Autocomplete.List>
           </Autocomplete.Root>
-          <footer aria-hidden="true">
-            <kbd>↑</kbd><kbd>↓</kbd> Navigate
-            <kbd>↵</kbd> Open
+          <footer>
+            <kbd>↑</kbd><kbd>↓</kbd> {uiText('Navigate')}<kbd>↵</kbd> {uiText('Open')}
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              className="ml-auto"
+              aria-keyshortcuts={recent ? 'Meta+K Control+K' : 'Meta+E Control+E'}
+              onClick={() => changeMode(recent ? 'workspace' : 'recent')}
+            >
+              {recent ? uiText('Jump to…') : uiText('Recent items')} <kbd>{shortcutKey(recent ? 'K' : 'E')}</kbd>
+            </Button>
           </footer>
         </Dialog.Popup>
       </Dialog.Portal>

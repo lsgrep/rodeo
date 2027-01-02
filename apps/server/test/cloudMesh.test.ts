@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,8 +17,15 @@ const log = process.env.FAKE_MESH_LOG;
 appendFileSync(log, JSON.stringify({ args: process.argv.slice(2) }) + '\\n');
 createInterface({ input: process.stdin })
   .on('line', (line) => {
-    appendFileSync(log, JSON.stringify({ token: JSON.parse(line).access_token }) + '\\n');
-    console.log(JSON.stringify({ addr: 'fd52::1', connected: true, peers: [{ device_id: 'b', name: 'Mac B', addr: 'fd52::2', ready: true, epoch: 1 }] }));
+    const msg = JSON.parse(line);
+    appendFileSync(log, JSON.stringify({ token: msg.access_token, allowlist: msg.allowlist }) + '\\n');
+    const needToken = process.env.FAKE_MESH_NEED_TOKEN === '1' && msg.access_token === 'access-1';
+    console.log(JSON.stringify({
+      addr: 'fd52::1',
+      connected: !needToken,
+      ...(needToken ? { need_token: true } : {}),
+      peers: [{ device_id: 'b', name: 'Mac B', addr: 'fd52::2', ready: true, epoch: 1 }],
+    }));
     if (process.env.FAKE_MESH_CRASH) process.exit(1);
   })
   .on('close', () => process.exit(0));
@@ -35,6 +43,7 @@ function setup(t: { after: (fn: () => void) => void }, signedIn = true) {
   t.after(() => {
     for (const m of made) m.stop();
     delete process.env.FAKE_MESH_CRASH;
+    delete process.env.FAKE_MESH_NEED_TOKEN;
     rmSync(home, { recursive: true, force: true });
   });
   if (signedIn) {
@@ -51,13 +60,15 @@ function setup(t: { after: (fn: () => void) => void }, signedIn = true) {
   }
   const account = new CloudAccount(home);
   const mesh = () => {
-    const m = new Mesh(account, home, { binary, socket: '/test/mesh', restartDelayMs: 50 });
+    const m = new Mesh(account, home, {
+      binary, socket: '/test/mesh', e2eSocket: '/test/e2e', restartDelayMs: 50, tokenRetryDelayMs: 30,
+    });
     made.push(m);
     return m;
   };
   const entries = () =>
     readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
-  return { home, mesh, entries };
+  return { home, account, mesh, entries };
 }
 
 async function until(what: string, ok: () => boolean) {
@@ -88,6 +99,7 @@ test('connect runs the sidecar with fresh tokens, remembers it and disconnects',
   assert.deepEqual(args.slice(0, 4), ['-stdio', '-device', 'd1', '-home']);
   assert.equal(args[4], home);
   assert.ok(args.includes('-socket') && args[args.indexOf('-socket') + 1] === '/test/mesh');
+  assert.ok(args.includes('-e2e-socket') && args[args.indexOf('-e2e-socket') + 1] === '/test/e2e');
   assert.equal(token, 'access-1');
 
   // A restarted server resumes the connection.
@@ -108,4 +120,45 @@ test('a crashed sidecar is restarted', async (t) => {
   const m = mesh();
   await m.connect();
   await until('a second sidecar start', () => entries().filter((e) => e.args).length >= 2);
+});
+
+test('local allowlist updates are pushed live to the running sidecar', async (t) => {
+  const { mesh, entries } = setup(t);
+  const m = mesh();
+  await m.connect();
+  await until('sidecar connected', () => m.status().connected);
+
+  const { publicKey } = generateKeyPairSync('ed25519');
+  const key = 'ed25519:' + publicKey.export({ format: 'der', type: 'spki' }).subarray(12).toString('base64');
+  m.trustedDevices.add({ deviceId: 'iphone-1', publicKey: key, role: 'admin', name: 'iPhone' });
+  await until('allowlist add sent (opt-in off)', () =>
+    entries().some((e) => e.allowlist?.enforced === false && e.allowlist.devices?.length === 1),
+  );
+
+  m.trustedDevices.setEnforced(true);
+  await until('allowlist enforce sent', () =>
+    entries().some((e) => e.allowlist?.enforced === true && e.allowlist.devices?.length === 1),
+  );
+
+  m.trustedDevices.revoke('iphone-1');
+  await until('allowlist revoke sent', () =>
+    entries().some((e) => e.allowlist?.enforced === true && e.allowlist.devices?.length === 0),
+  );
+});
+
+test('sidecar need_token after sleep retries rapidly when wake refresh initially returns null', async (t) => {
+  const { account, mesh, entries } = setup(t);
+  process.env.FAKE_MESH_NEED_TOKEN = '1';
+  let calls = 0;
+  account.accessToken = async () => {
+    calls++;
+    if (calls === 1) return { access_token: 'access-1', expires_at: Math.floor(Date.now() / 1000) + 3600 };
+    if (calls === 2) return null; // Wi-Fi not ready right after wake
+    return { access_token: 'access-refreshed', expires_at: Math.floor(Date.now() / 1000) + 3600 };
+  };
+  const m = mesh();
+  await m.connect();
+  await until('refreshed token pushed without waiting 60s', () =>
+    entries().some((e) => e.token === 'access-refreshed') && m.status().connected,
+  );
 });

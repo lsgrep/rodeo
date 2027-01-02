@@ -1,12 +1,20 @@
+import { githubTicket } from '../services/tickets.js';
+import { WorktreeCleanup } from '../services/worktreeCleanup.js';
+import { prepareWorktree, type WorktreeEnvironment } from '../services/worktreeSetup.js';
+import { captureOutputs } from '../services/fileSnapshots.js';
+import { queueMemory } from '../services/memoryCapture.js';
+import { withoutMemory } from '../services/memoryRecall.js';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
-  agentNames,
+  agentName, isAcp, type RunProvider,
   buildPipelinePreset,
+  maxPipelineStages,
   type AgentOptions,
+  type LiveStepItem,
   type ApproachCard,
   type IntakeRouteSuggestion,
   type Pipeline,
@@ -30,7 +38,7 @@ import {
   resolveCliBinary,
   runHeadlessAgentTurn,
 } from '../adapters/cliRunner.js';
-import { ensureWorkspacesTrusted } from '../adapters/agentBootstrap.js';
+import { buildUnattendedAgentEnv, ensureWorkspacesTrusted } from '../adapters/agentBootstrap.js';
 import type { RodeoDb } from '../db/database.js';
 import type { GitService } from '../git/gitService.js';
 import { withImagePaths } from '../services/launchImages.js';
@@ -60,11 +68,12 @@ const IGNORED_DIRS = new Set([
 ]);
 
 export interface PipelineAgentTurnParams {
+  workspace?: WorktreeEnvironment;
   targetId: string;
   messageId?: string;
   slotKey: string;
   roleLabel: string;
-  provider: ProviderId;
+  provider: RunProvider;
   settings?: AgentOptions;
   cwd: string;
   prompt: string;
@@ -83,6 +92,7 @@ export interface PipelineAgentTurnResult {
   interrupted?: boolean;
   nativeSessionId?: string;
   toolSummary?: string;
+  steps?: LiveStepItem[];
 }
 
 export type PipelineTurnRunner = (
@@ -93,7 +103,8 @@ export type PipelineCheckRunner = (
   cwd: string,
   command: string,
   baseCommit?: string,
-  targetId?: string
+  targetId?: string,
+  workspace?: WorktreeEnvironment
 ) => Promise<PipelineCheckResult>;
 
 export interface RepoTopologySnapshot {
@@ -366,7 +377,8 @@ function matchesAllowedPath(filePath: string, patterns: string[]): boolean {
 function sanitizeStages(
   rawStages: unknown[],
   idPrefix: string,
-  fallbackProviders: ProviderId[]
+  fallbackProviders: ProviderId[],
+  stageLimit = 6
 ): PipelineStage[] {
   const validProviders = new Set(['claude', 'codex', 'agy', 'deferred']);
   const validKinds = new Set(['work', 'verify', 'judge', 'integrate', 'synthesize']);
@@ -381,7 +393,7 @@ function sanitizeStages(
   const pool: ProviderId[] =
     fallbackProviders.length > 0 ? fallbackProviders : ['claude', 'codex', 'agy'];
 
-  return rawStages.slice(0, 6).map((rawStage: any, sIdx) => {
+  return rawStages.slice(0, stageLimit).map((rawStage: any, sIdx) => {
     const stageId =
       typeof rawStage?.id === 'string' && rawStage.id.trim()
         ? rawStage.id.trim()
@@ -405,7 +417,7 @@ function sanitizeStages(
       Array.isArray(rawStage?.tasks) && rawStage.tasks.length > 0 ? rawStage.tasks.slice(0, 6) : [{}];
 
     const tasks: PipelineTask[] = rawTasks.map((rawTask: any, tIdx: number) => {
-      const prov = validProviders.has(rawTask?.provider)
+      const prov = (validProviders.has(rawTask?.provider) || isAcp(rawTask?.provider))
         ? (rawTask.provider as PipelineTaskProvider)
         : kind === 'judge'
           ? 'deferred'
@@ -420,7 +432,7 @@ function sanitizeStages(
             ? rawTask.label.trim()
             : prov === 'deferred'
               ? 'Judge (Choose After Prior Stage)'
-              : `${agentNames[prov]} Task`,
+              : `${agentName(prov)} Task`,
         provider: prov,
         agentOptions: rawTask?.agentOptions,
         instruction:
@@ -475,7 +487,8 @@ async function defaultCheckRunner(
   cwd: string,
   command: string,
   baseCommit?: string,
-  targetId?: string
+  targetId?: string,
+  workspace?: WorktreeEnvironment
 ): Promise<PipelineCheckResult> {
   const start = Date.now();
   const trimmed = command.trim();
@@ -518,13 +531,27 @@ async function defaultCheckRunner(
   }
   const bin = npmMatch ? npmMatch[1] : 'make';
   const args = npmMatch ? ['run', npmMatch[2]] : [makeMatch![1]];
+  const manifestFile = npmMatch ? 'package.json' : 'Makefile';
+  if (baseCommit) {
+    try {
+      await execFileAsync('git', ['diff', '--quiet', baseCommit, '--', manifestFile], { cwd, timeout: 15_000 });
+    } catch {
+      return {
+        command: trimmed,
+        status: 'unknown',
+        exitCode: null,
+        durationMs: Date.now() - start,
+        output: `Refused host check execution because ${manifestFile} was modified relative to baseline ${baseCommit.slice(0, 8)}.`,
+      };
+    }
+  }
 
   return new Promise<PipelineCheckResult>((resolve) => {
     const child = spawn(bin, args, {
       cwd,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, CI: '1', FORCE_COLOR: '0' },
+      env: buildUnattendedAgentEnv({ CI: '1', FORCE_COLOR: '0' }, workspace?.env),
     });
     const unregister = targetId ? registerTargetProcess(targetId, child) : undefined;
     let log = '';
@@ -589,6 +616,9 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 export class PipelineOrchestrator {
+  onPipelineRunning?: (id: string, pipeline: Pipeline | null) => void;
+  onPipelineSettled?: () => void;
+  public readonly cleanup: WorktreeCleanup;
   private cancelledPipelines = new Set<string>();
   private activePipelines = new Set<string>();
   private turnRunner: PipelineTurnRunner;
@@ -604,27 +634,34 @@ export class PipelineOrchestrator {
       onEmitSlotAnsi?: (slotKey: string, ansiChunk: string) => void;
       turnRunner?: PipelineTurnRunner;
       checkRunner?: PipelineCheckRunner;
+      busyWorktree?: (dir: string, session: string) => boolean;
     }
   ) {
+    this.cleanup = new WorktreeCleanup(db, git, (dir, session, pipeline) =>
+      Boolean((pipeline && this.isRunning(pipeline)) || opts?.busyWorktree?.(dir, session)));
     this.hasCustomTurnRunner = Boolean(opts?.turnRunner);
     this.checkRunner = opts?.checkRunner ?? defaultCheckRunner;
     this.turnRunner =
       opts?.turnRunner ??
       (async (params) => {
-        await opts?.onReleaseSlotPty?.(params.slotKey);
-        const defaultSettings = this.db.versions.agents()[params.provider];
-        const mergedSettings: AgentOptions = {
-          model: params.settings?.model || defaultSettings.model,
-          effort: params.settings?.effort || defaultSettings.effort,
-        };
+        const provider = params.provider;
+        if (!isAcp(provider)) await opts?.onReleaseSlotPty?.(params.slotKey);
+        const defaults = isAcp(provider) ? undefined : this.db.versions.agents()[provider];
         return runHeadlessAgentTurn({
           targetId: params.targetId,
           messageId: params.messageId,
           slotKey: params.slotKey,
           roleLabel: params.roleLabel,
-          settings: mergedSettings,
-          provider: params.provider,
+          settings: defaults && {
+            model: params.settings?.model || defaults.model,
+            effort: params.settings?.effort || defaults.effort,
+          },
+          acp: isAcp(provider)
+            ? this.db.acp.turn(provider, params.targetId, params.cwd, this.broadcast, false, params.readonlyMode)
+            : undefined,
+          provider,
           cwd: params.cwd,
+          workspace: params.workspace,
           prompt: withImagePaths(params.prompt, params.imagePaths),
           imagePaths: params.imagePaths,
           autonomyMode: 'autonomous',
@@ -730,6 +767,8 @@ export class PipelineOrchestrator {
    */
   public async intakeRequest(params: {
     projectId?: string;
+    githubIssue?: Pipeline['githubIssue'];
+    ticket?: Pipeline['ticket'];
     goalId?: string;
     problemId?: string;
     title?: string;
@@ -766,7 +805,7 @@ export class PipelineOrchestrator {
         route: 'solo',
         provider: defaultProvider,
         useWorktree: params.useWorktreePreference ?? true,
-        title: params.title?.trim() || params.objective.trim().slice(0, 72),
+        title: params.title?.trim() || withoutMemory(params.objective).trim().slice(0, 72),
         reasoning: 'Direct Solo execution requested.',
       };
     }
@@ -795,16 +834,18 @@ export class PipelineOrchestrator {
         route: 'solo',
         provider: defaultProvider,
         useWorktree: params.useWorktreePreference ?? true,
-        title: params.title?.trim() || aiSuggestion?.title || params.objective.trim().slice(0, 72),
+        title: params.title?.trim() || aiSuggestion?.title || withoutMemory(params.objective).trim().slice(0, 72),
         reasoning:
           aiSuggestion?.reasoning ||
-          `Single-agent execution with ${agentNames[defaultProvider]}.`,
+          `Single-agent execution with ${agentName(defaultProvider)}.`,
       };
     }
 
     // Build dynamic Pipeline draft (ALWAYS gated behind status: 'draft' + Inbox Approval Gate!)
     const { pipeline, run } = this.createDraft({
       projectId: params.projectId,
+      githubIssue: params.githubIssue,
+      ticket: params.ticket,
       goalId: params.goalId,
       problemId: params.problemId,
       title: params.title || aiSuggestion?.title,
@@ -919,7 +960,7 @@ export class PipelineOrchestrator {
       provider: plannerProvider,
       cwd: repoSnap.repoRoot,
       prompt,
-      timeoutMs: 35_000,
+      timeoutMs: 15_000,
     });
     if (!parsed) return null;
 
@@ -927,7 +968,7 @@ export class PipelineOrchestrator {
     const title =
       typeof parsed.title === 'string' && parsed.title.trim()
         ? parsed.title.trim().slice(0, 96)
-        : objective.trim().slice(0, 72);
+        : withoutMemory(objective).trim().slice(0, 72);
     const reasoning =
       typeof parsed.reasoning === 'string' && parsed.reasoning.trim()
         ? parsed.reasoning.trim().slice(0, 500)
@@ -985,7 +1026,11 @@ export class PipelineOrchestrator {
     };
   }
 
-  private syncRunRecord(pipeline: Pipeline, outcomeOverride?: string): RunRecord {
+  private syncRunRecord(
+    pipeline: Pipeline,
+    outcomeOverride?: string,
+    launch?: Partial<Pick<RunRecord, 'origin' | 'originLabel' | 'routineId' | 'externalEventId'>>
+  ): RunRecord {
     const existing = this.db.getRun(`run-${pipeline.id}`) || this.db.getRun(pipeline.id);
     const runStatus: RunRecord['status'] =
       pipeline.status === 'running'
@@ -1002,11 +1047,11 @@ export class PipelineOrchestrator {
               ? 'error'
               : 'closed';
 
-    const firstProvider: ProviderId =
+    const firstProvider: RunProvider =
       pipeline.stages
         .flatMap((s) => s.tasks)
         .map((t) => t.provider)
-        .find((p): p is ProviderId => p === 'claude' || p === 'codex' || p === 'agy') ||
+        .find((p): p is RunProvider => isAcp(p) || p === 'claude' || p === 'codex' || p === 'agy') ||
       this.db.versions.agents().provider;
 
     const promotedTask = pipeline.promotedTaskId
@@ -1032,12 +1077,13 @@ export class PipelineOrchestrator {
       id: existing?.id || `run-${pipeline.id}`,
       projectId: pipeline.projectId,
       goalId: pipeline.goalId,
-      routineId: existing?.routineId,
+      routineId: existing?.routineId ?? launch?.routineId,
+      externalEventId: existing?.externalEventId ?? launch?.externalEventId,
       sessionId: pipeline.id,
       sessionKind: 'pipeline',
       provider: firstProvider,
-      origin: existing?.origin || 'quick_launch',
-      originLabel: 'Rodeo Pipeline',
+      origin: existing?.origin ?? launch?.origin ?? 'quick_launch',
+      originLabel: existing?.originLabel ?? launch?.originLabel ?? 'Rodeo Pipeline',
       title: pipeline.title,
       instruction: pipeline.objective,
       status: runStatus,
@@ -1052,26 +1098,70 @@ export class PipelineOrchestrator {
       updatedAt: new Date().toISOString(),
     };
     this.db.upsertRun(record);
+    if (pipeline.routineGateMode === 'worktree_inbox' && pipeline.status === 'completed' &&
+        promotedTask?.status === 'completed' && record.routineId) {
+      // Reconciliation can sync a completed run again after the owner has reviewed it.
+      const id = `inb-${pipeline.id}-${promotedTask.id}`;
+      if (!this.db.getInboxItem(id)) {
+        const changed = !!promotedTask.worktreePath && !!promotedTask.approachCard?.filesChanged.length;
+        this.db.createInboxItem({
+          id,
+          projectId: record.projectId,
+          goalId: record.goalId,
+          routineId: record.routineId,
+          runId: record.id,
+          sessionId: pipeline.id,
+          kind: 'ci_fix_ready',
+          categoryLabel: record.origin === 'routine_ci' ? 'GitHub CI Auto-Fix' : 'Routine review',
+          title: `${record.title} (${record.diffStat})`,
+          summary: promotedTask.approachCard?.summary || record.outcomeSummary,
+          primaryAction: changed ? 'ship_commit_push' : 'acknowledge',
+          primaryLabel: changed ? 'Commit & Push' : 'Acknowledge',
+          repoPath: promotedTask.worktreePath ?? pipeline.repoPath,
+        });
+      }
+    }
+    if (pipeline.status === 'completed' && !pipeline.problemId && promotedTask?.status === 'completed'
+      && promotedTask.resultExcerpt && !promotedTask.scopeViolations?.length
+      && !promotedTask.checks?.some(check => check.status !== 'pass')
+      && !this.cancelledPipelines.has(pipeline.id)) {
+      queueMemory(this.db, record, promotedTask.resultExcerpt);
+    }
     return record;
   }
 
-  private ensureApprovalInboxGate(pipeline: Pipeline, runId: string): string {
+  private saveResult(pipeline: Pipeline) {
+    // A crash between these writes must not leave a completed routine without its review.
+    this.db.db.exec('SAVEPOINT pipeline_result');
+    try {
+      this.db.upsertPipeline(pipeline);
+      this.syncRunRecord(pipeline);
+      this.db.db.exec('RELEASE pipeline_result');
+    } catch (error) {
+      this.db.db.exec('ROLLBACK TO pipeline_result; RELEASE pipeline_result');
+      throw error;
+    }
+  }
+
+  private ensureApprovalInboxGate(pipeline: Pipeline, runId: string, routineId?: string): string {
     if (pipeline.approvalInboxId) {
       const existing = this.db.getInboxItem(pipeline.approvalInboxId);
       if (existing && existing.status === 'open') return existing.id;
     }
+    const summary = pipeline.planRationale || pipeline.strategySummary ||
+      `${pipeline.stages.length} stages proposed by Rodeo — review topology & approve to launch.`;
     const item = this.db.createInboxItem({
       projectId: pipeline.projectId,
       goalId: pipeline.goalId,
       runId,
+      routineId,
       sessionId: pipeline.id,
       kind: 'plan_approval',
       categoryLabel: 'Pipeline Approval Gate',
       title: `Approve Pipeline: ${pipeline.title}`,
-      summary:
-        pipeline.planRationale ||
-        pipeline.strategySummary ||
-        `${pipeline.stages.length} stages proposed by Rodeo — review topology & approve to launch.`,
+      summary: pipeline.githubIssue
+        ? `Approval will assign ${pipeline.githubIssue.reference} to you and mark it in progress on GitHub. ${summary}`
+        : summary,
       primaryAction: 'resume_approve',
       primaryLabel: 'Approve & Launch',
       repoPath: pipeline.repoPath,
@@ -1095,11 +1185,13 @@ export class PipelineOrchestrator {
   }
 
   /**
-   * Creates a new Pipeline in `draft` mode behind Rodeo's mandatory Approval Gate.
-   * Never launches worktrees or agent execution until explicitly approved.
+   * Interactive launches and plan-gated routines require approval before execution.
+   * Other routines are dispatched by the scheduler under their saved gate policy.
    */
   public createDraft(params: {
     projectId?: string;
+    githubIssue?: Pipeline['githubIssue'];
+    ticket?: Pipeline['ticket'];
     goalId?: string;
     problemId?: string;
     title?: string;
@@ -1110,13 +1202,17 @@ export class PipelineOrchestrator {
     rationale?: string;
     plannerSource?: 'ai' | 'heuristic';
     stages?: PipelineStage[];
-    contenders?: ProviderId[];
+    contenders?: RunProvider[];
     workspacePolicy?: 'readonly' | 'isolated_worktrees';
     judgeProvider?: PipelineTaskProvider;
     criteria?: string[];
     checkCommands?: string[];
     imagePaths?: string[];
     origin?: RunOrigin;
+    originLabel?: string;
+    routineId?: string;
+    routineGateMode?: Pipeline['routineGateMode'];
+    externalEventId?: string;
   }): { pipeline: Pipeline; run: RunRecord } {
     const now = new Date().toISOString();
     const resolvedRepo = this.git.isGitRepo(params.repoPath)
@@ -1134,10 +1230,11 @@ export class PipelineOrchestrator {
       params.contenders && params.contenders.length >= 2 ? params.contenders : installed;
     const judgeProvider = params.judgeProvider ?? 'deferred';
 
+    const request = withoutMemory(params.objective);
     const built = buildPipelinePreset({
       idPrefix: id,
       pattern,
-      objective: params.objective,
+      objective: request,
       repoModules: repoSnap.modules,
       criteria: params.criteria,
       contenders,
@@ -1148,7 +1245,7 @@ export class PipelineOrchestrator {
 
     const stages =
       params.stages && params.stages.length > 0
-        ? sanitizeStages(params.stages, id, installed)
+        ? sanitizeStages(params.stages, id, installed, params.routineId ? maxPipelineStages : undefined)
         : built.stages;
     const criteria =
       params.criteria && params.criteria.length > 0 ? params.criteria : built.criteria;
@@ -1169,14 +1266,19 @@ export class PipelineOrchestrator {
 
     const title =
       params.title?.trim() ||
-      params.objective.replace(/\s+/g, ' ').trim().slice(0, 72) ||
+      request.replace(/\s+/g, ' ').trim().slice(0, 72) ||
       'Dynamic Pipeline';
 
+    const needsApproval = !params.routineId ||
+      (params.routineGateMode !== 'auto' && params.routineGateMode !== 'worktree_inbox');
     const pipeline: Pipeline = {
       id,
       projectId,
+      githubIssue: params.githubIssue,
+      ticket: params.ticket ?? githubTicket(params.githubIssue),
       goalId: params.goalId,
       problemId: params.problemId,
+      routineGateMode: params.routineGateMode,
       title,
       objective: params.objective.trim(),
       criteria,
@@ -1207,7 +1309,7 @@ export class PipelineOrchestrator {
       ],
       repoPath: resolvedRepo,
       baseBranch,
-      status: 'draft',
+      status: needsApproval ? 'draft' : 'running',
       imagePaths: params.imagePaths,
       stages,
       createdAt: now,
@@ -1215,9 +1317,15 @@ export class PipelineOrchestrator {
     };
 
     this.db.upsertPipeline(pipeline);
-    const run = this.syncRunRecord(pipeline);
-    pipeline.approvalInboxId = this.ensureApprovalInboxGate(pipeline, run.id);
-    this.db.upsertPipeline(pipeline);
+    const run = this.syncRunRecord(pipeline, undefined, params);
+    if (pipeline.ticket) {
+      this.db.setRunTicket(run.id, pipeline.ticket);
+      run.ticket = pipeline.ticket;
+    }
+    if (needsApproval) {
+      pipeline.approvalInboxId = this.ensureApprovalInboxGate(pipeline, run.id, run.routineId);
+      this.db.upsertPipeline(pipeline);
+    }
     this.broadcast({ type: 'state.updated' });
     return { pipeline, run };
   }
@@ -1335,6 +1443,7 @@ export class PipelineOrchestrator {
     if (this.activePipelines.has(pipelineId)) {
       throw new Error('Wait for the active stage to finish before reshaping the topology.');
     }
+    const baseRevision = existing.planRevision ?? 0;
 
     const provider: ProviderId =
       this.pickPlannerProvider(plannerProvider) || this.db.versions.agents().provider;
@@ -1381,6 +1490,17 @@ export class PipelineOrchestrator {
     });
     if (!parsed || !Array.isArray(parsed.stages) || parsed.stages.length === 0) {
       throw new Error('Planner did not return a valid pipeline topology. Try direct controls or rephrase.');
+    }
+    const currentAfterPlan = this.db.getPipeline(pipelineId);
+    if (
+      !currentAfterPlan ||
+      (currentAfterPlan.planRevision ?? 0) !== baseRevision ||
+      this.activePipelines.has(pipelineId)
+    ) {
+      throw Object.assign(
+        new Error('The pipeline plan changed while the planner was running. Review the latest plan and try again.'),
+        { statusCode: 409 }
+      );
     }
 
     const sanitizedStages = sanitizeStages(
@@ -1572,7 +1692,8 @@ export class PipelineOrchestrator {
     pipelineId: string,
     opts?: {
       approveGateForStageId?: string;
-      judgeProvider?: ProviderId;
+      judgeProvider?: RunProvider;
+      judgeAgentOptions?: AgentOptions;
       judgeInstruction?: string;
     }
   ): Promise<Pipeline> {
@@ -1585,13 +1706,18 @@ export class PipelineOrchestrator {
 
     try {
       let pipeline = initial;
-      // Approving & launching resolves the Inbox Approval Gate item immediately!
-      this.resolveApprovalInboxGate(pipeline, 'resolved');
-
       if (!pipeline.baseCommit) {
-        pipeline.baseCommit = this.git.getHeadCommit(pipeline.repoPath);
+        if (pipeline.stages.some(stage => stage.workspacePolicy !== 'readonly')) {
+          const base = await this.git.freshWorktreeBase(pipeline.repoPath);
+          const current = this.db.getPipeline(pipelineId);
+          if (!current || this.cancelledPipelines.has(pipelineId)) return current ?? initial;
+          pipeline = { ...current, ...base };
+        } else {
+          pipeline.baseCommit = this.git.getHeadCommit(pipeline.repoPath);
+        }
       }
-      ensureWorkspacesTrusted([pipeline.repoPath]);
+      this.resolveApprovalInboxGate(pipeline, 'resolved');
+      if (pipeline.stages.some(s => s.tasks.some(t => !isAcp(t.provider)))) ensureWorkspacesTrusted([pipeline.repoPath]);
 
       if (opts?.judgeProvider) {
         const targetStage =
@@ -1607,7 +1733,10 @@ export class PipelineOrchestrator {
           for (const task of targetStage.tasks) {
             if (task.provider === 'deferred' || targetStage.kind === 'judge') {
               task.provider = opts.judgeProvider;
-              task.label = `${agentNames[opts.judgeProvider]} Judge`;
+              task.label = `${agentName(opts.judgeProvider)} Judge`;
+              if (opts.judgeAgentOptions) {
+                task.agentOptions = opts.judgeAgentOptions;
+              }
               if (opts.judgeInstruction?.trim()) {
                 task.instruction = opts.judgeInstruction.trim();
               }
@@ -1650,30 +1779,33 @@ export class PipelineOrchestrator {
           return pipeline;
         }
 
-        // If `branchFromUpstream` is set, snapshot-commit the single upstream worktree so parallel tasks branch from it!
         let upstreamCommitSha: string | undefined;
-        if (stage.branchFromUpstream && sIdx > 0) {
-          const prevWtTask = pipeline.stages[sIdx - 1]?.tasks.find(
-            (t) => t.status === 'completed' && t.worktreePath
-          );
-          if (prevWtTask?.worktreePath && this.git.isGitRepo(prevWtTask.worktreePath)) {
+        if (stage.branchFromUpstream) {
+          const upstream = pipeline.stages[sIdx - 1];
+          const task = upstream?.tasks.find(t => t.status === 'completed' && t.worktreePath);
+          let failure = task?.worktreePath
+            ? this.git.verifyWorktree(pipeline.repoPath, task.worktreePath, task.branchName)
+            : 'No completed upstream worktree is available.';
+          if (!failure && task?.worktreePath) {
             try {
-              const dirty = execFileSync('git', ['status', '--porcelain'], {
-                cwd: prevWtTask.worktreePath,
-                encoding: 'utf8',
-              }).trim();
-              if (dirty) {
-                execFileSync('git', ['add', '-A'], { cwd: prevWtTask.worktreePath });
-                execFileSync(
-                  'git',
-                  ['commit', '-m', `chore(rodeo): freeze ${pipeline.stages[sIdx - 1].title}`],
-                  { cwd: prevWtTask.worktreePath }
-                );
-              }
-              upstreamCommitSha = this.git.getHeadCommit(prevWtTask.worktreePath);
+              upstreamCommitSha = this.git.snapshotWorktree(task.worktreePath, `chore(rodeo): freeze ${upstream.title}`);
             } catch {
-              upstreamCommitSha = pipeline.baseCommit;
+              failure = `Could not commit the results of "${upstream.title}".`;
             }
+          }
+          if (!upstreamCommitSha) {
+            // Falling back to the base commit would silently drop the upstream work.
+            stage.status = 'failed';
+            pipeline.status = 'error';
+            pipeline.activeStageId = stage.id;
+            pipeline.updatedAt = new Date().toISOString();
+            this.db.upsertPipeline(pipeline);
+            this.syncRunRecord(
+              pipeline,
+              `${failure} Check the upstream worktree before retrying "${stage.title}".`
+            );
+            this.broadcast({ type: 'state.updated' });
+            return pipeline;
           }
         }
 
@@ -1685,33 +1817,12 @@ export class PipelineOrchestrator {
         }
         pipeline.updatedAt = new Date().toISOString();
         this.db.upsertPipeline(pipeline);
+        this.onPipelineRunning?.(pipelineId, pipeline);
         this.syncRunRecord(
           pipeline,
           `Running ${stage.title} (${stage.tasks.length} ${stage.tasks.length === 1 ? 'task' : 'parallel tasks'})…`
         );
         this.broadcast({ type: 'state.updated' });
-
-        let sharedWt: { worktreePath: string; branchName: string } | undefined;
-        if (stage.workspacePolicy === 'shared_worktree') {
-          const prevWtTask = pipeline.stages
-            .slice(0, sIdx)
-            .flatMap((prev) => prev.tasks)
-            .findLast((t) => t.worktreePath && t.status === 'completed');
-          if (prevWtTask?.worktreePath) {
-            sharedWt = {
-              worktreePath: prevWtTask.worktreePath,
-              branchName: prevWtTask.branchName || pipeline.baseBranch,
-            };
-          } else {
-            const wt = this.git.provisionWorktreeAtCommit(
-              pipeline.repoPath,
-              `${pipeline.id}-s${sIdx + 1}-shared`,
-              upstreamCommitSha || pipeline.baseCommit
-            );
-            ensureWorkspacesTrusted([wt.worktreePath]);
-            sharedWt = { worktreePath: wt.worktreePath, branchName: wt.branchName };
-          }
-        }
 
         const pendingIndices = stage.tasks
           .map((t, idx) => (t.status === 'completed' ? -1 : idx))
@@ -1725,12 +1836,14 @@ export class PipelineOrchestrator {
         if (serializeWorktreeWriters) {
           for (const taskIdx of pendingIndices) {
             if (this.cancelledPipelines.has(pipelineId) || !this.db.getPipeline(pipelineId)) break;
-            await this.runStageTask(pipelineId, sIdx, taskIdx, sharedWt, upstreamCommitSha);
+            await this.runStageTask(pipelineId, sIdx, taskIdx, upstreamCommitSha);
+            if (stage.workspacePolicy === 'shared_worktree' &&
+                this.db.getPipeline(pipelineId)?.stages[sIdx].tasks[taskIdx].status !== 'completed') break;
           }
         } else {
           await Promise.allSettled(
             pendingIndices.map((taskIdx) =>
-              this.runStageTask(pipelineId, sIdx, taskIdx, sharedWt, upstreamCommitSha)
+              this.runStageTask(pipelineId, sIdx, taskIdx, upstreamCommitSha)
             )
           );
         }
@@ -1748,7 +1861,7 @@ export class PipelineOrchestrator {
             ? Math.min(2, refreshedStage.tasks.length)
             : refreshedStage.tasks.length;
 
-        if (completedCount < requiredCount) {
+        if (completedCount < requiredCount || refreshedStage.tasks.some(t => t.worktreeSetup?.status === 'failed')) {
           refreshedStage.status = 'failed';
           pipeline.status = 'error';
           pipeline.updatedAt = new Date().toISOString();
@@ -1764,6 +1877,7 @@ export class PipelineOrchestrator {
         refreshedStage.status = 'completed';
         pipeline.updatedAt = new Date().toISOString();
         this.db.upsertPipeline(pipeline);
+        this.onPipelineRunning?.(pipelineId, pipeline);
         this.broadcast({ type: 'state.updated' });
 
         // Mid-flight dynamic stage adaptation if `dynamicExpand` is enabled on this stage!
@@ -1838,10 +1952,14 @@ export class PipelineOrchestrator {
       if (auditRequestedChanges) {
         pipeline.status = 'awaiting_pick';
       } else if (latestSynthOrIntegrate && mergedAfterParallelSplit) {
-        pipeline.promotedTaskId = latestSynthOrIntegrate.id;
-        pipeline.promotedWorktreePath = latestSynthOrIntegrate.worktreePath;
-        pipeline.promotedBranchName = latestSynthOrIntegrate.branchName;
-        pipeline.status = 'completed';
+        if (!this.promotionBlockReason(pipeline, latestSynthOrIntegrate, { allowActive: true })) {
+          pipeline.promotedTaskId = latestSynthOrIntegrate.id;
+          pipeline.promotedWorktreePath = latestSynthOrIntegrate.worktreePath;
+          pipeline.promotedBranchName = latestSynthOrIntegrate.branchName;
+          pipeline.status = 'completed';
+        } else {
+          pipeline.status = 'awaiting_pick';
+        }
       } else if (
         (pipeline.pattern === 'compare' || lastMultiContenderWorkIdx >= 0) &&
         !pipeline.promotedTaskId &&
@@ -1851,22 +1969,44 @@ export class PipelineOrchestrator {
       } else {
         const singleWinner = candidateWorktreeTasks.at(-1);
         if (singleWinner && !pipeline.promotedTaskId) {
-          pipeline.promotedTaskId = singleWinner.id;
-          pipeline.promotedWorktreePath = singleWinner.worktreePath;
-          pipeline.promotedBranchName = singleWinner.branchName;
+          if (!this.promotionBlockReason(pipeline, singleWinner, { allowActive: true })) {
+            pipeline.promotedTaskId = singleWinner.id;
+            pipeline.promotedWorktreePath = singleWinner.worktreePath;
+            pipeline.promotedBranchName = singleWinner.branchName;
+            pipeline.status = 'completed';
+          } else {
+            pipeline.status = 'awaiting_pick';
+          }
+        } else {
+          pipeline.status = 'completed';
         }
-        pipeline.status = 'completed';
       }
 
       pipeline.activeStageId = undefined;
       pipeline.updatedAt = new Date().toISOString();
-      this.db.upsertPipeline(pipeline);
-      this.syncRunRecord(pipeline);
+      this.saveResult(pipeline);
       this.broadcast({ type: 'state.updated' });
       return pipeline;
+    } catch (error) {
+      // A routine may fail before the first stage starts (e.g. origin is offline).
+      // Respect a concurrent stop or delete instead of restoring the initial draft.
+      const current = this.db.getPipeline(pipelineId);
+      if (current?.routineGateMode && !this.cancelledPipelines.has(pipelineId) &&
+          (current.status === 'draft' || current.status === 'running')) {
+        current.status = 'error';
+        current.activeStageId = undefined;
+        current.updatedAt = new Date().toISOString();
+        this.db.upsertPipeline(current);
+        this.syncRunRecord(current, error instanceof Error ? error.message : 'Routine pipeline failed.');
+        this.broadcast({ type: 'state.updated' });
+      }
+      throw error;
     } finally {
+      const stopped = this.cancelledPipelines.has(pipelineId);
       this.activePipelines.delete(pipelineId);
       this.cancelledPipelines.delete(pipelineId);
+      this.onPipelineRunning?.(pipelineId, null);
+      if (!stopped) this.onPipelineSettled?.();
     }
   }
 
@@ -1891,7 +2031,6 @@ export class PipelineOrchestrator {
     pipelineId: string,
     stageIndex: number,
     taskIndex: number,
-    sharedWt?: { worktreePath: string; branchName: string },
     upstreamCommitSha?: string
   ): Promise<void> {
     const snap = this.db.getPipeline(pipelineId);
@@ -1899,48 +2038,52 @@ export class PipelineOrchestrator {
     const stage = snap.stages[stageIndex];
     const task = stage?.tasks[taskIndex];
     if (!stage || !task || !task.provider || task.provider === 'deferred') return;
-    const provider: ProviderId = task.provider;
+    const provider = task.provider;
+    const label = isAcp(provider) ? agentName(provider) : PROVIDER_LABELS[provider];
     const baseRef = upstreamCommitSha || snap.baseCommit;
 
     let cwd = snap.repoPath;
     let worktreePath: string | undefined = task.worktreePath;
     let branchName: string | undefined = task.branchName || snap.baseBranch;
 
-    if (!worktreePath) {
-      if (stage.workspacePolicy === 'isolated_worktrees') {
-        const wt = this.git.provisionWorktreeAtCommit(
-          snap.repoPath,
-          `${pipelineId}-s${stageIndex + 1}t${taskIndex + 1}-${provider}`,
-          baseRef,
-          'rodeo/pipeline'
-        );
-        ensureWorkspacesTrusted([wt.repoPath, wt.worktreePath]);
-        cwd = wt.worktreePath;
-        worktreePath = wt.isolated ? wt.worktreePath : undefined;
-        branchName = wt.branchName;
-      } else if (stage.workspacePolicy === 'integration_worktree') {
-        const wt = this.git.provisionWorktreeAtCommit(
-          snap.repoPath,
-          `${pipelineId}-s${stageIndex + 1}-integrate`,
-          baseRef,
-          'rodeo/pipeline'
-        );
-        ensureWorkspacesTrusted([wt.repoPath, wt.worktreePath]);
-        cwd = wt.worktreePath;
-        worktreePath = wt.isolated ? wt.worktreePath : undefined;
-        branchName = wt.branchName;
-      } else if (stage.workspacePolicy === 'shared_worktree' && sharedWt) {
-        cwd = sharedWt.worktreePath;
-        worktreePath = sharedWt.worktreePath !== snap.repoPath ? sharedWt.worktreePath : undefined;
-        branchName = sharedWt.branchName;
+    const prior = task.sessionId && this.db.getSolo(task.sessionId, false);
+    const sessionId = prior && prior.provider === provider ? prior.id : `solo-${crypto.randomUUID().slice(0, 8)}`;
+    if (stage.workspacePolicy !== 'readonly') {
+      try {
+        // Shared writers are serialized. Re-read the preceding task (including
+        // earlier siblings) so retries don't create or prepare a second tree.
+        if (!worktreePath && stage.workspacePolicy === 'shared_worktree') {
+          const prev = snap.stages.slice(0, stageIndex + 1).flatMap(s => s.tasks)
+            .findLast(t => t.worktreePath && t.status === 'completed');
+          worktreePath = prev?.worktreePath;
+          branchName = prev?.branchName;
+        }
+        if (!worktreePath) {
+          const wt = this.git.provisionWorktreeAtCommit(
+            snap.repoPath, `${pipelineId}-s${stageIndex + 1}t${taskIndex + 1}-${provider}`, baseRef
+          );
+          if (!wt.isolated || wt.worktreePath === snap.repoPath) throw Error('Could not create an isolated Git worktree.');
+          worktreePath = wt.worktreePath;
+          branchName = wt.branchName;
+          this.db.worktrees.track({
+            projectId: snap.projectId, pipelineId, sessionId, repoPath: wt.repoPath,
+            worktreePath, branchName, baseBranch: snap.baseBranch,
+          });
+        }
+        cwd = worktreePath;
+        if (!isAcp(provider)) ensureWorkspacesTrusted([snap.repoPath, cwd]);
+      } catch (error) {
+        this.mutateTask(pipelineId, stageIndex, taskIndex, t => {
+          t.status = 'failed';
+          t.error = error instanceof Error ? error.message : 'Could not provision a worktree.';
+          t.worktreeSetup = { status: 'failed', message: t.error };
+        });
+        return;
       }
-    } else {
-      cwd = worktreePath;
     }
 
     if (this.cancelledPipelines.has(pipelineId) || !this.db.getPipeline(pipelineId)) return;
 
-    const sessionId = task.sessionId || `solo-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     this.db.upsertSolo({
       id: sessionId,
@@ -1967,6 +2110,7 @@ export class PipelineOrchestrator {
       t.baseCommitOverride = baseRef;
       t.startedAt = now;
       t.error = undefined;
+      t.worktreeSetup = undefined;
     });
 
     const freshPipeline = this.db.getPipeline(pipelineId)!;
@@ -2076,7 +2220,7 @@ export class PipelineOrchestrator {
                       )
                     : undefined;
                   return [
-                    `### ${u.label} (${u.provider ? agentNames[u.provider as ProviderId] : 'Task'})`,
+                    `### ${u.label} (${u.provider && u.provider !== 'deferred' ? agentName(u.provider) : 'Task'})`,
                     u.branchName
                       ? `Branch: \`${u.branchName}\`${u.worktreePath ? ` · Worktree: \`${u.worktreePath}\`` : ''}`
                       : '',
@@ -2144,7 +2288,7 @@ export class PipelineOrchestrator {
 
     const placeholder = this.db.addMessage({
       targetId: sessionId,
-      author: `${PROVIDER_LABELS[provider]} (${task.label})`,
+      author: `${label} (${task.label})`,
       provider,
       text: '…',
     });
@@ -2152,41 +2296,86 @@ export class PipelineOrchestrator {
 
     let acc = '';
     try {
-      const res = await this.turnRunner({
-        targetId: sessionId,
-        messageId: placeholder.id,
-        slotKey: sessionId,
-        roleLabel: task.label,
-        provider,
-        settings: task.agentOptions,
-        cwd,
-        prompt,
-        imagePaths: freshPipeline.imagePaths,
-        readonlyMode: stage.workspacePolicy === 'readonly',
-        onSessionId: (nativeId) => {
-          this.db.linkSoloNativeId(sessionId, provider, nativeId);
-        },
-        onDelta: (delta) => {
-          acc += delta;
-          this.db.updateMessageText(placeholder.id, acc);
-          this.broadcast({
-            type: 'message.delta',
-            targetId: sessionId,
-            messageId: placeholder.id,
-            delta,
-          });
-        },
-        onTool: (toolSummary) => {
-          this.db.updateMessageText(placeholder.id, acc || 'Running tools…', toolSummary);
-        },
-      });
+      let workspace: WorktreeEnvironment | undefined;
+      if (stage.workspacePolicy !== 'readonly') {
+        const tree = this.db.worktrees.get(cwd);
+        if (tree) {
+          workspace = await prepareWorktree(this.db, this.git, tree, sessionId, setup => {
+            this.db.updateMessageText(placeholder.id, setup.message);
+            this.mutateTask(pipelineId, stageIndex, taskIndex, t => { t.worktreeSetup = setup; });
+          }, () => this.cancelledPipelines.has(pipelineId));
+        } else {
+          const reason = this.git.verifyWorktree(snap.repoPath, cwd, branchName);
+          if (reason) throw Error(reason);
+        }
+        if (this.cancelledPipelines.has(pipelineId)) throw Error('Stopped before launch.');
+      }
+      let latestToolSummary: string | undefined;
+      let lastDeltaFlushMs = 0;
+      let deltaFlushTimer: NodeJS.Timeout | undefined;
+      const clearDeltaFlush = () => {
+        if (deltaFlushTimer) {
+          clearTimeout(deltaFlushTimer);
+          deltaFlushTimer = undefined;
+        }
+      };
+      const flushStreamToDb = () => {
+        clearDeltaFlush();
+        lastDeltaFlushMs = Date.now();
+        this.db.updateMessageText(placeholder.id, acc || 'Running tools…', latestToolSummary);
+      };
+      const scheduleStreamFlush = () => {
+        const elapsed = Date.now() - lastDeltaFlushMs;
+        if (lastDeltaFlushMs === 0 || elapsed >= 400) {
+          flushStreamToDb();
+        } else if (!deltaFlushTimer) {
+          deltaFlushTimer = setTimeout(flushStreamToDb, 400 - elapsed);
+          deltaFlushTimer.unref();
+        }
+      };
+      let res: PipelineAgentTurnResult;
+      try {
+        res = await this.turnRunner({
+          targetId: sessionId,
+          messageId: placeholder.id,
+          slotKey: sessionId,
+          roleLabel: task.label,
+          provider,
+          settings: task.agentOptions,
+          workspace,
+          cwd,
+          prompt,
+          imagePaths: freshPipeline.imagePaths,
+          readonlyMode: stage.workspacePolicy === 'readonly',
+          onSessionId: (nativeId) => {
+            this.db.linkSoloNativeId(sessionId, provider, nativeId);
+          },
+          onDelta: (delta) => {
+            acc += delta;
+            scheduleStreamFlush();
+            this.broadcast({
+              type: 'message.delta',
+              targetId: sessionId,
+              messageId: placeholder.id,
+              delta,
+            });
+          },
+          onTool: (toolSummary) => {
+            latestToolSummary = toolSummary;
+            scheduleStreamFlush();
+          },
+        });
+      } finally {
+        clearDeltaFlush();
+      }
 
       let finalText = res.finalAnswer || res.text || acc;
-      this.db.updateMessageText(placeholder.id, res.text || finalText, res.toolSummary);
+      this.db.updateMessageText(placeholder.id, res.text || finalText, res.toolSummary, res.steps);
 
       // Fail whenever the agent exited non-zero or was interrupted (DEF-02).
       const isFatal = res.exitCode !== 0 || Boolean(res.interrupted);
       if (isFatal) {
+        if (isAcp(provider)) throw Error(res.text.slice(-500));
         throw new Error(`Agent exited with code ${res.exitCode}${res.interrupted ? ' (interrupted)' : ''}.`);
       }
 
@@ -2224,7 +2413,8 @@ export class PipelineOrchestrator {
           checks = [];
           for (const cmd of freshPipeline.checkCommands) {
             if (this.cancelledPipelines.has(pipelineId)) break;
-            checks.push(await this.checkRunner(cwd, cmd, baseRef || freshPipeline.baseCommit, pipelineId));
+            const result = await this.checkRunner(cwd, cmd, baseRef || freshPipeline.baseCommit, pipelineId, workspace);
+            checks.push(workspace ? { ...result, output: workspace.redact(result.output) } : result);
           }
         }
       };
@@ -2249,7 +2439,7 @@ export class PipelineOrchestrator {
 
           const repairPlaceholder = this.db.addMessage({
             targetId: sessionId,
-            author: `${PROVIDER_LABELS[provider]} (Auto-Repair)`,
+            author: `${label} (Auto-Repair)`,
             provider,
             text: 'Repairing failed verification checks…',
           });
@@ -2262,13 +2452,14 @@ export class PipelineOrchestrator {
             roleLabel: `${task.label} (Repair)`,
             provider,
             settings: task.agentOptions,
+            workspace,
             cwd,
             prompt: repairPrompt,
             readonlyMode: false,
           });
           const repairText = repairRes.finalAnswer || repairRes.text;
           if (repairText?.trim()) {
-            this.db.updateMessageText(repairPlaceholder.id, repairText, repairRes.toolSummary);
+            this.db.updateMessageText(repairPlaceholder.id, repairText, repairRes.toolSummary, repairRes.steps);
             repairNote = summarizeRepairTurn(
               repairText,
               failedChecks.map((fc) => fc.command)
@@ -2278,6 +2469,7 @@ export class PipelineOrchestrator {
               finalText = repairText;
             }
           }
+          if (isAcp(provider) && (repairRes.interrupted || repairRes.exitCode)) throw Error(repairRes.text.slice(-500));
           repairedCount = 1;
           await evaluateWorktree();
         }
@@ -2341,20 +2533,25 @@ export class PipelineOrchestrator {
         t.judgment = judgment;
         t.finishedAt = finishedAt;
       });
+      if (!this.cancelledPipelines.has(pipelineId)) {
+        captureOutputs(this.db, { id: pipelineId, taskId: task.id }, finalText, approachCard.filesChanged);
+      }
     } catch (err: any) {
       const errMsg = err instanceof Error ? err.message : String(err);
+      if (!acc) this.db.updateMessageText(placeholder.id, errMsg);
       const finishedAt = new Date().toISOString();
       const soloNow = this.db.getSolo(sessionId, false);
       if (soloNow) {
         this.db.upsertSolo({
           ...soloNow,
-          status: 'error',
+          status: this.cancelledPipelines.has(pipelineId) ? 'idle' : 'error',
           leaseMode: 'idle',
           summary: errMsg.slice(0, 160),
           updatedAt: finishedAt,
         });
       }
       this.mutateTask(pipelineId, stageIndex, taskIndex, (t) => {
+        if (this.cancelledPipelines.has(pipelineId)) return;
         t.status = 'failed';
         t.error = errMsg;
         t.finishedAt = finishedAt;
@@ -2364,7 +2561,7 @@ export class PipelineOrchestrator {
 
   public parseJudgeOutput(
     rawText: string,
-    judgeProvider: ProviderId,
+    judgeProvider: RunProvider,
     blindMap: Record<string, string>,
     upstreams: PipelineTask[],
     criteriaCount: number
@@ -2456,13 +2653,23 @@ export class PipelineOrchestrator {
     }
 
     const inferredVerdicts = inferHeadingVerdicts();
+    const hasInferredFailInAudit = mode === 'audit' && inferredVerdicts.includes('fail');
+    const hasExplicitAllPassInAudit =
+      mode === 'audit' && inferredVerdicts.length > 0 && inferredVerdicts.every((v) => v === 'pass');
     const proseSignalsChanges =
-      /\b(release decision:\s*request changes|request changes|changes required|do not ship|needs corrections before)\b/i.test(
-        `${String(taggedApproach?.summary || '')}\n${cleanProse.slice(0, 900)}`
+      hasInferredFailInAudit ||
+      /\b(verdict:\s*(?:fail|reject|request[ _-]?changes)|release decision:\s*(?:fail|reject|hold|request changes)|request changes|changes required|do not ship|must not (?:ship|merge|promote)|blocking defects?|needs corrections before)\b/i.test(
+        `${String(taggedApproach?.summary || '')}\n${cleanProse}`
       );
+    const proseSignalsExplicitApprove =
+      !proseSignalsChanges &&
+      (hasExplicitAllPassInAudit ||
+        /\b(verdict:\s*(?:pass|approve|approved)|release decision:\s*(?:pass|approve|approved|ship))\b/i.test(
+          `${String(taggedApproach?.summary || '')}\n${cleanProse}`
+        ));
     const explicitVerdictRaw = String(parsed?.verdict || (parsed?.recommendation as any)?.action || '').toLowerCase();
     let verdict: PipelineJudgment['verdict'] =
-      explicitVerdictRaw === 'request_changes'
+      explicitVerdictRaw === 'request_changes' || explicitVerdictRaw === 'fail' || explicitVerdictRaw === 'reject'
         ? 'request_changes'
         : explicitVerdictRaw === 'approve'
           ? 'approve'
@@ -2475,15 +2682,19 @@ export class PipelineOrchestrator {
                 : proseSignalsChanges
                   ? 'request_changes'
                   : mode === 'audit'
-                    ? 'approve'
-                    : 'promote';
+                    ? (proseSignalsExplicitApprove ? 'approve' : 'request_changes')
+                    : 'tie';
 
-    const requiredChanges = Array.isArray(parsed?.requiredChanges)
+    const extractedChanges = Array.isArray(parsed?.requiredChanges)
       ? (parsed.requiredChanges as unknown[])
           .map((x) => String(x || '').trim())
           .filter(Boolean)
           .slice(0, 8)
       : extractRequiredChangesFromProse();
+    const requiredChanges =
+      verdict === 'request_changes' && extractedChanges.length === 0 && !explicitVerdictRaw && !proseSignalsChanges
+        ? ['Judge response omitted structured verdict (RODEO_JUDGE_JSON); inspect findings manually before promoting.']
+        : extractedChanges;
 
     if (scores.length === 0) {
       upstreams.forEach((u, idx) => {
@@ -2516,10 +2727,18 @@ export class PipelineOrchestrator {
             taskId: scores[0]?.taskId || upstreams[0]?.id,
             requiredChanges,
           }
-        : {
-            action: 'promote',
-            taskId: scores[0]?.taskId || upstreams[0]?.id || '',
-          };
+        : verdict === 'tie'
+          ? {
+              action: 'tie',
+              summary: String(
+                parsed?.rationale ||
+                  'Judge response omitted an unambiguous winner; inspect candidate outputs manually before promoting.'
+              ).slice(0, 600),
+            }
+          : {
+              action: 'promote',
+              taskId: scores[0]?.taskId || upstreams[0]?.id || '',
+            };
 
     const rec = parsed?.recommendation as any;
     if (rec && typeof rec === 'object') {
@@ -2740,7 +2959,37 @@ export class PipelineOrchestrator {
     fn(target);
     latest.updatedAt = new Date().toISOString();
     this.db.upsertPipeline(latest);
+    if (this.activePipelines.has(pipelineId)) this.onPipelineRunning?.(pipelineId, latest);
     this.broadcast({ type: 'state.updated' });
+  }
+
+  public promotionBlockReason(
+    pipeline: Pipeline,
+    task: PipelineTask,
+    opts?: { allowActive?: boolean }
+  ): string | undefined {
+    if (
+      (!opts?.allowActive && this.isRunning(pipeline.id)) ||
+      task.status !== 'completed' ||
+      task.worktreeSetup?.status === 'removed'
+    ) {
+      return 'Choose a completed task with an available workspace after the stage settles.';
+    }
+    if (task.scopeViolations && task.scopeViolations.length > 0) {
+      return `Cannot promote "${task.label}" with out-of-scope file edits (${task.scopeViolations.slice(0, 3).join(', ')}).`;
+    }
+    if (pipeline.checkCommands.length > 0 && task.worktreePath) {
+      for (const cmd of pipeline.checkCommands) {
+        const match = task.checks?.find((c) => c.command === cmd);
+        if (!match) {
+          return `Cannot promote "${task.label}" before required check "${cmd}" has run.`;
+        }
+        if (match.status !== 'pass') {
+          return `Cannot promote "${task.label}" because required check "${cmd}" returned ${match.status}.`;
+        }
+      }
+    }
+    return undefined;
   }
 
   public promoteTask(
@@ -2752,6 +3001,8 @@ export class PipelineOrchestrator {
     if (!pipeline) throw new Error('Pipeline not found.');
     const winner = pipeline.stages.flatMap((s) => s.tasks).find((t) => t.id === taskId);
     if (!winner) throw new Error('Selected task not found in pipeline.');
+    const blockReason = this.promotionBlockReason(pipeline, winner);
+    if (blockReason) throw Error(blockReason);
 
     pipeline.promotedTaskId = winner.id;
     pipeline.promotedWorktreePath = winner.worktreePath;
@@ -2759,33 +3010,26 @@ export class PipelineOrchestrator {
     pipeline.status = 'completed';
     pipeline.updatedAt = new Date().toISOString();
 
-    if (opts?.cleanupUnselectedWorktrees !== false) {
-      for (const stage of pipeline.stages) {
-        for (const t of stage.tasks) {
-          if (t.id !== winner.id && t.worktreePath && t.worktreePath !== winner.worktreePath) {
-            const cleaned = this.git.cleanupIsolatedWorktree({
-              worktreePath: t.worktreePath,
-              repoPath: pipeline.repoPath,
-              force: true,
-            });
-            if (cleaned) {
-              t.worktreePath = undefined;
-            }
-          }
-        }
-      }
-    }
-
-    this.db.upsertPipeline(pipeline);
-    this.syncRunRecord(pipeline);
+    this.saveResult(pipeline);
+    if (opts?.cleanupUnselectedWorktrees !== false)
+      this.cleanPipelineWorktrees(pipeline, winner.worktreePath);
     this.broadcast({ type: 'state.updated' });
-    return pipeline;
+    return this.db.getPipeline(pipelineId)!;
+  }
+
+  private cleanPipelineWorktrees(pipeline: Pipeline, keep?: string) {
+    for (const tree of this.cleanup.candidates(pipeline.projectId)) {
+      if (tree.pipelineId !== pipeline.id || tree.worktreePath === keep) continue;
+      const reason = this.cleanup.remove(tree);
+      if (reason) this.broadcast({ type: 'toast', level: 'warn', message: 'Kept ' + tree.branchName + ' · ' + reason });
+    }
   }
 
   public async appendSynthesisStage(
     pipelineId: string,
     params: {
-      provider: ProviderId;
+      provider: RunProvider;
+      agentOptions?: AgentOptions;
       sourceTaskIds?: string[];
       instruction?: string;
       autoExecute?: boolean;
@@ -2829,8 +3073,9 @@ export class PipelineOrchestrator {
       tasks: [
         {
           id: `${stageId}-t1`,
-          label: `${agentNames[params.provider]} Synthesizer`,
+          label: `${agentName(params.provider)} Synthesizer`,
           provider: params.provider,
+          agentOptions: params.agentOptions,
           instruction: synthPlan,
           inputTaskIds: defaultSources,
           status: 'draft',
@@ -2840,7 +3085,7 @@ export class PipelineOrchestrator {
 
     const updated = this.updatePlan(pipelineId, {
       stages: [...pipeline.stages, newStage],
-      note: `Added synthesis stage (${agentNames[params.provider]})`,
+      note: `Added synthesis stage (${agentName(params.provider)})`,
     });
 
     if (params.autoExecute !== false) {
@@ -2852,7 +3097,8 @@ export class PipelineOrchestrator {
   public async runJudgeWithProvider(
     pipelineId: string,
     params: {
-      provider: ProviderId;
+      provider: RunProvider;
+      agentOptions?: AgentOptions;
       instruction?: string;
       addAsSecondOpinion?: boolean;
     }
@@ -2868,6 +3114,7 @@ export class PipelineOrchestrator {
       return this.execute(pipelineId, {
         approveGateForStageId: pendingJudgeStage.id,
         judgeProvider: params.provider,
+        judgeAgentOptions: params.agentOptions,
         judgeInstruction: params.instruction,
       });
     }
@@ -2875,7 +3122,7 @@ export class PipelineOrchestrator {
     const stageId = `${pipelineId}-judge-${pipeline.stages.length + 1}`;
     const newJudgeStage: PipelineStage = {
       id: stageId,
-      title: `${pipeline.stages.length + 1}. ${agentNames[params.provider]} Judge Review`,
+      title: `${pipeline.stages.length + 1}. ${agentName(params.provider)} Judge Review`,
       kind: 'judge',
       workspacePolicy: 'readonly',
       visibility: 'blinded_anonymized',
@@ -2885,8 +3132,9 @@ export class PipelineOrchestrator {
       tasks: [
         {
           id: `${stageId}-t1`,
-          label: `${agentNames[params.provider]} Judge`,
+          label: `${agentName(params.provider)} Judge`,
           provider: params.provider,
+          agentOptions: params.agentOptions,
           instruction:
             params.instruction?.trim() ||
             'Compare the anonymized candidate solutions against the acceptance criteria and verification evidence, explain how each approach differs, and recommend a winner or synthesis plan.',
@@ -2897,11 +3145,12 @@ export class PipelineOrchestrator {
 
     this.updatePlan(pipelineId, {
       stages: [...pipeline.stages, newJudgeStage],
-      note: `Added ${agentNames[params.provider]} Judge stage`,
+      note: `Added ${agentName(params.provider)} Judge stage`,
     });
     return this.execute(pipelineId, {
       approveGateForStageId: stageId,
       judgeProvider: params.provider,
+      judgeAgentOptions: params.agentOptions,
       judgeInstruction: params.instruction,
     });
   }
@@ -2911,23 +3160,14 @@ export class PipelineOrchestrator {
     if (!existing) return false;
     this.stop(pipelineId);
     this.resolveApprovalInboxGate(existing, 'dismissed');
-    for (const stage of existing.stages) {
-      for (const t of stage.tasks) {
-        if (t.worktreePath && t.worktreePath !== existing.repoPath) {
-          this.git.cleanupIsolatedWorktree({
-            worktreePath: t.worktreePath,
-            repoPath: existing.repoPath,
-            force: true,
-          });
-        }
-      }
-    }
+    this.cleanPipelineWorktrees(existing);
     this.db.deletePipeline(pipelineId);
     this.broadcast({ type: 'state.updated' });
     return true;
   }
 
   public stop(pipelineId: string): { killed: number; pipeline?: Pipeline } {
+    this.onPipelineRunning?.(pipelineId, null);
     if (this.activePipelines.has(pipelineId)) this.cancelledPipelines.add(pipelineId);
     let killed =
       cancelProcessesForTarget(pipelineId) +

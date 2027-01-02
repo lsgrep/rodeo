@@ -91,7 +91,12 @@ export function antigravityLogs(db: RodeoDb) {
           db.markInternalAgy(id);
           break;
         }
-        logs.push({ id, title, workspace, transcript, mtime: stat.mtimeMs, size: stat.size });
+        // A transferred transcript can precede the local CLI's summaries database.
+        const known = !workspace ? db.getSolo('disc-agy-' + id, false) : undefined;
+        logs.push({
+          id, title: title || known?.title || '', workspace: workspace || known?.cwd || '',
+          transcript, mtime: stat.mtimeMs, size: stat.size,
+        });
         break;
       } catch {
         /* Try the legacy journal if the full one is unavailable. */
@@ -121,6 +126,9 @@ export function agyTurns(obj: Record<string, any>) {
       .trim();
     if (content) turns.push({ role: 'user', content });
   } else if (obj.type === 'PLANNER_RESPONSE') {
+    if (typeof obj.thinking === 'string' && obj.thinking.trim()) {
+      turns.push({ role: 'tool', content: '✻ Thinking: ' + obj.thinking.trim() });
+    }
     if (text.trim()) turns.push({ role: 'assistant', content: text.trim() });
     if (Array.isArray(obj.tool_calls))
       for (const call of obj.tool_calls) {
@@ -131,8 +139,42 @@ export function agyTurns(obj: Record<string, any>) {
             call.name + ' ' + (typeof call.args === 'string' ? call.args : JSON.stringify(call.args ?? {})),
         });
       }
+  } else if (obj.type === 'ERROR_MESSAGE') {
+    const rawErr =
+      typeof obj.error === 'string'
+        ? obj.error.trim()
+        : obj.error
+          ? JSON.stringify(obj.error)
+          : text.trim();
+    if (rawErr) {
+      const prefix = obj.error_code && !rawErr.includes(String(obj.error_code))
+        ? `[${obj.error_code}] `
+        : '';
+      const clean = rawErr.replace(/^error:\s*/i, '');
+      turns.push({ role: 'tool', content: `error: ${prefix}${clean}` });
+    }
+  } else if (obj.type === 'SYSTEM_MESSAGE') {
+    const cleaned = text
+      .replace(
+        /^The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n*/i,
+        ''
+      )
+      .replace(/<\/?SYSTEM_MESSAGE>/g, '')
+      .trim();
+    if (cleaned) turns.push({ role: 'tool', content: 'System: ' + cleaned });
   } else if (obj.type === 'GENERIC' || String(obj.type).includes('TOOL')) {
-    const content = text.trim() || (obj.error ? JSON.stringify(obj.error) : '');
+    let content = text.trim() || (obj.error ? JSON.stringify(obj.error) : '');
+    if (
+      obj.exit_code != null &&
+      Number(obj.exit_code) !== 0 &&
+      !/Command exited with code \d+\./.test(content)
+    ) {
+      content = `Command exited with code ${obj.exit_code}.${content ? '\n' + content : ''}`;
+    }
+    if (Array.isArray(obj.media) && obj.media.length > 0) {
+      const label = `[Media: ${obj.media.length} attachment${obj.media.length === 1 ? '' : 's'}]`;
+      content = content ? `${content}\n${label}` : label;
+    }
     if (content) turns.push({ role: 'tool', content });
   }
   return turns;

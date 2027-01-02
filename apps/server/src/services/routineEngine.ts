@@ -1,32 +1,37 @@
 import { runInBackground } from '../runtime/work.js';
-import { productReport, reportSettings, reportConnections } from './productReport.js';
+import { productReport, reportSettings } from './productReport.js';
+import { clip, failureKey, headline, runCommand } from './routineCommand.js';
 import { fail } from '../db/systemVersions.js';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import {
+  agentNames,
   compileRsiBlueprint,
   hasCronSchedule,
+  maxPipelineStages,
   normalizeCronPreset,
+  parseMeasuredValue,
+  savesReadings,
   type Routine,
+  type RoutineReading,
   type RunRecord,
-  type SavedCheckSeries,
-  type SavedCheckEntry,
-  type ReportSnapshot,
   type ServerWsMessage,
   type SoloSession,
 } from '@rodeo/protocol';
 import type { RodeoDb } from '../db/database.js';
+import { autoMemoryAsync } from './memoryRecall.js';
 import type { SessionOrchestrator } from '../orchestrator/sessionOrchestrator.js';
 
-function execShell(
-  cmd: string,
+const GITHUB_REMOTE_RE = /^[a-zA-Z0-9_][\w.-]*\/[a-zA-Z0-9_][\w.-]*$/;
+
+function execGh(
+  args: string[],
   cwd: string,
   timeoutMs = 30_000
 ): Promise<{ code: number; output: string }> {
   return new Promise((resolve) => {
-    exec(cmd, { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('gh', args, { cwd, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 }, (err, stdout, stderr) => {
       const combined = `${stdout}\n${stderr}`.trim();
       resolve({
         code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
@@ -101,6 +106,12 @@ export function findLatestMatchingCronSlot(
   return null;
 }
 
+export function oldestCiFailure(items: GhWorkflowRunItem[], lastSeenId: number) {
+  return items
+    .filter(i => i.status === 'completed' && i.conclusion === 'failure' && i.databaseId > lastSeenId)
+    .sort((a, b) => a.databaseId - b.databaseId)[0];
+}
+
 interface GhWorkflowRunItem {
   databaseId: number;
   name: string;
@@ -111,7 +122,31 @@ interface GhWorkflowRunItem {
   url: string;
 }
 
+/** The command or metrics a routine reads. A result only counts for the definition it came from. */
+const source = (rt: Routine) =>
+  JSON.stringify([rt.shape, rt.checkCommand, rt.reportSources, rt.reportPeriod, rt.targetRepo, rt.projectId]);
+
+/** The instruction for an agent, with the output of what failed. */
+export function fixPrompt(rt: Routine, reading: RoutineReading) {
+  const output = reading.rawOutput || reading.summary;
+  const instruction = rt.promptTemplate.trim() || 'Find the cause and fix it with the smallest safe change.';
+  if (instruction.includes('{{OUTPUT}}')) return instruction.replaceAll('{{OUTPUT}}', () => output);
+  const failed = rt.shape === 'metrics' ? 'This metrics report is incomplete.' : 'This command failed:\n' + rt.checkCommand;
+  return instruction + '\n\n' + failed + '\n\nOutput:\n' + output;
+}
+
+interface MeasureOptions {
+  slot?: string;
+  /** Follow up on a failure even when it is already known. */
+  force?: boolean;
+  followUp?: boolean;
+}
+
 export class RoutineEngine {
+  /** Commands and metrics that are running or waiting their turn. */
+  private readonly active = new Map<string, Promise<RoutineReading | undefined>>();
+  /** Scheduled commands run one after another, so a busy morning does not start them all at once. */
+  private queue: Promise<unknown> = Promise.resolve();
   private cronTimer?: NodeJS.Timeout;
   private pollTimer?: NodeJS.Timeout;
   private initialCron?: NodeJS.Timeout;
@@ -122,8 +157,13 @@ export class RoutineEngine {
   constructor(
     private db: RodeoDb,
     private orchestrator: SessionOrchestrator,
-    private broadcast: (msg: ServerWsMessage) => void
+    private broadcast: (msg: ServerWsMessage) => void,
+    private pipelines?: Pick<import('../orchestrator/pipelineOrchestrator.js').PipelineOrchestrator, 'createDraft' | 'execute'>
   ) {}
+
+  public activeSignature(): string {
+    return this.active.size ? [...this.active.keys()].sort().join(',') : '';
+  }
 
   public start() {
     // 1. Check cron schedules (including wake catch-up!) on startup and every 30s
@@ -133,8 +173,8 @@ export class RoutineEngine {
     this.cronTimer = setInterval(schedule, 30_000);
     this.cronTimer.unref();
 
-    // 2. Poll GitHub CI events & periodic health checks every 2 minutes
-    const poll = () => runInBackground(this.db.activity, 'Routine checks', this.tickEventsAndChecks());
+    // 2. Poll GitHub CI events every 2 minutes
+    const poll = () => runInBackground(this.db.activity, 'GitHub CI poll', this.tickEvents());
     this.initialPoll = setTimeout(poll, 10_000);
     this.initialPoll.unref();
     this.pollTimer = setInterval(poll, 2 * 60_000);
@@ -151,14 +191,16 @@ export class RoutineEngine {
   public toggleRoutine(id: string): Routine {
     const rt = this.db.getRoutine(id);
     if (!rt) throw new Error('Routine not found');
-    if (!hasCronSchedule(rt))
-      fail('Only routines with a cron schedule have a schedule switch.', 422);
+    const event = rt.triggerKind === 'event';
+    if (!event && !hasCronSchedule(rt))
+      fail('Only routines with a cron schedule or a CI trigger have a switch.', 422);
     const nextEnabled = !rt.enabled;
     const updated: Routine = {
       ...rt,
       enabled: nextEnabled,
-      // Don't catch up on time slots that passed while the schedule was off.
+      // Don't catch up on time slots or CI failures that passed while the routine was off.
       lastScheduledSlot: nextEnabled ? formatMinuteSlot(new Date()) : rt.lastScheduledSlot,
+      dedupeCursor: event && nextEnabled ? undefined : rt.dedupeCursor,
       lastStatus: nextEnabled ? 'Schedule on' : 'Schedule off',
       updatedAt: new Date().toISOString(),
     };
@@ -185,9 +227,10 @@ export class RoutineEngine {
       const now = new Date();
       const currentSlot = formatMinuteSlot(now);
 
-      for (const rt of this.db.listRoutines()) {
-        if (!rt.enabled || !rt.cronExpr || !hasCronSchedule(rt)) continue;
-        if (this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) continue;
+      for (const { id } of this.db.listRoutines()) {
+        // Starting an agent takes a while. The rest may have changed in the meantime.
+        const rt = this.db.getRoutine(id);
+        if (!rt?.enabled || !rt.cronExpr || !hasCronSchedule(rt)) continue;
 
         try {
           // On brand-new scheduled routines with no slot baseline yet, anchor `lastScheduledSlot`
@@ -200,7 +243,7 @@ export class RoutineEngine {
                 lastScheduledSlot: currentSlot,
                 updatedAt: now.toISOString(),
               });
-              await this.invokeRoutine(rt.id, { scheduledSlot: currentSlot, origin: 'routine_cron' });
+              await this.runDue(rt, currentSlot);
             } else {
               this.db.upsertRoutine({
                 ...rt,
@@ -228,10 +271,7 @@ export class RoutineEngine {
                 : `Scheduled Routine firing: "${rt.title}"`,
               level: 'info',
             });
-            await this.invokeRoutine(rt.id, {
-              scheduledSlot: dueSlot,
-              origin: 'routine_cron',
-            });
+            await this.runDue(rt, dueSlot);
           }
         } catch (err) {
           this.db.activity.record(
@@ -246,22 +286,24 @@ export class RoutineEngine {
     }
   }
 
-  private async tickEventsAndChecks() {
+  private async runDue(rt: Routine, slot: string) {
+    if (savesReadings(rt)) this.enqueue(rt, { slot });
+    else await this.invokeRoutine(rt.id, { scheduledSlot: slot, origin: 'routine_cron' });
+  }
+
+  private async tickEvents() {
     if (this.pollingInFlight) return;
     this.pollingInFlight = true;
     try {
       for (const rt of this.db.listRoutines()) {
         if (!rt.enabled || this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) continue;
         try {
-          if (rt.triggerKind === 'event' && rt.eventType === 'github_ci_failure') {
+          if (rt.triggerKind === 'event' && rt.eventType === 'github_ci_failure')
             await this.pollGithubCiRoutine(rt);
-          } else if (rt.triggerKind === 'check' && rt.checkCommand) {
-            await this.evaluateCheckRoutine(rt);
-          }
         } catch (err) {
           this.db.activity.record(
             'Scheduler',
-            `Routine check "${rt.title}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            `CI poll for "${rt.title}" failed: ${err instanceof Error ? err.message : String(err)}`,
             'error'
           );
         }
@@ -274,10 +316,15 @@ export class RoutineEngine {
   private async pollGithubCiRoutine(rt: Routine) {
     const cwd = this.resolveTargetRepo(rt);
     const project = rt.projectId !== 'all' ? this.db.getProject(rt.projectId) : undefined;
-    const repoArg = project?.githubRemote ? `--repo ${project.githubRemote}` : '';
+    const remote = project?.githubRemote?.trim();
+    if (remote && !GITHUB_REMOTE_RE.test(remote)) {
+      this.db.activity.record('Scheduler', 'GitHub CI poll skipped · invalid repository remote', 'warning', rt.projectId);
+      return;
+    }
+    const repoArgs = remote ? ['--repo', remote] : [];
 
-    const res = await execShell(
-      `gh run list ${repoArg} --limit 6 --json databaseId,name,headBranch,headSha,conclusion,status,url`,
+    const res = await execGh(
+      ['run', 'list', ...repoArgs, '--limit', '6', '--json', 'databaseId,name,headBranch,headSha,conclusion,status,url'],
       cwd,
       20_000
     );
@@ -335,16 +382,8 @@ export class RoutineEngine {
     }
 
     const lastSeenId = Number(rt.dedupeCursor) || 0;
-    const newFailures = items
-      .filter(
-        (i) =>
-          i.status === 'completed' &&
-          i.conclusion === 'failure' &&
-          Number(i.databaseId) > lastSeenId
-      )
-      .sort((a, b) => a.databaseId - b.databaseId);
-
-    if (newFailures.length === 0) {
+    const failing = oldestCiFailure(items, lastSeenId);
+    if (!failing) {
       if (maxId > lastSeenId) {
         this.db.upsertRoutine({
           ...rt,
@@ -356,11 +395,10 @@ export class RoutineEngine {
       return;
     }
 
-    const failing = newFailures[newFailures.length - 1];
-    // Update cursor immediately before dispatch so concurrent ticks never double-fire
+    // Consume one failure per poll, keeping newer failures eligible.
     this.db.upsertRoutine({
       ...rt,
-      dedupeCursor: String(Math.max(maxId, failing.databaseId)),
+      dedupeCursor: String(failing.databaseId),
       updatedAt: new Date().toISOString(),
     });
 
@@ -375,11 +413,15 @@ export class RoutineEngine {
       );
     if (duplicateSha) return;
 
-    const logRes = await execShell(
-      `gh run view ${failing.databaseId} ${repoArg} --log-failed`,
+    const runId = Number(failing.databaseId);
+    if (!Number.isSafeInteger(runId) || runId <= 0) return;
+
+    const logRes = await execGh(
+      ['run', 'view', String(runId), ...repoArgs, '--log-failed'],
       cwd,
       25_000
     );
+    if (!this.db.getRoutine(rt.id)) return;
     const trimmedLogs = (
       logRes.output || 'Run `gh run view --log-failed` locally to inspect.'
     ).slice(-4500);
@@ -396,42 +438,157 @@ export class RoutineEngine {
     });
   }
 
-  private async evaluateCheckRoutine(rt: Routine) {
-    if (!rt.checkCommand) return;
-    const cwd = this.resolveTargetRepo(rt);
-    const res = await execShell(rt.checkCommand, cwd, 35_000);
-    if (this.db.getRoutine(rt.id)?.updatedAt !== rt.updatedAt) return;
-    const now = new Date().toISOString();
+  public isRunning(id: string) {
+    return this.active.has(id);
+  }
 
-    if (res.code === 0) {
-      this.db.upsertRoutine({
-        ...rt,
-        lastStatus: `Healthy (${new Date().toLocaleTimeString()})`,
-        updatedAt: now,
-      });
-      return;
-    }
+  /** Runs a command or reads metrics now, saves the result and follows up on a failure. */
+  public measure(id: string, options: MeasureOptions = {}): Promise<RoutineReading | undefined> {
+    return this.active.get(id) ?? this.track(id, this.takeReading(id, options));
+  }
 
-    const outHash = crypto
-      .createHash('sha1')
-      .update(res.output.slice(0, 1200))
-      .digest('hex')
-      .slice(0, 10);
-    if (rt.dedupeCursor === outHash) {
-      return; // Same unfixed check output — don't spam duplicate runs
-    }
+  private enqueue({ id, title }: Routine, options: MeasureOptions = {}) {
+    if (this.active.has(id)) return;
+    const work = this.queue.then(() => this.takeReading(id, options));
+    this.queue = work.catch(() => {});
+    runInBackground(this.db.activity, `Routine "${title}"`, this.track(id, work));
+  }
 
-    this.db.upsertRoutine({
-      ...rt,
-      dedupeCursor: outHash,
-      updatedAt: now,
+  private track(id: string, work: Promise<RoutineReading | undefined>) {
+    const tracked = work.finally(() => {
+      this.active.delete(id);
+      this.broadcast({ type: 'state.updated' });
     });
+    this.active.set(id, tracked);
+    return tracked;
+  }
 
-    await this.invokeRoutine(rt.id, {
-      origin: 'routine_check',
-      templateVars: {
-        OUTPUT: res.output.slice(0, 4000),
-      },
+  /** Starts every command or metrics routine that belongs to a project, or to all of them. */
+  public runAll(projectId: string | undefined, shape: 'command' | 'metrics') {
+    const due = this.db
+      .listRoutines()
+      .filter((r) => r.shape === shape && (!projectId || [r.projectId, projectId].includes('all') || r.projectId === projectId));
+    for (const rt of due) this.enqueue(rt);
+    return due.length;
+  }
+
+  private async takeReading(id: string, { slot, force, followUp = true }: MeasureOptions) {
+    const rt = this.db.getRoutine(id);
+    if (!rt || !savesReadings(rt) || (slot && !rt.enabled)) return;
+    const started = new Date();
+    const projectId = this.projectFor(rt);
+    // Most commands finish at once. Only show the others as running.
+    const slow = setTimeout(() => this.broadcast({ type: 'state.updated' }), 1_000);
+    try {
+      const result = rt.shape === 'metrics' ? await this.readMetrics(rt) : await this.readCommand(rt);
+      const latest = this.db.getRoutine(id);
+      if (!latest) return;
+      const reading: RoutineReading = {
+        id: 'rd-' + crypto.randomUUID(),
+        routineId: id,
+        createdAt: started.toISOString(),
+        ...result,
+      };
+      const passed = reading.status === 'ok';
+      this.db.saveReading(reading);
+      this.recordInvocation(rt, passed ? 'Passed' : 'Failed', reading.createdAt, slot);
+      this.db.activity.record(
+        'Scheduler',
+        (rt.shape === 'metrics' ? 'Metrics ' : 'Command ') +
+          (passed ? 'finished' : rt.shape === 'metrics' ? 'incomplete · check the connections' : 'failed'),
+        passed ? 'info' : 'warning',
+        projectId,
+        Date.now() - started.getTime()
+      );
+      if (followUp && source(latest) === source(rt)) await this.followUp(reading, force);
+      return reading;
+    } finally {
+      clearTimeout(slow);
+    }
+  }
+
+  private projectFor(rt: Routine, repo?: string) {
+    return rt.projectId && rt.projectId !== 'all'
+      ? rt.projectId
+      : this.db.matchProjectForCwd(repo ?? this.resolveTargetRepo(rt));
+  }
+
+  private async readCommand(rt: Routine) {
+    if (!rt.checkCommand) fail('This routine needs a command.', 409);
+    const { ok, output } = await runCommand(rt.checkCommand, this.resolveTargetRepo(rt));
+    const value = parseMeasuredValue(output);
+    return {
+      status: ok ? ('ok' as const) : ('warn' as const),
+      summary: headline(output, ok),
+      measuredValue: value === undefined ? undefined : String(value),
+      rawOutput: clip(output),
+    };
+  }
+
+  private async readMetrics(rt: Routine) {
+    const project = this.db.getProject(rt.projectId);
+    if (!project || !rt.reportSources?.length) fail('Choose a project and at least one metric.', 409);
+    const { snapshot, summary, status } = await productReport(rt.reportSources, {
+      ...reportSettings(project.id, project),
+      period: rt.reportPeriod,
+    });
+    return { status, summary, rawOutput: summary, report: snapshot };
+  }
+
+  // Someone hears about a failure once: when it starts, or when it changes.
+  private async followUp(reading: RoutineReading, force = false) {
+    const rt = this.db.getRoutine(reading.routineId);
+    if (!rt) return;
+    // Each failed CI run is its own event. The CI poll keeps its position in the same field.
+    const remember = (key?: string) => {
+      if (rt.triggerKind !== 'event' && rt.dedupeCursor !== key) this.db.upsertRoutine({ ...rt, dedupeCursor: key });
+    };
+    if (reading.status === 'ok') return remember(undefined);
+    const key = failureKey(reading.rawOutput || reading.summary);
+    if (!force && rt.triggerKind !== 'event' && rt.dedupeCursor === key) return;
+    if (rt.onFail === 'agent') {
+      if (this.db.isBeingFixed(rt.id)) return;
+      remember(key);
+      try {
+        await this.startFix(rt, reading);
+      } catch (err) {
+        // Nobody else would hear about it.
+        this.tell(rt, { ...reading, summary: agentNames[rt.provider] + ' could not start · ' + reading.summary });
+        throw err;
+      }
+    } else if (rt.onFail !== 'save') {
+      remember(key);
+      this.tell(rt, reading);
+    }
+  }
+
+  private async startFix(rt: Routine, reading: RoutineReading) {
+    const { solo, run } = await this.startAgent(rt, fixPrompt(rt, reading), 'routine_fix', 'Failed routine');
+    this.db.saveReading({ ...reading, runId: run?.id ?? solo.id });
+    return solo;
+  }
+
+  /** Asks an agent to fix the latest failure of a command, for someone who was told about it. */
+  public async fix(id: string) {
+    const rt = this.db.getRoutine(id);
+    const failure = rt?.shape === 'command' && this.db.listReadings(id).find((r) => r.status === 'warn');
+    return failure ? this.startFix(rt, failure) : undefined;
+  }
+
+  private tell(rt: Routine, reading: RoutineReading) {
+    for (const item of this.db.listOpenInbox())
+      if (item.routineId === rt.id && item.kind === 'routine_failed') this.db.resolveInboxItem(item.id, 'dismissed');
+    const metrics = rt.shape === 'metrics';
+    this.db.createInboxItem({
+      projectId: this.projectFor(rt),
+      routineId: rt.id,
+      kind: 'routine_failed',
+      categoryLabel: metrics ? 'Metrics incomplete' : 'Routine failed',
+      title: rt.title,
+      summary: reading.summary,
+      primaryAction: metrics ? 'acknowledge' : 'spawn_fix_run',
+      primaryLabel: metrics ? 'Acknowledge' : 'Ask an agent to fix it',
+      repoPath: this.resolveTargetRepo(rt),
     });
   }
 
@@ -464,19 +621,18 @@ export class RoutineEngine {
       templateVars?: Record<string, string>;
     }
   ): Promise<{
-    kind: 'solo' | 'check';
+    kind: 'solo' | 'reading' | 'pipeline';
     solo?: SoloSession;
+    pipeline?: import('@rodeo/protocol').Pipeline;
     run?: RunRecord;
+    reading?: RoutineReading;
   }> {
     const rt = this.db.getRoutine(routineId);
     if (!rt) throw new Error('Routine not found');
+    if (savesReadings(rt)) return { kind: 'reading', reading: await this.measure(rt.id, { force: true }) };
 
     const now = new Date().toISOString();
     const targetRepo = opts?.repoOverride || this.resolveTargetRepo(rt);
-    const projectId =
-      rt.projectId && rt.projectId !== 'all'
-        ? rt.projectId
-        : this.db.matchProjectForCwd(targetRepo);
 
     this.db.activity.record(
       'Scheduler',
@@ -485,112 +641,92 @@ export class RoutineEngine {
         ' · ' +
         (opts?.origin ?? 'routine_manual').replaceAll('_', ' '),
       'info',
-      projectId
+      this.projectFor(rt, targetRepo)
     );
-    // 1. Saved Check routine: run deterministic command and persist to SavedCheckSeries!
-    if (rt.shape === 'saved_check') {
-      const cmd = rt.checkCommand || 'git log -n 3 --oneline && git status --short';
-      const checkOut = await execShell(cmd, targetRepo, 30_000);
-      const firstLine =
-        checkOut.output
-          .split('\n')
-          .map((l) => l.trim())
-          .filter(Boolean)
-          .slice(0, 3)
-          .join(' · ')
-          .slice(0, 180) || 'Check completed (clean)';
+    const origin =
+      opts?.origin ||
+      (rt.triggerKind === 'event'
+        ? 'routine_ci'
+        : rt.triggerKind === 'schedule'
+          ? 'routine_cron'
+          : 'routine_manual');
 
-      const existingSeries = this.db
-        .listSavedChecks()
-        .find((s) => s.routineId === rt.id && s.projectId === projectId);
-      const seriesId = existingSeries?.id ?? 'chk-' + crypto.randomUUID();
-      if (!existingSeries) {
-        this.db.versions.commit(`Created saved check · ${rt.title}`, () =>
-          this.db.upsertSavedCheckSeries({
-            id: seriesId,
-            projectId,
-            routineId: rt.id,
-            title: rt.title,
-            command: cmd,
-            trendSummary: firstLine,
-            lastRunAt: now,
-          })
-        );
-      }
-      const status: 'ok' | 'warn' =
-        checkOut.code !== 0 || /\b(fail|failure|error)\b/i.test(checkOut.output) ? 'warn' : 'ok';
+    const originLabel =
+      origin === 'routine_ci'
+        ? `CI Event${opts?.externalEventId ? ` · ${opts.externalEventId}` : ''}`
+        : origin === 'routine_cron'
+          ? 'Scheduled Routine'
+          : rt.goalId
+            ? 'Goal Cycle'
+            : 'Manual Routine';
 
-      const run: RunRecord = {
-        id: `run-chk-${crypto.randomUUID().slice(0, 8)}`,
-        projectId,
+    // Substitute once so a placeholder inside CI output stays literal.
+    const variables = opts?.templateVars ?? {
+      OUTPUT: '(Invoked manually on demand — inspect current workspace, git diff, and recent logs)',
+    };
+    const expand = (text: string) => text.replace(/\{\{(\w+)\}\}/g, (token, key: string) =>
+      Object.hasOwn(variables, key) ? variables[key] : token
+    );
+
+    // Older saved routines can predate the editor's stage limit.
+    if (rt.shape === 'pipeline' && (rt.steps?.length ?? 0) > maxPipelineStages)
+      fail(`Pipeline routines support up to ${maxPipelineStages} steps.`, 400);
+
+    if (rt.shape === 'pipeline' && rt.steps && rt.steps.length > 1 && this.pipelines) {
+      const stages: import('@rodeo/protocol').PipelineStage[] = rt.steps.map((step, idx) => ({
+        id: `s${idx + 1}`,
+        title: `${idx + 1}. ${step.role}`,
+        kind: 'work',
+        workspacePolicy: rt.workspaceMode === 'worktree' ? 'shared_worktree' : 'readonly',
+        visibility: idx === 0 ? 'blinded' : 'upstream',
+        gate: 'auto',
+        continueRule: 'all_succeeded',
+        status: 'pending',
+        tasks: [
+          {
+            id: `s${idx + 1}-t1`,
+            label: step.role,
+            provider: step.provider,
+            instruction: expand(step.instruction),
+            status: 'queued',
+          },
+        ],
+      }));
+      const objective = expand(rt.promptTemplate || rt.description || rt.title);
+      const { pipeline, run } = this.pipelines.createDraft({
+        projectId: this.projectFor(rt, targetRepo),
         goalId: rt.goalId,
-        routineId: rt.id,
-        sessionKind: 'check',
-        provider: 'shell',
-        origin: opts?.origin || 'routine_cron',
-        originLabel: 'Saved Check Snapshot',
-        title: rt.title,
-        instruction: `$ cd ${targetRepo}\n$ ${cmd}\n\n${checkOut.output}`,
-        status: 'ready',
+        title: opts?.titleOverride || rt.title,
+        objective: objective + await autoMemoryAsync(this.db, this.projectFor(rt, targetRepo), targetRepo, objective),
         repoPath: targetRepo,
-        branchName: 'main',
-        diffStat: status === 'warn' ? 'Anomaly flagged' : 'Healthy',
-        outcomeSummary: firstLine,
-        costUsd: 0,
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.db.upsertRun(run);
-
-      this.db.appendSavedCheckEntry({
-        id: `chke-${crypto.randomUUID().slice(0, 8)}`,
-        seriesId,
-        runId: run.id,
-        summary: firstLine,
-        status,
-        rawOutput: checkOut.output.slice(0, 4000),
-        createdAt: now,
+        pattern: 'sequential',
+        stages,
+        workspacePolicy: rt.workspaceMode === 'worktree' ? 'isolated_worktrees' : 'readonly',
+        origin,
+        originLabel,
+        routineId: rt.id,
+        routineGateMode: rt.gateMode,
+        externalEventId: opts?.externalEventId,
       });
-
-      this.db.activity.record(
-        'Checks',
-        status === 'warn' ? 'Routine check flagged an anomaly' : 'Routine check passed',
-        status === 'warn' ? 'warning' : 'info',
-        projectId,
-        Date.now() - Date.parse(now)
-      );
-      if (status === 'warn') {
-        this.db.createInboxItem({
-          projectId,
-          routineId: rt.id,
-          runId: run.id,
-          kind: 'check_digest',
-          categoryLabel: 'Saved Check Anomaly',
-          title: rt.title,
-          summary: firstLine,
-          primaryAction: 'spawn_fix_run',
-          primaryLabel: 'Spawn Fix Run',
-          repoPath: targetRepo,
-        });
+      if (pipeline.status === 'running') {
+        runInBackground(this.db.activity, `Routine pipeline ${pipeline.id}`, this.pipelines.execute(pipeline.id));
       }
-
       this.recordInvocation(
         rt,
-        `Saved snapshot (${new Date().toLocaleTimeString()})`,
+        `Pipeline → ${pipeline.id}`,
         now,
         opts?.scheduledSlot
       );
       this.broadcast({ type: 'state.updated' });
-      return { kind: 'check', run };
+      return { kind: 'pipeline', pipeline, run: this.db.getRun(run.id) ?? run };
     }
 
-    // 2. Multi-step routines ran as swarms, which were removed. Pipelines replace them.
-    if (rt.shape === 'pipeline' && rt.steps && rt.steps.length > 1) {
-      throw new Error('Multi-step routines are no longer supported. Create a Pipeline instead.');
-    }
-
-    // 3. Blueprint or Single Solo Prompt Routine
-    let prompt = rt.promptTemplate;
+    // 2. Blueprint, fallback step playbook, or Single Solo Prompt Routine
+    let prompt =
+      rt.shape === 'pipeline' && rt.steps && rt.steps.length > 1
+        ? (rt.promptTemplate ? rt.promptTemplate + '\n\n' : '') +
+          rt.steps.map((s, idx) => `### Step ${idx + 1} (${s.role})\n${s.instruction}`).join('\n\n')
+        : rt.promptTemplate;
     if (rt.shape === 'blueprint' && rt.blueprint) {
       const priorLedger = this.db.buildGoalLedgerPromptContext(rt.goalId);
       prompt = compileRsiBlueprint(
@@ -599,52 +735,14 @@ export class RoutineEngine {
         opts?.focusOverride,
         priorLedger
       );
-    } else if (opts?.templateVars) {
-      for (const [k, v] of Object.entries(opts.templateVars)) {
-        prompt = prompt.replaceAll(`{{${k}}}`, v);
-      }
     } else {
-      prompt = prompt.replace(
-        '{{OUTPUT}}',
-        '(Invoked manually on demand — inspect current workspace, git diff, and recent logs)'
-      );
+      prompt = expand(prompt);
     }
 
-    const origin =
-      opts?.origin ||
-      (rt.triggerKind === 'event'
-        ? 'routine_ci'
-        : rt.triggerKind === 'schedule'
-          ? 'routine_cron'
-          : rt.triggerKind === 'check'
-            ? 'routine_check'
-            : 'routine_manual');
-
-    const originLabel =
-      origin === 'routine_ci'
-        ? `CI Event${opts?.externalEventId ? ` · ${opts.externalEventId}` : ''}`
-        : origin === 'routine_cron'
-          ? 'Scheduled Routine'
-          : origin === 'routine_check'
-            ? 'Check Trigger'
-            : rt.goalId
-              ? 'Goal Cycle'
-              : 'Manual Routine';
-
-    const solo = await this.orchestrator.dispatchSolo({
-      provider: rt.provider,
-      title: opts?.titleOverride || rt.title,
-      prompt,
-      repoPath: targetRepo,
-      useWorktree: rt.workspaceMode === 'worktree',
-      autonomyMode: 'autonomous',
-      projectId,
-      goalId: rt.goalId,
-      routineId: rt.id,
-      runOrigin: origin,
-      runOriginLabel: originLabel,
-      gateMode: rt.gateMode,
-      externalEventId: opts?.externalEventId,
+    const { solo, run } = await this.startAgent(rt, prompt, origin, originLabel, {
+      repo: targetRepo,
+      title: opts?.titleOverride,
+      event: opts?.externalEventId,
     });
 
     this.recordInvocation(
@@ -655,118 +753,39 @@ export class RoutineEngine {
     );
     this.broadcast({ type: 'state.updated' });
 
-    return { kind: 'solo', solo, run: this.db.getRun(solo.id) };
+    return { kind: 'solo', solo, run };
   }
 
-  // Clue refresh must never fall through to a command or dispatch a linked routine.
-  async refreshReport(series: SavedCheckSeries) {
-    if (!series.reportSources?.length || series.command || series.routineId)
-      fail('Choose a standalone metrics report.', 409);
-    return this.runStandalone(series);
+  private async startAgent(
+    rt: Routine,
+    prompt: string,
+    origin: RunRecord['origin'],
+    label: string,
+    options: { repo?: string; title?: string; event?: string } = {}
+  ) {
+    const solo = await this.orchestrator.dispatchSolo({
+      provider: rt.provider,
+      title: options.title || rt.title,
+      prompt,
+      repoPath: options.repo ?? this.resolveTargetRepo(rt),
+      useWorktree: rt.workspaceMode === 'worktree',
+      autonomyMode: 'autonomous',
+      projectId: this.projectFor(rt, options.repo),
+      goalId: rt.goalId,
+      routineId: rt.id,
+      runOrigin: origin,
+      runOriginLabel: label,
+      gateMode: rt.gateMode,
+      externalEventId: options.event,
+    });
+    return { solo, run: this.db.getRun(solo.id) };
   }
 
-  private async runStandalone(series: SavedCheckSeries) {
-    const proj = this.db.getProject(series.projectId);
-    if (!proj) fail('Check project is unavailable.', 409);
-    const createdAt = new Date().toISOString();
-    let measurements: ReportSnapshot | undefined;
-    let summary: string, status: 'ok' | 'warn', rawOutput: string;
-    if (series.reportSources) {
-      const settings = reportSettings(series.projectId, proj);
-      const connections = reportConnections(settings);
-      const providers = new Set(
-        series.reportSources
-          .map((s) => (s === 'chatSessions' ? connections.ga4 : connections[s]))
-          .filter(Boolean)
-      );
-      this.db.activity.record(
-        'Checks',
-        'Collecting metrics · ' + ([...providers].join(', ') || 'No connections configured'),
-        'info',
-        proj.id
-      );
-      const report = await productReport(series.reportSources, {
-        ...settings,
-        period: series.reportPeriod,
-      });
-      measurements = report.snapshot;
-      summary = rawOutput = report.summary;
-      status = report.status;
-    } else {
-      if (!series.command) fail('This check needs a command or reporting sources.', 409);
-      const root = series.targetRepo ?? proj.primaryRepo;
-      if (!proj.repos.includes(root))
-        fail('The saved check repository no longer belongs to this project.', 409);
-      this.db.activity.record('Checks', 'Running saved command', 'info', proj.id);
-      const out = await execShell(series.command, root, 25000);
-      status = out.code === 0 ? 'ok' : 'warn';
-      rawOutput = out.output.slice(0, 4000);
-      summary =
-        rawOutput
-          .split('\n')
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .slice(0, 3)
-          .join(' · ')
-          .slice(0, 180) || (status === 'ok' ? 'Clean' : 'Command failed');
-    }
-    this.db.activity.record(
-      'Checks',
-      status === 'warn'
-        ? series.reportSources
-          ? 'Report incomplete · check source availability'
-          : 'Saved command returned a warning'
-        : 'Saved check completed',
-      status === 'warn' ? 'warning' : 'info',
-      proj.id,
-      Date.now() - Date.parse(createdAt)
-    );
-    const entry: SavedCheckEntry = {
-      id: 'chke-' + crypto.randomUUID(),
-      seriesId: series.id,
-      report: measurements,
-      summary,
-      status,
-      rawOutput,
-      createdAt,
-    };
-    this.db.appendSavedCheckEntry(entry);
-    this.broadcast({ type: 'state.updated' });
-    return entry;
-  }
-
-  public async runProjectChecksNow(projectId?: string, checkId?: string): Promise<number> {
-    const checks = this.db
-      .listSavedChecks()
-      .filter((s) => !projectId || projectId === 'all' || s.projectId === projectId);
-    const routines = this.db
-      .listRoutines()
-      .filter(
-        (r) =>
-          r.shape === 'saved_check' &&
-          (!projectId || projectId === 'all' || r.projectId === projectId)
-      );
-    if (checkId) {
-      const check = checks.find((s) => s.id === checkId);
-      if (!check) fail('Saved check not found.', 404);
-      const linked = routines.find(
-        (r) =>
-          r.id === check.routineId && (r.projectId === check.projectId || r.projectId === 'all')
-      );
-      if (linked) await this.invokeRoutine(linked.id, { origin: 'routine_manual' });
-      else await this.runStandalone(check);
-      return 1;
-    }
-    let count = 0;
-    for (const routine of routines) {
-      await this.invokeRoutine(routine.id, { origin: 'routine_manual' });
-      count++;
-    }
-    for (const check of checks) {
-      if (check.routineId && routines.some((r) => r.id === check.routineId)) continue;
-      await this.runStandalone(check);
-      count++;
-    }
-    return count;
+  // A Problem reads fresh numbers. It must never run a command, send an Inbox item or start an agent.
+  async refreshReport(rt: Routine) {
+    if (rt.shape !== 'metrics') fail('Choose a metrics report.', 409);
+    const reading = await this.measure(rt.id, { followUp: false });
+    if (!reading) fail('This report is no longer available.', 409);
+    return reading;
   }
 }

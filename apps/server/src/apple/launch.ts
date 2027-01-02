@@ -1,35 +1,26 @@
-import { execFile, spawn } from 'node:child_process';
+import { containerRunner, RunnerError } from '../containerRunner.js';
 import { once } from 'node:events';
-import { existsSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
-import { homedir } from 'node:os';
-import { join, extname } from 'node:path';
+import { basename, dirname, join, extname } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { promisify } from 'node:util';
 import type { ProviderId } from '@rodeo/protocol';
-import { modelAccess, publicProxy, sessionProxy } from './gateway.js';
+import { configureCodexProxy, modelAccess, packageProxy, publicProxy, sessionProxy } from './gateway.js';
 import { assertVolume, type Account } from './profiles.js';
 import { signInBridge } from './signinBridge.js';
 import { applyCandidate, snapshot } from './workspace.js';
 
-const image = 'rodeo-agent:v1';
-const exec = promisify(execFile);
-const setup = 'Apple isolation unavailable. Run npx rdo.run setup:apple and check container system status.';
-const minimalEnv = () => ({
-  HOME: homedir(),
-  PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-  TMPDIR: process.env.TMPDIR,
-});
+// Package managers the guest installs with before it runs a check.
+const installers = new Set(['npm', 'pnpm', 'yarn', 'bun']);
 
-function containerCLI() {
-  const cli = [
-    join(homedir(), '.local/share/rodeo/apple-container/bin/container'),
-    '/usr/local/bin/container',
-    '/opt/homebrew/bin/container',
-  ].find((bin) => existsSync(bin));
-  if (!cli || process.platform !== 'darwin' || process.arch !== 'arm64') throw Error(setup);
-  return cli;
+// The read-only mount starts below the private (0700) staging root.
+async function stageFile(source: string | URL, target: string) {
+  await copyFile(source, target);
+  await chmod(target, 0o644);
+}
+
+export function inputFilePath(file: string, index: number, input = '/input') {
+  return join(input, 'file-' + (index + 1), basename(file));
 }
 
 export type Task = {
@@ -43,17 +34,22 @@ export type Task = {
       patch?: boolean;
       probe?: boolean;
       noWorkspace?: boolean;
+      offline?: boolean;
       session?: string;
       schema?: string;
       reply?: string;
       images?: string[];
+      files?: string[];
     }
   | {
       kind: 'check';
       repo: string;
       bin: string;
       batch?: { command: string; bin: string; args: string[] }[];
+      // Install the project's packages first, whatever the commands are.
+      install?: boolean;
     }
+  | { kind: 'guestSolo'; workspace: Server; provider: ProviderId; model: Server }
   | { kind: 'browser'; onConnect: (socket: Socket) => void }
 );
 
@@ -69,69 +65,32 @@ type Internal = { args: string[]; signal?: AbortSignal } & (
       responded?: () => void;
       open?: (url: string) => Promise<void>;
     }
-  | { kind: 'workspace'; repo: string; patch?: boolean; images?: string[]; allowImport: () => boolean }
+  | {
+      kind: 'workspace';
+      repo: string;
+      patch?: boolean;
+      offline?: boolean;
+      images?: string[];
+      files?: string[];
+      allowImport: () => boolean;
+    }
 );
 
 export async function manageVolume(provider: Account, volume: string, action: 'create' | 'delete') {
   assertVolume(provider, volume);
-  const cli = containerCLI();
-  const opts = { env: minimalEnv(), timeout: 30000 };
-  if (action === 'delete') {
-    await exec(cli, ['volume', 'delete', volume], opts);
-    return;
-  }
-  await exec(cli, ['image', 'inspect', image], opts).catch(() => {
-    throw Error(setup);
-  });
-  await exec(cli, ['volume', 'create', '-s', '512M', volume], opts);
-  try {
-    // One empty disk, no network or host mounts. Only initialize its owner.
-    await exec(
-      cli,
-      [
-        'run',
-        '--rm',
-        '--progress',
-        'none',
-        '--network',
-        'none',
-        '--user',
-        'root',
-        '-v',
-        volume + ':/account',
-        image,
-        'install',
-        '-d',
-        '-m',
-        '0700',
-        '-o',
-        '1000',
-        '-g',
-        '1000',
-        '/account/home',
-      ],
-      opts
-    );
-  } catch (e) {
-    await exec(cli, ['volume', 'delete', volume], opts).catch(() => {});
-    throw e;
-  }
+  await containerRunner().volume(action, volume);
 }
 
 export async function launch(task: Task | Internal) {
   task.signal?.throwIfAborted();
-  const cli = containerCLI();
-  const env = minimalEnv();
-  // Never auto-pull a missing image from a public registry.
-  await exec(cli, ['image', 'inspect', image], { env, timeout: 10000 }).catch(() => {
-    throw Error(setup);
-  });
+  const runner = containerRunner();
+  await runner.check(task.signal);
   const name = 'rodeo-' + randomUUID();
   const root = await mkdtemp('/tmp/rodeo-vm-');
   const input = join(root, 'input');
   const servers: Server[] = [];
   const sockets = new Set<Socket>();
-  const volumes = ['-v', input + ':/input:ro'];
+  const channels: string[] = [];
   const expose = async (id: string, server: Server) => {
     servers.push(server);
     const path = join(root, id);
@@ -142,9 +101,9 @@ export async function launch(task: Task | Internal) {
       sock.once('close', () => sockets.delete(sock));
     });
     await once(server.listen(path), 'listening');
-    // The parent is private to this macOS user. VM sockets are owned by guest root.
+    // The parent is private to the host user. Guest and host UIDs can differ.
     await chmod(path, 0o666);
-    volumes.push('-v', path + ':/run/' + id);
+    channels.push(id);
   };
   let bridge: ReturnType<typeof signInBridge> | undefined;
   const cleanup = async () => {
@@ -155,9 +114,13 @@ export async function launch(task: Task | Internal) {
   };
   try {
     await mkdir(input);
-    await copyFile(new URL('./guest.cjs', import.meta.url), join(input, 'guest.cjs'));
+    await chmod(input, 0o755);
+    await stageFile(new URL('./guest.cjs', import.meta.url), join(input, 'guest.cjs'));
     // Closing the server (including unexpected exit) tears down the guest.
-    const lifetime = createServer();
+    let started = false;
+    const lifetime = createServer(() => {
+      started = true;
+    });
     // A large checkout can take longer than the client's MCP startup timeout.
     // Only start the signed-in client once the workspace can service a request.
     const ready = new Promise<void>((resolve) => {
@@ -172,14 +135,22 @@ export async function launch(task: Task | Internal) {
     if (task.kind === 'browser') {
       spec.browser = true;
       await expose('browser', createServer(task.onConnect));
+    } else if (task.kind === 'guestSolo') {
+      // The agent sees only a fresh client directory and the two fixed services.
+      // Never stage a checkout, import a patch or mount a provider profile.
+      spec.bin = task.provider;
+      spec.guestSolo = true;
+      if (task.provider === 'codex') configureCodexProxy(args);
+      await stageFile(new URL('./relay.cjs', import.meta.url), join(input, 'relay.cjs'));
+      await expose('model', task.model);
+      await expose('workspace', task.workspace);
     } else if (task.kind === 'account') {
       assertVolume(task.provider, task.volume);
-      await exec(cli, ['volume', 'inspect', task.volume], { env, timeout: 10000 });
-      volumes.push('-v', task.volume + ':/account');
+      await runner.volume('inspect', task.volume);
       spec.action = task.action;
       spec.bin = task.provider;
       for (const file of ['account.cjs', 'relay.cjs'])
-        await copyFile(new URL('./' + file, import.meta.url), join(input, file));
+        await stageFile(new URL('./' + file, import.meta.url), join(input, file));
       await expose('web', publicProxy(task.provider));
       if (task.action === 'login') {
         bridge = signInBridge(task.provider, task.opened ?? (() => {}), task.open, task.responded);
@@ -196,21 +167,36 @@ export async function launch(task: Task | Internal) {
       const noWorkspace = task.kind === 'agent' && !!task.noWorkspace && !patch;
       if (noWorkspace) {
         await mkdir(join(input, 'project'));
+        await chmod(join(input, 'project'), 0o755);
         spec.noWorkspace = true;
       } else {
         const staged = await snapshot(task.repo, join(input, 'project'), patch, task.signal);
         copied = staged.copied;
         if (staged.assets.length) spec.assets = staged.assets;
       }
-      await expose('web', publicProxy(task.kind === 'check' ? 'offline' : undefined));
+      if (task.kind === 'check') {
+        const bins = [task.bin, ...(task.batch ?? []).map((item) => item.bin)];
+        const packages =
+          task.install || bins.some((bin) => installers.has(bin)) ? packageProxy() : undefined;
+        await expose('web', packages?.server ?? publicProxy('offline'));
+        // The guest reports that its install ended and waits for this answer
+        // before it runs any command.
+        lifetime.once('connection', (socket) =>
+          socket.once('data', () => {
+            packages?.close();
+            socket.write('offline');
+          })
+        );
+      } else await expose('web', publicProxy(task.offline ? 'offline' : undefined));
       if (task.kind === 'check') {
         spec.check = true;
         spec.bin = task.bin;
         if (task.batch?.length) spec.batch = task.batch;
+        if (task.install) spec.install = true;
       } else if (task.kind === 'workspace') {
         spec.workspace = true;
         spec.patch = patch;
-        await copyFile(new URL('./workspace.cjs', import.meta.url), join(input, 'workspace.cjs'));
+        await stageFile(new URL('./workspace.cjs', import.meta.url), join(input, 'workspace.cjs'));
       } else {
         spec.bin = task.provider;
         spec.patch = patch;
@@ -218,7 +204,7 @@ export async function launch(task: Task | Internal) {
           await expose('session', sessionProxy(task.session));
           spec.session = true;
         }
-        if (task.schema) await copyFile(task.schema, join(input, 'schema.json'));
+        if (task.schema) await stageFile(task.schema, join(input, 'schema.json'));
         spec.reply = !!task.reply;
         const access = await modelAccess(task.provider, args);
         spec.env = access.env;
@@ -229,8 +215,17 @@ export async function launch(task: Task | Internal) {
       }
       if (task.kind !== 'check' && task.images?.length) {
         await mkdir(join(input, 'images'));
+        await chmod(join(input, 'images'), 0o755);
         for (const [index, file] of task.images.entries()) {
-          await copyFile(file, join(input, 'images', String(index) + extname(file)));
+          await stageFile(file, join(input, 'images', String(index) + extname(file)));
+        }
+      }
+      if (task.kind !== 'check' && task.files) {
+        for (const [index, file] of task.files.entries()) {
+          const target = inputFilePath(file, index, input);
+          await mkdir(dirname(target));
+          await chmod(dirname(target), 0o755);
+          await stageFile(file, target);
         }
       }
       if (patch || spec.reply || spec.check) {
@@ -245,55 +240,33 @@ export async function launch(task: Task | Internal) {
       }
     }
     await writeFile(join(input, 'task.json'), JSON.stringify(spec));
+    await chmod(join(input, 'task.json'), 0o644);
     task.signal?.throwIfAborted();
-    const child = spawn(
-      cli,
-      [
-        'run',
-        '--rm',
-        '--progress',
-        'none',
-        '--name',
-        name,
-        '--network',
-        'none',
-        '--cap-drop',
-        'ALL',
-        '--user',
-        'node',
-        '--cpus',
-        '2',
-        '--memory',
-        '4g',
-        '--init',
-        '-i',
-        ...volumes,
-        image,
-        'node',
-        '/input/guest.cjs',
-      ],
-      { env, detached: true, stdio: 'pipe' }
-    );
+    const child = runner.run(name, root, channels, task.kind === 'account' ? task.volume : undefined);
     let cancelled = false;
     const cancel = () => {
+      if (cancelled) return;
       cancelled = true;
       for (const socket of sockets) socket.destroy();
-      child.kill('SIGTERM');
+      runner.cancel(child);
     };
     task.signal?.addEventListener('abort', cancel, { once: true });
-    child.on('error', () => {
-      cancelled = true;
+    child.stdin.on('error', () => {});
+    let failed = false;
+    child.once('error', () => {
+      failed = true;
     });
     const finished = new Promise<{ changed: boolean; output?: Buffer }>((resolve, reject) => {
       child.once('close', (code, signal) => {
         task.signal?.removeEventListener('abort', cancel);
         const finish = async () => {
-          if (signal || cancelled || code !== 0 || child.killed) {
-            await exec(cli, ['delete', '--force', name], { env, timeout: 10000 }).catch(() => {});
+          if (failed || signal || cancelled || code !== 0 || child.killed) {
+            await runner.remove(name);
+            if (!cancelled && (failed || !started)) throw new RunnerError(runner.setup);
             return { changed: false };
           }
           if ((spec.check || spec.reply || spec.patch) && !result)
-            throw Error('Apple VM returned no result.');
+            throw new RunnerError('The isolated runner returned no result. ' + runner.setup);
           if (task.kind === 'workspace' && task.patch) {
             if (!task.allowImport()) throw Error('Workspace stopped before the agent completed.');
             await applyCandidate(task.repo, result!, copied, join(input, 'project'));
@@ -325,7 +298,9 @@ export function receiveResult(socket: Socket, limit: number, done: (data: Buffer
   let headerBytes = 0;
   let payload: Buffer | undefined;
   let received = 0;
-  socket.setTimeout(30000, () => socket.destroy());
+  // A verifier reserves the connection before installation. Start the frame
+  // timeout only once it begins writing its result.
+  socket.once('data', () => socket.setTimeout(30000, () => socket.destroy()));
   socket.on('data', function read(chunk: Buffer) {
     if (!payload) {
       const n = chunk.copy(header, headerBytes);

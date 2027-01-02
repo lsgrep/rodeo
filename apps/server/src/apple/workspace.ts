@@ -1,15 +1,36 @@
 import { execFile, spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { copyFile, lstat, mkdir, realpath } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { chmod, copyFile, lstat, mkdir, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const maxPatch = 16 * 1024 * 1024;
+const stageConcurrency = 32;
+
+async function mapConcurrent<T>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<void>) {
+  if (!items.length) return;
+  let next = 0;
+  let failure: unknown;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (failure === undefined) {
+      const index = next++;
+      if (index >= items.length) return;
+      try {
+        await fn(items[index]);
+      } catch (err) {
+        if (failure === undefined) failure = err;
+        return;
+      }
+    }
+  });
+  await Promise.all(workers);
+  if (failure !== undefined) throw failure;
+}
 
 // Never follow a worktree link into the host. Ignored local configuration,
-// the Git object store and the linked worktree's .git pointer stay on the Mac.
-function eligible(file: string) {
+// the Git object store and the linked worktree's .git pointer stay on the host.
+export function eligible(file: string) {
   return (
     !!file &&
     !/[\\:\x00-\x1f]/.test(file) &&
@@ -39,7 +60,7 @@ async function git(repo: string, args: string[]) {
 export async function snapshot(repo: string, dest: string, requireWorktree: boolean, signal?: AbortSignal) {
   const root = await realpath(repo);
   const top = (await git(root, ['rev-parse', '--show-toplevel'])).trim();
-  if (root !== (await realpath(top))) throw Error('Apple isolation requires a Git project root.');
+  if (root !== (await realpath(top))) throw Error('Isolation requires a Git project root.');
   const worktree = (await lstat(join(root, '.git'))).isFile();
   if (requireWorktree && !worktree) throw Error('Implementation requires a separate Rodeo worktree.');
   if (worktree) {
@@ -53,23 +74,27 @@ export async function snapshot(repo: string, dest: string, requireWorktree: bool
     '--cached',
     ...(worktree ? ['--others', '--exclude-standard'] : []),
   ]);
+  const candidates = [...new Set(list.split('\0'))].filter(eligible);
   const files = new Map<string, number>();
+  const executable = new Set<string>();
   let bytes = 0;
-  for (const file of new Set(list.split('\0'))) {
+  await mapConcurrent(candidates, stageConcurrency, async (file) => {
     signal?.throwIfAborted();
-    if (!eligible(file)) continue;
     const source = join(root, file);
     const stat = await lstat(source).catch((e) => {
       if (e.code !== 'ENOENT') throw e;
     });
-    if (!stat?.isFile() || (await realpath(source)) !== source) continue;
-    bytes += stat.size;
-    if (bytes > 8 * 1024 ** 3 || files.size >= 50000)
+    if (!stat?.isFile() || (await realpath(source)) !== source) return;
+    const nextBytes = bytes + stat.size;
+    if (nextBytes > 8 * 1024 ** 3 || files.size >= 50000) {
       throw Error('Project snapshot exceeds 8 GiB or 50,000 files.');
+    }
+    bytes = nextBytes;
     files.set(file, stat.size);
-  }
+    if (stat.mode & 0o111) executable.add(file);
+  });
   // Keep the working copy and its Git object store small for media-heavy
-  // projects. The VM links only to immutable *staged copies*, never the Mac repo.
+  // projects. The VM links only to immutable *staged copies*, never the host repo.
   const assets: string[] = [];
   if (bytes > 1024 ** 3) {
     for (const [file, size] of files) {
@@ -80,19 +105,38 @@ export async function snapshot(repo: string, dest: string, requireWorktree: bool
     if (bytes > 1024 ** 3) throw Error('Project snapshot exceeds 1 GiB excluding media.');
   }
   await mkdir(dest);
-  const dirs = new Set<string>([dest]);
+  // Docker bind mounts preserve host permissions. Normalize only staged copies
+  // below the private root so uid 1000 can read even a checkout made with umask 077.
+  await chmod(dest, 0o755);
+  const dirsByDepth = new Map<number, Set<string>>();
   for (const file of files.keys()) {
+    const parts = file.split('/');
+    let rel = '';
+    for (let depth = 1; depth < parts.length; depth++) {
+      rel = rel ? `${rel}/${parts[depth - 1]}` : parts[depth - 1];
+      let group = dirsByDepth.get(depth);
+      if (!group) {
+        group = new Set<string>();
+        dirsByDepth.set(depth, group);
+      }
+      group.add(join(dest, rel));
+    }
+  }
+  for (const depth of [...dirsByDepth.keys()].sort((a, b) => a - b)) {
+    await mapConcurrent([...dirsByDepth.get(depth)!], stageConcurrency, async (dir) => {
+      signal?.throwIfAborted();
+      await mkdir(dir);
+      await chmod(dir, 0o755);
+    });
+  }
+  await mapConcurrent([...files.keys()], stageConcurrency, async (file) => {
     signal?.throwIfAborted();
     const source = join(root, file);
     const target = join(dest, file);
-    const dir = dirname(target);
-    if (!dirs.has(dir)) {
-      await mkdir(dir, { recursive: true });
-      dirs.add(dir);
-    }
     if ((await realpath(source)) !== source) throw Error('Project file changed during snapshot.');
     await copyFile(source, target, constants.COPYFILE_FICLONE);
-  }
+    await chmod(target, executable.has(file) ? 0o755 : 0o644);
+  });
   return { copied: new Set(files.keys()), assets };
 }
 

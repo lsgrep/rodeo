@@ -1,3 +1,4 @@
+import { uiText } from '../workspaceText';
 import { Orbit } from './ActivityMotion';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -45,7 +46,7 @@ function InventoryCard({
             <span data-state={item.status}>{item.status}</span>
           </li>
         ))}
-        {matches.length === 0 && <li>{query ? 'No matches' : 'None detected'}</li>}
+        {matches.length === 0 && <li>{query ? uiText('No matches') : uiText('None detected')}</li>}
       </ul>
       {!query && entries.length > 4 && (
         <Button
@@ -54,7 +55,7 @@ function InventoryCard({
           aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}
         >
-          {expanded ? 'Show fewer' : 'Show all ' + entries.length}
+          {expanded ? uiText('Show fewer') : 'Show all ' + entries.length}
         </Button>
       )}
     </section>
@@ -93,27 +94,27 @@ export function ToolInventory({ revision }: { revision: number }) {
       status: path ? 'Found' : 'Missing',
     })) ?? [];
   return (
-    <section className="inventory" aria-busy={loading} aria-label="Local environment">
+    <section className="inventory" aria-busy={loading} aria-label={uiText('Local environment')}>
       <div className="system-line system-heading">
-        <h3>Local environment</h3>
+        <h3>{uiText('Local environment')}</h3>
         <label>
           <RodeoIcon name="search" size={14} />
           <Input
             type="search"
-            aria-label="Filter skills, MCP servers and tools"
+            aria-label={uiText('Filter skills, MCP servers and tools')}
             value={filter}
-            placeholder="Filter by name, source or status"
+            placeholder={uiText('Filter by name, source or status')}
             onChange={(event) => setFilter(event.target.value)}
           />
         </label>
       </div>
-      {loading && <p role="status"><Orbit /> Scanning local files…</p>}
-      {error && <p role="alert">Couldn’t refresh the inventory. Use Refresh to retry.</p>}
+      {loading && <p role="status"><Orbit /> {uiText('Scanning local files…')}</p>}
+      {error && <p role="alert">{uiText('Couldn’t refresh the inventory. Use Refresh to retry.')}</p>}
       {inventory && (
         <>
           <div className="quota-grid">
             <InventoryCard
-              title="Skills"
+              title={uiText('Skills')}
               icon="spark"
               entries={inventory.skills}
               query={query}
@@ -122,7 +123,7 @@ export function ToolInventory({ revision }: { revision: number }) {
               }
             />
             <InventoryCard
-              title="MCP servers"
+              title={uiText('MCP servers')}
               icon="branch"
               query={query}
               summary={
@@ -134,7 +135,7 @@ export function ToolInventory({ revision }: { revision: number }) {
               }))}
             />
             <InventoryCard
-              title="Command-line tools"
+              title={uiText('Command-line tools')}
               icon="terminal"
               query={query}
               summary={tools.filter((t) => t.status === 'Found').length + ' found'}
@@ -142,9 +143,7 @@ export function ToolInventory({ revision }: { revision: number }) {
             />
           </div>
           <p>
-            Rodeo reads local configuration and executable paths. MCP connections are untested.
-            Cached plugins may be inactive.
-          </p>
+            {uiText('Rodeo reads local configuration and executable paths. MCP connections are untested. Cached plugins may be inactive.')}</p>
           {inventory.warnings.map((warning) => (
             <p role="alert" key={warning}>
               {warning}

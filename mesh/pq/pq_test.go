@@ -16,7 +16,8 @@ func newDevice(id string) device {
 	return device{id, pub, priv}
 }
 
-func (d device) sign(m []byte) []byte { return ed25519.Sign(d.priv, m) }
+func (d device) sign(m []byte) []byte       { return ed25519.Sign(d.priv, m) }
+func (d device) verify(m, sig []byte) bool { return ed25519.Verify(d.pub, m, sig) }
 
 func TestBothSidesDeriveTheSameFreshKey(t *testing.T) {
 	a, b := newDevice("a"), newDevice("b")
@@ -24,11 +25,11 @@ func TestBothSidesDeriveTheSameFreshKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reply, responderKey, err := Respond(b.id, a.id, offer, a.pub, b.sign)
+	reply, responderKey, err := Respond(b.id, a.id, offer, a.verify, b.sign)
 	if err != nil {
 		t.Fatal(err)
 	}
-	initiatorKey, err := init.Finish(reply, b.pub)
+	initiatorKey, err := init.Finish(reply, b.verify)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,8 +38,8 @@ func TestBothSidesDeriveTheSameFreshKey(t *testing.T) {
 	}
 
 	again, offer2, _ := Start(a.id, b.id, 2, a.sign)
-	reply2, _, _ := Respond(b.id, a.id, offer2, a.pub, b.sign)
-	next, err := again.Finish(reply2, b.pub)
+	reply2, _, _ := Respond(b.id, a.id, offer2, a.verify, b.sign)
+	next, err := again.Finish(reply2, b.verify)
 	if err != nil || next == initiatorKey {
 		t.Fatalf("rotation reused the key: %v", err)
 	}
@@ -48,19 +49,19 @@ func TestForgedOrMisdirectedMessagesFail(t *testing.T) {
 	a, b, mallory := newDevice("a"), newDevice("b"), newDevice("m")
 	init, offer, _ := Start(a.id, b.id, 1, a.sign)
 
-	if _, _, err := Respond(b.id, a.id, offer, mallory.pub, b.sign); err == nil {
+	if _, _, err := Respond(b.id, a.id, offer, mallory.verify, b.sign); err == nil {
 		t.Fatal("accepted an offer under the wrong device key")
 	}
-	if _, _, err := Respond("c", a.id, offer, a.pub, b.sign); err == nil {
+	if _, _, err := Respond("c", a.id, offer, a.verify, b.sign); err == nil {
 		t.Fatal("accepted an offer meant for another device")
 	}
-	forged, _, _ := Respond(b.id, a.id, offer, a.pub, mallory.sign)
-	if _, err := init.Finish(forged, b.pub); err == nil {
+	forged, _, _ := Respond(b.id, a.id, offer, a.verify, mallory.sign)
+	if _, err := init.Finish(forged, b.verify); err == nil {
 		t.Fatal("accepted a reply signed by someone else")
 	}
-	reply, _, _ := Respond(b.id, a.id, offer, a.pub, b.sign)
+	reply, _, _ := Respond(b.id, a.id, offer, a.verify, b.sign)
 	reply.Epoch++
-	if _, err := init.Finish(reply, b.pub); err == nil {
+	if _, err := init.Finish(reply, b.verify); err == nil {
 		t.Fatal("accepted a reply for another epoch")
 	}
 }

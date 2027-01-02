@@ -1,8 +1,10 @@
 import { launchPromptBlocks, type RunRecord } from '@rodeo/protocol';
 import type { RodeoDb } from '../db/database.js';
+import { withoutMemory } from './memoryRecall.js';
 
 // Keep the original request and pasted text, without recursively sharing earlier attachments.
 function withoutReferences(text: string) {
+  text = withoutMemory(text);
   if (!text.includes(launchPromptBlocks.references)) return text;
   return text.split(launchPromptBlocks.references).map((chunk, i) => {
     if (!i) return chunk;

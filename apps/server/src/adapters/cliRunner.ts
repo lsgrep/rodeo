@@ -1,10 +1,19 @@
-import { startAppleRun } from '../apple/environment.js';
+import { projectMcpArgs } from '../db/projectMcp.js';
+import { ContextTracker } from '../discovery/contextWindow.js';
+import { waitForAgyLaunch } from '../services/agyLaunch.js';
+import { startIsolatedRun } from '../apple/environment.js';
+import { inputFilePath } from '../apple/launch.js';
 import { modelArgs } from '../services/agentDefaults.js';
-import type { AgentOptions } from '@rodeo/protocol';
+import { agyAutoDenied, agyFailure, agyLogDenied, agyPermissionFailure } from '../services/agyFailure.js';
+import { codexLimit, codexLimited } from '../services/codexFailure.js';
+import { runAcpTurn, type AcpTurn } from './acp.js';
+import { runLimitMs, silenceLimitMs } from './runLimits.js';
+import { isAcp, type RunProvider, type AgentOptions } from '@rodeo/protocol';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { AutonomyMode, LiveRunProgress, LiveStepItem, ProviderId } from '@rodeo/protocol';
 import { buildUnattendedAgentEnv, ensureWorkspacesTrusted } from './agentBootstrap.js';
 
@@ -26,14 +35,126 @@ function executable(file: string) {
     return false;
   }
 }
-const startingVMs = new Map<string, AbortController>();
+const startingTurns = new Map<string, Set<AbortController>>();
 const activeTargetProcesses = new Map<string, Set<ChildProcess>>();
-const cancelVM = new WeakMap<ChildProcess, () => void>();
+const cancelTurn = new WeakMap<ChildProcess, () => void>();
+
+function activePgidDir(dataDir = process.env.RODEO_DATA_DIR || path.join(os.homedir(), '.rodeo')) {
+  return path.join(dataDir, 'active-pgids');
+}
+
+// A PID can be reused between host restarts. Require the original group leader
+// and its OS start time before each signal, including delayed escalation.
+function groupLeaderStart(pid: number): string | undefined {
+  try {
+    const info = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'pgid=,lstart='], {
+      encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' }, timeout: 1000, stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const match = /^(\d+)\s+(.+)$/.exec(info);
+    if (match && Number(match[1]) === pid) return match[2];
+  } catch {
+    // An unverifiable process must be left alone.
+  }
+}
+
+function trackDetachedPgid(child: ChildProcess, targetId?: string): () => void {
+  const pid = child.pid;
+  if (!pid || pid <= 1) return () => {};
+  const leaderStart = groupLeaderStart(pid);
+  if (!leaderStart) return () => {};
+  const dir = activePgidDir();
+  const marker = path.join(dir, `${pid}.json`);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(
+      marker,
+      JSON.stringify({ pgid: pid, leaderStart, hostPid: process.pid, targetId, startedAt: Date.now() }),
+      { mode: 0o600 }
+    );
+  } catch {
+    return () => {};
+  }
+  let cleaned = false;
+  return () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(marker, { force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+}
+
+/**
+ * Reaps detached agent process groups left behind by a crashed/SIGKILLed session host
+ * before a cold-booted database marks their worktrees idle/queued again.
+ */
+export function reapOrphanedAgentProcessGroups(
+  dataDir = process.env.RODEO_DATA_DIR || path.join(os.homedir(), '.rodeo')
+): number {
+  const dir = activePgidDir(dataDir);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  let reaped = 0;
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    const marker = path.join(dir, name);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(marker, 'utf8')) as {
+        pgid?: unknown;
+        hostPid?: unknown;
+        leaderStart?: unknown;
+      };
+      const { pgid, hostPid, leaderStart } = parsed;
+      if (typeof hostPid !== 'number' || !Number.isSafeInteger(hostPid) || hostPid <= 1 ||
+          typeof pgid !== 'number' || !Number.isSafeInteger(pgid) || pgid <= 1 ||
+          name !== pgid + '.json' || typeof leaderStart !== 'string' || !leaderStart) {
+        fs.rmSync(marker, { force: true });
+        continue;
+      }
+      try {
+        process.kill(hostPid, 0);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+      }
+      if (pgid !== process.pid && pgid !== process.ppid && groupLeaderStart(pgid) === leaderStart) {
+        try {
+          process.kill(-pgid, 'SIGTERM');
+          reaped++;
+          const killTimer = setTimeout(() => {
+            try {
+              if (groupLeaderStart(pgid) === leaderStart) process.kill(-pgid, 'SIGKILL');
+            } catch {
+              // Already exited
+            }
+          }, 500);
+          killTimer.unref();
+        } catch {
+          // Process group already exited
+        }
+      }
+      fs.rmSync(marker, { force: true });
+    } catch {
+      try {
+        fs.rmSync(marker, { force: true });
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  return reaped;
+}
 
 function terminateTurn(child: ChildProcess) {
   // Mark VM turns cancelled before signaling the CLI. A graceful guest exit
   // must never turn an interrupted run into a successful patch import.
-  const cancel = cancelVM.get(child);
+  const cancel = cancelTurn.get(child);
   if (cancel) return cancel();
   const send = (sig: NodeJS.Signals) => {
     try {
@@ -175,12 +296,12 @@ export function resolveCliBinary(provider: ProviderId): string | null {
 }
 
 export function hasActiveAgents(): boolean {
-  return startingVMs.size > 0 || activeTargetProcesses.size > 0;
+  return startingTurns.size > 0 || activeTargetProcesses.size > 0;
 }
 
 export function isTargetProcessActive(targetId: string): boolean {
   const set = activeTargetProcesses.get(targetId);
-  return startingVMs.has(targetId) || Boolean(set && set.size > 0);
+  return startingTurns.has(targetId) || Boolean(set && set.size > 0);
 }
 
 export function registerTargetProcess(targetId: string, child: ChildProcess): () => void {
@@ -198,31 +319,34 @@ export function registerTargetProcess(targetId: string, child: ChildProcess): ()
 }
 
 export function cancelProcessesForTarget(targetId: string): number {
-  const starting = startingVMs.get(targetId);
-  starting?.abort();
+  const starting = startingTurns.get(targetId);
+  starting?.forEach(controller => controller.abort());
   const set = activeTargetProcesses.get(targetId);
-  if (!set) return starting ? 1 : 0;
+  if (!set) return starting?.size ?? 0;
   for (const child of set) terminateTurn(child);
   activeTargetProcesses.delete(targetId);
-  return set.size;
+  return set.size + (starting?.size ?? 0);
 }
 
 export interface HeadlessTurnOptions {
+  projectMcp?: import('@rodeo/protocol').ProjectMcpServer[];
+  workspace?: import('../services/worktreeSetup.js').WorktreeEnvironment;
   targetId?: string;
   messageId?: string;
   slotKey?: string;
   roleLabel?: string;
-  provider: ProviderId;
+  provider: RunProvider;
+  acp?: AcpTurn;
   cwd: string;
   prompt: string;
   imagePaths?: string[];
+  filePaths?: string[];
   nativeSessionId?: string;
   autonomyMode?: AutonomyMode;
   isolatedPrototype?: boolean;
   settings?: AgentOptions;
   effort?: 'none' | 'low' | 'medium' | 'high';
   inactivityTimeoutMs?: number;
-  maxWallClockMs?: number;
   onSessionId?: (nativeSessionId: string) => void;
   onAnsiStream?: (slotKey: string, ansiChunk: string) => void;
   onDelta?: (delta: string) => void;
@@ -232,15 +356,24 @@ export interface HeadlessTurnOptions {
 
 export interface HeadlessTurnResult {
   finalAnswer?: string;
+  failure?: string;
   text: string;
   toolSummary?: string;
+  steps?: LiveStepItem[];
   nativeSessionId?: string;
   exitCode: number;
   interrupted?: boolean;
 }
 
 export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<HeadlessTurnResult> {
-    const bin = opts.isolatedPrototype ? opts.provider : resolveCliBinary(opts.provider);
+    const provider = opts.provider;
+    if (isAcp(provider)) {
+      return runAcpTurn(opts, (child, stop) => {
+        cancelTurn.set(child, stop);
+        return opts.targetId ? registerTargetProcess(opts.targetId, child) : () => {};
+      });
+    }
+    const bin = opts.isolatedPrototype ? provider : resolveCliBinary(provider);
     if (!bin) {
       const fallback = `[${opts.provider} CLI not found on PATH — switch to another agent or install '${opts.provider}']`;
       opts.onDelta?.(fallback);
@@ -251,7 +384,8 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     if (opts.isolatedPrototype && (opts.nativeSessionId || !exists)) {
       return { text: 'An isolated prototype requires a new session in an existing worktree.', exitCode: 1, interrupted: true };
     }
-    const safeCwd = exists ? path.resolve(opts.cwd) : os.homedir();
+    if (!exists) throw Error('Workspace directory is unavailable.');
+    const safeCwd = path.resolve(opts.cwd);
     const autonomy: AutonomyMode = opts.autonomyMode || 'autonomous';
 
     // Pre-trust directory across Claude, Codex, and Antigravity BEFORE spawning!
@@ -259,34 +393,47 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
 
     let args: string[] = [];
     if (opts.nativeSessionId?.startsWith('-')) throw Error('Invalid session ID');
-    const flags = modelArgs(opts.provider, opts.settings, opts.effort);
+    const flags = modelArgs(provider, opts.settings, opts.effort);
+    // Claude's variadic --mcp-config must be followed by another option, never the prompt.
+    const mcp = opts.isolatedPrototype ? [] : projectMcpArgs(provider, opts.projectMcp ?? []);
+    if (provider === 'codex') flags.push(...mcp);
 
-    const images = opts.isolatedPrototype ? opts.imagePaths?.map((file, index) => '/input/images/' + index + path.extname(file)) : opts.imagePaths;
-    if (opts.isolatedPrototype && opts.imagePaths && images) {
-      const prompt = opts.imagePaths.reduce((text, file, index) => text.replaceAll(file, images[index]), opts.prompt);
+    let images = opts.imagePaths;
+    let files = opts.filePaths;
+    if (opts.isolatedPrototype) {
+      let prompt = opts.prompt;
+      images = images?.map((file, index) => {
+        const staged = '/input/images/' + index + path.extname(file);
+        prompt = prompt.replaceAll(file, staged);
+        return staged;
+      });
+      files = files?.map((file, index) => {
+        const staged = inputFilePath(file, index);
+        prompt = prompt.replaceAll(file, staged);
+        return staged;
+      });
       opts = { ...opts, prompt };
     }
-    if (images?.length) {
-      // Only server-generated files from this launch. Never derive CLI arguments from prompt text.
-      if (opts.provider === 'codex') {
-        flags.push(...images.map(file => `--image=${file}`), '--');
-      } else {
-        flags.push('--add-dir', path.dirname(images[0]));
-      }
+    // Only server-generated paths from this turn. Never derive CLI arguments from prompt text.
+    if (provider === 'codex') {
+      if (images?.length) flags.push(...images.map(file => `--image=${file}`));
+    } else {
+      const dirs = new Set([...(images ?? []), ...(files ?? [])].map(file => path.dirname(file)));
+      for (const dir of dirs) flags.push('--add-dir', dir);
     }
 
     if (opts.provider === 'claude') {
-      args = ['-p', '--output-format', 'stream-json', '--verbose', ...(autonomy === 'autonomous' ? [] : ['--no-chrome']), ...flags];
+      args = ['-p', ...mcp, '--output-format', 'stream-json', '--verbose', ...(autonomy === 'autonomous' ? [] : ['--no-chrome']), ...flags];
       if (autonomy === 'autonomous') {
-        args.push(...autonomousArgs(opts.provider));
+        args.push(...autonomousArgs(provider));
       } else {
         args.push('--permission-mode', 'acceptEdits', '--permission-prompts', 'none');
       }
       if (opts.nativeSessionId) args.push('--resume', opts.nativeSessionId);
-      args.push(opts.prompt);
+      args.push('--', opts.prompt);
     } else if (opts.provider === 'codex') {
       const permArgs = autonomy === 'autonomous'
-        ? autonomousArgs(opts.provider)
+        ? autonomousArgs(provider)
         : ['--approve-for-me', '-s', 'workspace-write'];
       if (opts.nativeSessionId) {
         args = [
@@ -298,6 +445,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           '--skip-git-repo-check',
           ...permArgs,
           ...flags,
+          '--',
           opts.nativeSessionId,
           opts.prompt,
         ];
@@ -310,6 +458,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           '--skip-git-repo-check',
           ...permArgs,
           ...flags,
+          '--',
           opts.prompt,
         ];
       }
@@ -320,7 +469,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         args.push('--disable-slash-commands');
       }
       if (autonomy === 'autonomous') {
-        args.push(...autonomousArgs(opts.provider));
+        args.push(...autonomousArgs(provider));
       } else {
         args.push('--mode', 'accept-edits');
       }
@@ -328,36 +477,89 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       args.push('-p', opts.prompt);
     }
 
-    let vm: Awaited<ReturnType<typeof startAppleRun>> | undefined;
-    if (opts.isolatedPrototype) {
+    let vm: Awaited<ReturnType<typeof startIsolatedRun>> | undefined;
+    if (opts.isolatedPrototype || provider === 'agy') {
       const starting = new AbortController();
-      if (opts.targetId) startingVMs.set(opts.targetId, starting);
+      const pending = startingTurns.get(opts.targetId ?? '') ?? new Set<AbortController>();
+      pending.add(starting);
+      if (opts.targetId) startingTurns.set(opts.targetId, pending);
       try {
-        vm = await startAppleRun({
-          signal: starting.signal,
-          kind: 'agent', repo: safeCwd, provider: opts.provider, args, patch: true, images: opts.imagePaths,
-        });
-        cancelVM.set(vm.child, vm.cancel);
-        vm.child.stdin.end();
+        if (provider === 'agy') await waitForAgyLaunch(starting.signal);
+        if (starting.signal.aborted) return { text: '', exitCode: 130, interrupted: true };
+        if (opts.isolatedPrototype) {
+          vm = await startIsolatedRun({
+            signal: starting.signal,
+            kind: 'agent', repo: safeCwd, provider, args, patch: true, images: opts.imagePaths, files: opts.filePaths,
+          });
+          cancelTurn.set(vm.child, vm.cancel);
+          vm.child.stdin.end();
+        }
       } catch (error) {
-        const text = error instanceof Error ? error.message : 'Apple VM could not start.';
+        if (starting.signal.aborted) return { text: '', exitCode: 130, interrupted: true };
+        const text = error instanceof Error ? error.message : 'Isolated runner could not start.';
         opts.onDelta?.(text);
         return { text, exitCode: 1 };
       } finally {
-        if (opts.targetId) startingVMs.delete(opts.targetId);
+        pending.delete(starting);
+        if (opts.targetId && !pending.size) startingTurns.delete(opts.targetId);
       }
     }
-    return new Promise((resolve) => {
-
     // Spawn in its own detached Unix process group (`setsid`) so restarting Rodeo Server
     // NEVER sends SIGKILL (Exit code 137) to an in-flight Claude/Codex/Antigravity turn!
     const child = vm?.child ?? spawn(bin, args, {
       cwd: safeCwd,
-      env: buildUnattendedAgentEnv(),
+      env: buildUnattendedAgentEnv({}, opts.workspace?.env),
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    if (!vm) {
+      const untrackPgid = trackDetachedPgid(child, opts.targetId);
+      child.once('exit', untrackPgid);
+      child.once('close', untrackPgid);
+      child.once('error', untrackPgid);
+    }
 
+    return readAgentTurn(opts, child, safeCwd, vm);
+}
+
+// Keep guest prompts out of process arguments and staged task files. Antigravity
+// accepts one JSON message per line. A multiline prompt must stay a single turn.
+export function guestCliRequest(provider: ProviderId, prompt: string) {
+  const args = provider === 'codex' ? [
+    'exec', '--json', '--ephemeral', '--skip-git-repo-check',
+    '--ignore-user-config', '--sandbox', 'read-only', '--model', 'gpt-5.4',
+    '--disable', 'memories', '-c', 'memories.use_memories=false',
+    '-c', 'memories.generate_memories=false', '-c', 'history.persistence="none"',
+    '--disable', 'apps', '--disable', 'plugins', '--disable', 'hooks',
+    '--disable', 'shell_tool', '--disable', 'multi_agent',
+    '-c', 'web_search="disabled"', '-c', 'approval_policy="never"',
+    '-c', 'mcp_servers.rodeo_workspace.command="/usr/local/bin/node"',
+    '-c', 'mcp_servers.rodeo_workspace.args=["/input/relay.cjs"]',
+    '-c', 'mcp_servers.rodeo_workspace.required=true',
+    '-c', 'mcp_servers.rodeo_workspace.default_tools_approval_mode="approve"',
+    '-',
+  ] : [
+    '--output-format', 'stream-json',
+    ...(provider === 'agy' ? ['--input-format', 'stream-json'] : ['--verbose', '--model', 'sonnet']),
+  ];
+  const input = provider === 'agy'
+    ? JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
+    : prompt;
+  return { args, input };
+}
+
+function readAgentTurn(
+  opts: HeadlessTurnOptions,
+  child: ChildProcess & { stdout: NodeJS.ReadableStream; stderr: NodeJS.ReadableStream },
+  safeCwd: string,
+  vm?: Awaited<ReturnType<typeof startIsolatedRun>>,
+  onAgentMessage?: (message: string) => void
+): Promise<HeadlessTurnResult> {
+  const provider = opts.provider;
+  const autonomy = opts.autonomyMode || 'autonomous';
+  const redact = opts.workspace?.redact ?? (text => text);
+  const startedAtMs = Date.now();
+  return new Promise((resolve) => {
     if (opts.targetId) {
       const set = activeTargetProcesses.get(opts.targetId) || new Set<ChildProcess>();
       set.add(child);
@@ -401,19 +603,21 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     let fullText = '';
     let claudeAuthFailed = false;
     let finalAnswer: string | undefined;
+    let guestResponse = '';
+    let failure: string | undefined;
     const toolsUsed: string[] = [];
     let detectedSessionId = opts.nativeSessionId;
     let notifiedSessionId = false;
     let lineBuf = '';
     let stderrBuf = '';
     let stepCount = 0;
-    const startedAtMs = Date.now();
     let lastEventAtMs = startedAtMs;
     let currentPhase: LiveRunProgress['phase'] = 'starting';
     let currentHeadline = `Starting ${opts.provider.toUpperCase()} CLI in ${path.basename(safeCwd)}…`;
     let currentDetail = '';
-    let liveModel = opts.settings?.model || undefined;
-    let liveContextTokens: number | undefined;
+    let liveModel = opts.nativeSessionId ? undefined : opts.settings?.model || undefined;
+    // Claude stream-json normally omits the user prompt passed via -p.
+    const tracker = new ContextTracker(provider === 'claude' ? opts.prompt : undefined);
     let liveOutputTokens: number | undefined;
     let liveCostUsd: number | undefined;
     const recentSteps: LiveStepItem[] = [];
@@ -436,13 +640,15 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       if (headline) currentHeadline = headline;
       if (detail !== undefined) currentDetail = detail;
       if (opts.targetId && opts.onProgress) {
+        const contextWindow = tracker.snapshot;
         opts.onProgress({
           targetId: opts.targetId,
           messageId: opts.messageId,
           provider: opts.provider,
           pid: child.pid,
-          model: liveModel,
-          contextTokens: liveContextTokens,
+          model: tracker.model ?? liveModel,
+          contextWindow,
+          contextTokens: contextWindow?.usedTokens,
           outputTokens: liveOutputTokens,
           costUsd: liveCostUsd,
           phase: currentPhase,
@@ -457,6 +663,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       }
     };
 
+    let lastRespondingProgressMs = 0;
     emitProgress('starting', currentHeadline);
 
     const notifySessionIdIfNew = (candId?: unknown) => {
@@ -476,9 +683,13 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
     };
 
     const handleJsonLine = (rawLine: string) => {
-      const trimmed = rawLine.trim();
+      const trimmed = redact(rawLine.trim());
       if (!trimmed) return;
       if (!trimmed.startsWith('{')) {
+        if (provider === 'agy' && agyAutoDenied(trimmed)) {
+          failure = agyPermissionFailure;
+          return;
+        }
         fullText += (fullText ? '\n' : '') + trimmed;
         opts.onDelta?.(trimmed + '\n');
         pushAnsi(trimmed + '\n');
@@ -486,7 +697,12 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       }
 
       try {
-        const ev = JSON.parse(trimmed);
+        // Redact payload strings after decoding JSON escapes. Leave event
+        // discriminators and native resume IDs intact even for short values.
+        const ev = JSON.parse(rawLine, opts.workspace
+          ? (key, value) => typeof value === 'string' && !/^(type|subtype|event|state|step_type|session_?id|thread_id|conversation_?id)$/i.test(key)
+            ? redact(value) : value
+          : undefined);
 
         // Native session / thread / conversation ID extraction (emitted within ~300ms on init!)
         const candId =
@@ -495,25 +711,66 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           ev.thread_id ||
           ev.conversation_id ||
           ev.conversationId ||
+          ev.init?.conversation_id ||
           ev.step_update?.conversation_id ||
           ev.result?.conversation_id;
         if (!vm) notifySessionIdIfNew(candId);
 
+        tracker.read(ev);
+        if (ev.subtype === 'compact_boundary' || ev.type === 'compacted') {
+          emitProgress('thinking', 'Context compacted');
+          return;
+        }
+
         // 1. Antigravity (`agy --output-format stream-json`) events
+        if (provider === 'agy' && (ev.event === 'error' ||
+          (ev.event === 'result' && ev.result?.status && ev.result.status !== 'SUCCESS'))) {
+          const error = ev.result?.error ?? ev.error ?? ev.message ?? ev.result?.response;
+          const message = String(error?.message ?? error ?? '');
+          failure = agyAutoDenied(message) || /^permission check failed for /i.test(message)
+            ? agyPermissionFailure
+            : agyFailure(error?.code === 429 ? 'HTTP 429 ' + message : message) ?? 'Antigravity reported a failed turn.';
+          return;
+        }
         if (ev.event === 'step_update' && ev.step_update) {
           const su = ev.step_update;
+          if (provider === 'agy' && /^permission check failed for /i.test(su.error?.message ?? su.error)) {
+            failure = agyPermissionFailure;
+          }
           if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+            if (onAgentMessage && su.step_type === 'agent_response') {
+              guestResponse = (guestResponse + su.text_delta).slice(0, 16000);
+              onAgentMessage(guestResponse);
+            }
             fullText += su.text_delta;
             opts.onDelta?.(su.text_delta);
             pushAnsi(su.text_delta);
-            emitProgress('responding', 'Streaming response…', su.text_delta.slice(-180));
+            const nowMs = Date.now();
+            if (currentPhase !== 'responding' || nowMs - lastRespondingProgressMs >= 1000) {
+              lastRespondingProgressMs = nowMs;
+              emitProgress('responding', 'Streaming response…', fullText.slice(-180));
+            }
           }
           if (su.tool_name || (su.step_type && su.step_type !== 'user_input' && su.step_type !== 'agent_response')) {
             const tName = String(su.tool_name || su.step_type);
             stepCount++;
             toolsUsed.push(tName);
             opts.onTool?.(summarizeToolList(toolsUsed) || 'Tools: active');
-            emitProgress('tool_running', `Step #${stepCount} • Running ${tName}`);
+            const isErr = su.state === 'ERROR' || Boolean(su.error);
+            const isDone = su.state === 'COMPLETED' || su.state === 'DONE' || isErr;
+            const errText = su.error ? String(su.error?.message ?? su.error).slice(0, 2000) : undefined;
+            pushLiveStep({
+              index: stepCount,
+              kind: isDone ? 'tool_output' : 'tool_call',
+              toolName: su.tool_name ? String(su.tool_name) : undefined,
+              title: isErr && errText ? errText.slice(0, 180) : tName,
+              body: errText,
+              isError: isErr,
+            });
+            emitProgress(
+              isDone ? 'tool_result' : 'tool_running',
+              `Step #${stepCount} • ${isDone ? 'Finished' : 'Running'} ${tName}`
+            );
             if (su.state === 'ACTIVE') {
               pushAnsi(`\r\n\x1b[33m⚙ Executing ${tName}…\x1b[0m\r\n`);
             }
@@ -521,6 +778,10 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           return;
         }
         if (ev.event === 'result' && ev.result) {
+          if (provider === 'agy' && typeof ev.result.response === 'string' && agyAutoDenied(ev.result.response)) {
+            failure = agyPermissionFailure;
+            return;
+          }
           sawCleanEndResult = true;
           if (typeof ev.result.response === 'string') finalAnswer = ev.result.response;
           if (!fullText.trim() && typeof ev.result.response === 'string') {
@@ -536,9 +797,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         }
 
         // 2. Claude Code (`claude -p --output-format stream-json`) events
-        if (opts.provider === 'claude' && ev.error === 'authentication_failed') {
-          claudeAuthFailed = true;
-        }
+        if (provider === 'claude' && ev.error === 'authentication_failed') claudeAuthFailed = true;
         if (ev.type === 'system' && ev.subtype === 'init') {
           if (ev.model) liveModel = String(ev.model);
           emitProgress('thinking', `Claude initialized (${liveModel || 'CLI default'}) — reasoning…`);
@@ -548,11 +807,6 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           if (ev.message.model) liveModel = String(ev.message.model);
           if (ev.message.usage) {
             const u = ev.message.usage;
-            const ctx =
-              (Number(u.input_tokens) || 0) +
-              (Number(u.cache_creation_input_tokens) || 0) +
-              (Number(u.cache_read_input_tokens) || 0);
-            if (ctx > 0) liveContextTokens = ctx;
             if (u.output_tokens) {
               liveOutputTokens = (liveOutputTokens || 0) + Number(u.output_tokens);
             }
@@ -561,6 +815,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
             if (part.type === 'text' && part.text) {
               stepCount++;
               const delta = String(part.text);
+              if (!ev.error) onAgentMessage?.(delta);
               fullText += (fullText ? '\n' : '') + delta;
               opts.onDelta?.(delta);
               pushAnsi(delta + '\n');
@@ -674,9 +929,33 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         }
 
         // 3. OpenAI Codex (`codex exec --json`) events
+        if (ev.item?.type === 'mcp_tool_call' && ev.item.server === 'rodeo_workspace') {
+          if (ev.type === 'item.started') {
+            stepCount++;
+            pushLiveStep({ index: stepCount, kind: 'tool_call', toolName: 'workspace', title: 'Working in /workspace' });
+            emitProgress('tool_running', 'Working in /workspace');
+          } else if (ev.type === 'item.completed') {
+            toolsUsed.push('workspace');
+            pushLiveStep({
+              index: stepCount,
+              kind: 'tool_output',
+              title: ev.item.error ? String(ev.item.error).slice(0, 180) : 'Workspace step finished',
+              isError: Boolean(ev.item.error),
+            });
+            emitProgress('tool_result', 'Workspace step finished');
+          }
+          return;
+        }
         if (ev.type === 'item.started' && ev.item?.type === 'command_execution' && ev.item.command) {
           stepCount++;
           const cmdShort = String(ev.item.command).replace(/\s+/g, ' ').slice(0, 140);
+          pushLiveStep({
+            index: stepCount,
+            kind: 'tool_call',
+            toolName: 'Shell',
+            title: cmdShort,
+            body: `$ ${String(ev.item.command)}`,
+          });
           emitProgress('tool_running', `Step #${stepCount} • Bash: ${cmdShort}`);
           return;
         }
@@ -685,9 +964,16 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
             stepCount++;
             const delta = String(ev.item.text);
             finalAnswer = delta;
+            onAgentMessage?.(delta);
             fullText += (fullText ? '\n' : '') + delta;
             opts.onDelta?.(delta);
             pushAnsi(delta + '\n');
+            pushLiveStep({
+              index: stepCount,
+              kind: 'text',
+              title: delta.replace(/\s+/g, ' ').slice(0, 140),
+              body: delta.slice(0, 1200),
+            });
             emitProgress(
               'responding',
               `Step #${stepCount} • Agent update`,
@@ -698,26 +984,48 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
             toolsUsed.push(`bash(${cmdShort.slice(0, 28)})`);
             opts.onTool?.(summarizeToolList(toolsUsed) || 'Executed bash');
             pushAnsi(`\x1b[33m$ ${cmdShort}\x1b[0m\n`);
-            const aggOut = String(ev.item.aggregatedOutput || '');
+            const aggOut = String(ev.item.aggregated_output ?? ev.item.aggregatedOutput ?? '');
+            const exitCode = ev.item.exit_code ?? ev.item.exitCode;
+            const isErr = typeof exitCode === 'number' && exitCode !== 0;
+            const outClean = aggOut.replace(/\s+/g, ' ').trim().slice(0, 200);
             if (aggOut) {
               pushAnsi(`\x1b[90m${aggOut.slice(0, 400)}\x1b[0m\n`);
             }
+            pushLiveStep({
+              index: stepCount,
+              kind: 'tool_output',
+              title: isErr
+                ? `Exit code ${exitCode}${outClean ? ' · ' + outClean : ''}`
+                : outClean || '(empty output)',
+              body: aggOut ? aggOut.slice(0, 4000) : undefined,
+              isError: isErr,
+            });
             emitProgress(
               'waiting_api',
               `Step #${stepCount} command done • Reasoning next step…`,
-              aggOut.replace(/\s+/g, ' ').trim().slice(0, 200)
+              outClean
             );
           } else if (ev.item.type === 'file_change') {
             stepCount++;
             toolsUsed.push('file_edit');
             opts.onTool?.(summarizeToolList(toolsUsed) || 'Tools: active');
             pushAnsi(`\x1b[32m✎ Applied file edit\x1b[0m\n`);
+            pushLiveStep({
+              index: stepCount,
+              kind: 'tool_call',
+              toolName: 'fileChange',
+              title: 'Applied file edit',
+            });
             emitProgress('tool_result', `Step #${stepCount} • Applied file edit`);
           }
           return;
         }
         if (ev.type === 'turn.completed') {
           sawCleanEndResult = true;
+          return;
+        }
+        if (ev.type === 'turn.failed' && codexLimited(ev.error?.message)) {
+          failure = codexLimit;
           return;
         }
 
@@ -738,35 +1046,34 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       }
     };
 
-    // Activity-resetting watchdog (default: 20m of ZERO output = stalled; 24h max wall-clock cap)
-    // Never kill a long RSI / backtest / SQL investigation at 6 minutes while it's actively progressing!
-    const INACTIVITY_MS = opts.inactivityTimeoutMs ?? 20 * 60_000;
-    const MAX_WALL_MS = opts.maxWallClockMs ?? 24 * 60 * 60_000;
+    // Every line of output starts this over.
+    const INACTIVITY_MS = opts.inactivityTimeoutMs ?? silenceLimitMs;
 
     let inactivityTimer: NodeJS.Timeout | undefined;
     const armInactivityWatchdog = () => {
       if (inactivityTimer) clearTimeout(inactivityTimer);
       inactivityTimer = setTimeout(() => {
-        timeoutReason = `stalled with zero CLI output for ${Math.round(INACTIVITY_MS / 60_000)} minutes`;
+        timeoutReason = `no output for ${Math.round(INACTIVITY_MS / 60_000)} minutes`;
         terminateTurn(child);
       }, INACTIVITY_MS);
     };
     armInactivityWatchdog();
 
     const maxWallTimer = setTimeout(() => {
-      timeoutReason = `reached ${Math.round(MAX_WALL_MS / 60_000)}-minute maximum wall-clock cap`;
+      timeoutReason = `ran for ${runLimitMs / 3_600_000} hours`;
       terminateTurn(child);
-    }, MAX_WALL_MS);
+    }, runLimitMs);
 
     // Live 3-second heartbeat so UI always displays live PID health, elapsed clock, and silence duration
     const heartbeatTimer = setInterval(() => {
       emitProgress(currentPhase);
     }, 3000);
 
+    const stdoutDecoder = new StringDecoder('utf8');
     child.stdout.on('data', (chunk: Buffer) => {
       lastEventAtMs = Date.now();
       armInactivityWatchdog();
-      lineBuf += chunk.toString('utf8');
+      lineBuf += stdoutDecoder.write(chunk);
       let idx: number;
       while ((idx = lineBuf.indexOf('\n')) >= 0) {
         const line = lineBuf.slice(0, idx);
@@ -791,7 +1098,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         code = code || 1;
         sawCleanEndResult = false;
       }
-      cancelVM.delete(child);
+      cancelTurn.delete(child);
       try {
         await vm?.finished;
       } catch (error) {
@@ -806,7 +1113,30 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         set?.delete(child);
         if (set?.size === 0) activeTargetProcesses.delete(opts.targetId);
       }
-      if (!fullText.trim() && stderrBuf.trim()) {
+      if (provider === 'agy' && !vm && !signal && !timeoutReason) {
+        if (agyAutoDenied(stderrBuf) || (
+          autonomy === 'supervised' && detectedSessionId && !failure &&
+          await agyLogDenied(startedAtMs, Date.now(), detectedSessionId)
+        )) {
+          failure = agyPermissionFailure;
+        } else if (code !== 0 && !failure) {
+          failure = agyFailure(stderrBuf);
+        }
+      }
+      // Claude can assign a session ID before sign-in fails. An ID alone is not a checkpoint.
+      if (!vm && !failure && provider === 'claude' && code !== 0 &&
+          (claudeAuthFailed || /^Not logged in\b.*\/login/i.test(fullText.trim()))) {
+        failure = 'Claude needs to sign in. Check `claude auth status` in the account running Rodeo. If you are already signed in, start Rodeo with your usual `HOME`. Use `RODEO_DATA_DIR` for separate Rodeo data. Then retry your message.';
+      }
+      if (failure) {
+        code = code || 1;
+        sawCleanEndResult = false;
+        const notice = (fullText.trim() ? '\n\n' : '') + failure;
+        fullText += notice;
+        opts.onDelta?.(notice);
+        pushAnsi('\r\n' + failure + '\r\n');
+      } else if (!fullText.trim() && stderrBuf.trim()) {
+        stderrBuf = redact(stderrBuf);
         const cleanErr = stderrBuf
           .split('\n')
           .filter((l) => !l.includes('WARN ') && l.trim())
@@ -816,21 +1146,13 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
       }
 
       const wasInterrupted = Boolean(
-        timeoutReason || (!sawCleanEndResult && (signal || (code !== null && code !== 0)))
+        timeoutReason || (!sawCleanEndResult && (signal || (!failure && code !== null && code !== 0)))
       );
-      const exitCode = timeoutReason || signal ? 1 : (code ?? 1);
-      // Claude can assign a session ID before sign-in fails. An ID alone is not a checkpoint.
-      if (!vm && opts.provider === 'claude' && exitCode !== 0 &&
-          (claudeAuthFailed || /^Not logged in\b.*\/login/i.test(fullText.trim()))) {
-        const notice = '\n\nCheck `claude auth status` in the account running Rodeo. If you are already signed in, start Rodeo with your usual `HOME`. Use `RODEO_DATA_DIR` for separate Rodeo data. Then retry your message.';
-        fullText = fullText.trim() + notice;
-        opts.onDelta?.(notice);
-        pushAnsi(notice + '\n');
-      } else if (wasInterrupted) {
+      if (wasInterrupted) {
         const why =
           timeoutReason ||
           (signal ? `terminated by signal ${signal}` : `exited with non-zero code ${code}`);
-        const notice = vm ? '\nApple VM stopped (' + why + '). No changes were imported.' : `\n\n---\n> ⚠️ **Run Interrupted (${why})** after ${stepCount} step(s). Session checkpoint is saved${
+        const notice = vm ? '\nIsolated run stopped (' + why + '). No changes were imported.' : `\n\n---\n> ⚠️ **Run Interrupted (${why})** after ${stepCount} step(s). Session checkpoint is saved${
           detectedSessionId ? ` (\`${detectedSessionId.slice(0, 8)}\`)` : ''
         } — click **▶ Continue Run** (or send \`continue remaining phases\`) to resume right where it stopped.`;
         fullText = (fullText.trim() ? fullText.trim() : '(Interrupted before final summary)') + notice;
@@ -838,7 +1160,7 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
         pushAnsi(`\r\n\x1b[1;33m⚠ Run interrupted: ${why}\x1b[0m\r\n`);
       }
 
-      emitProgress('done', exitCode === 0 ? 'Turn finished' : 'Turn stopped');
+      emitProgress('done', failure || 'Turn finished');
 
       if (opts.slotKey) {
         const cur = headlessSlotStreams.get(opts.slotKey);
@@ -847,20 +1169,21 @@ export async function runHeadlessAgentTurn(opts: HeadlessTurnOptions): Promise<H
           cur.child = undefined;
           cur.updatedAt = Date.now();
         }
-        pushAnsi(exitCode !== 0
-          ? `\r\n\x1b[1;33mTurn stopped (exit ${exitCode})\x1b[0m\r\n`
-          : `\r\n\x1b[1;32m✓ Turn completed (exit 0)${
+        pushAnsi(failure || wasInterrupted || code !== 0
+          ? '\r\n\x1b[1;31mTurn failed\x1b[0m\r\n'
+          : `\r\n\x1b[1;32m✓ Turn completed (exit ${code ?? 0})${
             detectedSessionId ? ` • Ready for interactive TUI (--resume ${detectedSessionId.slice(0, 8)})` : ''
           }\x1b[0m\r\n`
         );
         evictStaleSlotStreams();
       }
       resolve({
-        finalAnswer: sawCleanEndResult ? finalAnswer?.trim() : undefined,
-        text: fullText.trim() || '(Turn completed with no text output)',
+        failure,
+        finalAnswer: sawCleanEndResult && finalAnswer ? redact(finalAnswer.trim()) : undefined,
+        text: redact(fullText.trim()) || '(Turn completed with no text output)',
         toolSummary: summarizeToolList(toolsUsed),
         nativeSessionId: detectedSessionId,
-        exitCode,
+        exitCode: timeoutReason || signal ? 1 : (code ?? 1),
         interrupted: wasInterrupted,
       });
     });

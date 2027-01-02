@@ -1,6 +1,10 @@
+import { DictationSettings } from './Dictation';
+import { AgentLibrary } from './AgentLibrary';
+import { uiText } from '../workspaceText';
 import { ActionButton, Button } from './ui/button';
 import { AgentSettings, providers } from './AgentSettings';
 import React, { useEffect, useState } from 'react';
+import { ExternalLink } from 'lucide-react';
 import { hasCronSchedule, initialMrReview } from '@rodeo/protocol';
 import type {
   AgentQuota,
@@ -9,8 +13,9 @@ import type {
   QuotaWindow,
   SearchStats,
 } from '@rodeo/protocol';
+import { WorkspaceTransfer } from './WorkspaceTransfer';
 import { ToolInventory } from './ToolInventory';
-import { IntegrationSettings } from './IntegrationSettings';
+import { TrustedDevicesPanel } from './TrustedDevicesPanel';
 import { SystemLogs } from './SystemLogs';
 import { api } from '../api';
 import { formatMessageTimestamp } from '../utils/time';
@@ -26,6 +31,60 @@ const resetDate = new Intl.DateTimeFormat(undefined, {
   minute: '2-digit',
 });
 
+function formatAmount(value: number, currency?: string) {
+  return value.toLocaleString(
+    undefined,
+    currency ? { style: 'currency', currency } : { maximumFractionDigits: 6 }
+  );
+}
+
+const creditLabels = {
+  unlimited: 'Unlimited',
+  available: 'Available',
+  none: 'None',
+  unavailable: 'Not reported',
+};
+
+function CreditBalance({ credits, provider }: Pick<AgentQuota, 'credits' | 'provider'>) {
+  if (!credits) return null;
+  return (
+    <div className="system-line quota-credits">
+      <span>{provider === 'agy' ? uiText('AI credits') : uiText('Credits')}</span>
+      {credits === 'unavailable' && provider === 'claude' ? (
+        <a
+          href="https://claude.ai/settings/usage"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={uiText('Check in Claude (credit balance, opens in a new tab)')}
+        >
+          {uiText('Check in Claude')} <ExternalLink size={12} aria-hidden="true" />
+        </a>
+      ) : (
+        <strong>
+          {typeof credits === 'string'
+            ? creditLabels[credits]
+            : formatAmount(credits.balance, credits.currency) + ' left'}
+        </strong>
+      )}
+    </div>
+  );
+}
+
+function ExtraUsage({ usage }: { usage: NonNullable<AgentQuota['extraUsage']> }) {
+  return (
+    <div className="system-line quota-credits">
+      <span>{uiText('Extra usage')}</span>
+      <strong>
+        {usage === 'disabled' ? uiText('Disabled') : (
+          <>
+            {formatAmount(usage.used, usage.currency)}
+            {usage.limit != null && ' of ' + formatAmount(usage.limit, usage.currency)} {uiText('used')}</>
+        )}
+      </strong>
+    </div>
+  );
+}
+
 function WindowUsage({ limit, group }: { limit: QuotaWindow; group: string }) {
   const { remainingPercent: left, disabled, resetsAt, label } = limit;
   const reset = resetsAt ? Date.parse(resetsAt) : NaN;
@@ -37,12 +96,12 @@ function WindowUsage({ limit, group }: { limit: QuotaWindow; group: string }) {
         <span>{label}</span>
         <strong className={!available ? 'quota-unknown' : left <= 10 ? 'quota-low' : ''}>
           {disabled
-            ? 'Disabled'
+            ? uiText('Disabled')
             : expired
-              ? 'Awaiting reset'
+              ? uiText('Awaiting reset')
               : available
                 ? left + '% left'
-                : 'Unavailable'}
+                : uiText('Unavailable')}
         </strong>
       </div>
       {available && (
@@ -61,7 +120,7 @@ function WindowUsage({ limit, group }: { limit: QuotaWindow; group: string }) {
       )}
       {!disabled && !expired && Number.isFinite(reset) && (
         <small>
-          Resets{' '}
+          {uiText('Resets')}{' '}
           <time dateTime={resetsAt} title={formatMessageTimestamp(resetsAt)}>
             {resetDate.format(reset)}
           </time>
@@ -84,6 +143,11 @@ export function QuotaUsage({ quota, model }: { quota?: AgentQuota | null; model?
     : [];
   const extraCount = extra.reduce((sum, group) => sum + group.windows.length, 0);
   const groupName = first && !['Codex', 'Claude'].includes(first.name) ? first.name : '';
+  const hasUsage =
+    first ||
+    quota?.extraUsage ||
+    quota?.resetCredits != null ||
+    (quota?.credits && quota.credits !== 'unavailable');
   const low = extra.some((group) =>
     group.windows.some(
       (w) =>
@@ -97,11 +161,11 @@ export function QuotaUsage({ quota, model }: { quota?: AgentQuota | null; model?
     <div className="quota-body">
       <div className="system-line agent-quota-label">
         <span className="quota-group-name" title={groupName || undefined}>
-          Mac quota{groupName && <small> · {groupName.replace(/ models$/i, '')}</small>}
+          {uiText('Host quota')}{groupName && <small> · {groupName.replace(/ models$/i, '')}</small>}
         </span>
         {checked != null && Number.isFinite(checked) && (
           <small className="quota-time">
-            Checked{' '}
+            {uiText('Checked')}{' '}
             <time dateTime={quota?.checkedAt} title={formatMessageTimestamp(quota?.checkedAt)}>
               {shortTime.format(checked)}
             </time>
@@ -110,12 +174,12 @@ export function QuotaUsage({ quota, model }: { quota?: AgentQuota | null; model?
       </div>
       {quota === undefined ? (
         <div className="quota-loading" role="status">
-          Checking quota…
-        </div>
+          {uiText('Checking quota…')}</div>
       ) : !quota ? (
-        <p className="quota-notice">Quota unavailable. Refresh to retry.</p>
+        <p className="quota-notice">{uiText('Quota unavailable. Refresh to retry.')}</p>
       ) : (
         <>
+          <CreditBalance credits={quota.credits} provider={quota.provider} />
           {first && (
             <section>
               {first.windows.slice(0, 2).map((w) => (
@@ -123,11 +187,18 @@ export function QuotaUsage({ quota, model }: { quota?: AgentQuota | null; model?
               ))}
             </section>
           )}
+          {quota.resetCredits != null && (
+            <div className="system-line quota-credits">
+              <span>{uiText('Reset credits')}</span>
+              <strong>{quota.resetCredits.toLocaleString()} {uiText('left')}</strong>
+            </div>
+          )}
+          {quota.extraUsage && <ExtraUsage usage={quota.extraUsage} />}
           {extraCount > 0 && (
             <details className="quota-extra">
               <summary>
-                {extraCount} more {extraCount === 1 ? 'limit' : 'limits'}
-                {low && <span className="quota-low">Low quota</span>}
+                {extraCount} {uiText('more')} {extraCount === 1 ? uiText('limit') : uiText('limits')}
+                {low && <span className="quota-low">{uiText('Low quota')}</span>}
               </summary>
               {extra.map(({ name, windows }) => (
                 <section key={name}>
@@ -139,8 +210,8 @@ export function QuotaUsage({ quota, model }: { quota?: AgentQuota | null; model?
               ))}
             </details>
           )}
-          {(quota.notice || !first) && (
-            <p className="quota-notice">{quota.notice || 'No limits reported.'}</p>
+          {(quota.notice || !hasUsage) && (
+            <p className="quota-notice">{quota.notice || uiText('No limits reported.')}</p>
           )}
         </>
       )}
@@ -200,19 +271,19 @@ export function SystemOverview({
     rows: [string, number | string][];
   }[] = [
     {
-      title: 'Configuration',
+      title: uiText('Configuration'),
       to: 'upgrades',
       icon: 'spark',
       rows: [
         ['System version', snapshot.systemVersion ? 'v' + snapshot.systemVersion : 'Unavailable'],
         ['Projects', snapshot.projects.length],
         ['Goals', snapshot.goals.length],
-        ['MR review checks', (snapshot.mrReview ?? initialMrReview).checks.filter((c) => c.enabled).length + ' active'],
+        ['Code review checks', (snapshot.mrReview ?? initialMrReview).checks.filter((c) => c.enabled).length + ' active'],
         ['Shared rules', snapshot.rules.length],
       ],
     },
     {
-      title: 'Scheduler',
+      title: uiText('Scheduler'),
       to: 'routines',
       icon: 'cron',
       rows: [
@@ -223,17 +294,17 @@ export function SystemOverview({
       ],
     },
     {
-      title: 'Inbox',
+      title: uiText('Inbox'),
       to: 'inbox',
       icon: 'inbox',
       rows: [
-        ['Inbox items', snapshot.inbox.length],
+        ['Inbox items', snapshot.inbox.filter(item => item.status === 'open' || item.status === 'unread').length],
         ['Pending approvals', snapshot.approvals.filter((a) => a.status === 'pending').length],
         ['Default autonomy', snapshot.bootstrap?.defaultAutonomy ?? '—'],
       ],
     },
     {
-      title: 'Session index',
+      title: uiText('Session index'),
       to: 'runs',
       icon: 'search',
       rows: [
@@ -258,16 +329,16 @@ export function SystemOverview({
       <div className="page-head">
         <div>
           <h2 className="page-title">
-            <RodeoIcon name="audit" size={19} /> System
-          </h2>
-          <p className="page-sub">Workspace settings and activity across all projects.</p>
+            <RodeoIcon name="audit" size={19} /> {uiText('System')}</h2>
+          <p className="page-sub">{uiText('Workspace settings and activity across all projects.')}</p>
         </div>
         <div className="system-refresh">
-          <span>Quotas refresh every 2 min</span>
+          <span>{uiText('Quotas refresh every 2 min')}</span>
+          <WorkspaceTransfer projectCount={snapshot.projects.length} onImported={() => setRevision(n => n + 1)} />
           <ActionButton
             variant="outline"
             size="sm"
-            title="Rescan ~/.claude, ~/.codex, and Antigravity sessions"
+            title={uiText('Rescan ~/.claude, ~/.codex, and Antigravity sessions')}
             busyLabel="Scanning…"
             onFailure={pushToast}
             action={async () => {
@@ -280,25 +351,25 @@ export function SystemOverview({
               pushToast(parts.length > 1 ? parts.join(' · ') : 'Rescanned CLI sessions & project icons');
             }}
           >
-            <RodeoIcon name="refresh" size={14} /> Rescan
-          </ActionButton>
+            <RodeoIcon name="refresh" size={14} /> {uiText('Rescan')}</ActionButton>
           <Button
             variant="outline"
             size="sm"
             busyLabel={refreshing && 'Checking…'}
             onClick={() => setRevision((n) => n + 1)}
           >
-            <RodeoIcon name="refresh" size={14} /> Refresh
-          </Button>
+            <RodeoIcon name="refresh" size={14} /> {uiText('Refresh')}</Button>
         </div>
       </div>
       <AgentSettings snapshot={snapshot} revision={revision} refreshSnapshot={refreshSnapshot}>
         {(provider, model) => <QuotaUsage quota={quotas[provider]} model={model} />}
       </AgentSettings>
-      <IntegrationSettings queue={snapshot.workQueue} refreshSnapshot={refreshSnapshot} />
+      <DictationSettings />
+      <TrustedDevicesPanel revision={revision} />
+      <AgentLibrary projects={snapshot.projects} />
       <ToolInventory revision={revision} />
       <SystemLogs projects={snapshot.projects} openLogs={() => navigate('logs')} />
-      <h3 className="system-heading">Workspace status</h3>
+      <h3 className="system-heading">{uiText('Workspace status')}</h3>
       <div className="system-grid">
         {panels.map((panel) => (
           <button

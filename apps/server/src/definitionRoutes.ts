@@ -3,14 +3,18 @@ import type { FastifyInstance } from 'fastify';
 import {
   compileRsiBlueprint,
   initialAgents,
+  maxPipelineStages,
+  savesReadings,
   type Project,
   type Routine,
   type ServerWsMessage,
 } from '@rodeo/protocol';
 import type { RodeoDb } from './db/database.js';
 import { draftDefinition } from './services/definitionDraft.js';
+import { routineChoices } from './services/routineChoices.js';
 import { validCron } from './services/routineEngine.js';
 import { projectIdForName, projectDefaults } from './services/projectRegistration.js';
+import { projectVcs } from './services/projectVcs.js';
 import { resolveImmediateProjectIcon } from './services/projectIcons.js';
 import { previewAgent } from './services/previewAgent.js';
 
@@ -18,11 +22,21 @@ export function registerDefinitionRoutes(
   app: FastifyInstance,
   db: RodeoDb,
   broadcast: (message: ServerWsMessage) => void,
-  complete?: (input: string) => Promise<unknown>
+  complete?: (input: string) => Promise<unknown>,
+  routineRunning: (id: string) => boolean = () => false,
+  goalsEnabled = true
 ) {
-  app.post('/api/definitions/draft', async (req) => {
+  app.post('/api/definitions/draft', async (req, reply) => {
+    if (!goalsEnabled && typeof req.body === 'object' && req.body !== null && (req.body as { kind?: unknown }).kind === 'goal') {
+      return reply.code(404).send({ message: 'Goals are not enabled on this host.', error: 'Not Found', statusCode: 404 });
+    }
     const settings = db.versions?.agents() ?? initialAgents;
     return draftDefinition(req.body, complete ?? previewAgent(settings).complete, settings.provider);
+  });
+
+  app.get('/api/projects/vcs', async (_req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return projectVcs(db.listProjects(false));
   });
 
   app.post<{ Body: Partial<Project> & { name: string; primaryRepo: string } }>(
@@ -35,8 +49,11 @@ export function registerDefinitionRoutes(
         return reply.code(400).send({ error: 'Use owner/repo for the GitHub remote.' });
       }
       const now = new Date().toISOString();
-      const id = req.body.id || projectIdForName(req.body.name);
-      const existing = db.getProject(id);
+      const base = req.body.id || projectIdForName(req.body.name);
+      const existing = db.getProject(base);
+      const id = existing ? base : db.availableProjectId(base);
+      if (req.body.id && id !== base)
+        return reply.code(409).send({ error: 'This project was deleted. Refresh and try again.' });
       if (!req.body.id && existing) {
         return reply
           .code(409)
@@ -61,7 +78,6 @@ export function registerDefinitionRoutes(
         ...(icon ? { icon } : {}),
         repos,
         githubRemote: req.body.githubRemote ?? existing?.githubRemote,
-        ciBranches: req.body.ciBranches || existing?.ciBranches || defaults.ciBranches,
         ciStatus: req.body.ciStatus || existing?.ciStatus || 'Armed',
         dataSources: req.body.dataSources || existing?.dataSources || defaults.dataSources,
         shipCommands: req.body.shipCommands || existing?.shipCommands || defaults.shipCommands,
@@ -77,18 +93,51 @@ export function registerDefinitionRoutes(
     }
   );
 
+  // The mobile workspace stream supports POST for mutations but cannot carry DELETE.
+  for (const [method, url] of [['DELETE', '/api/projects/:id'], ['POST', '/api/projects/:id/delete']] as const) {
+    app.route<{ Params: { id: string }; Querystring: { version?: string } }>({
+      method, url,
+      handler: async (req, reply) => {
+        const { id } = req.params;
+        const project = db.getProject(id);
+        if (!project) return reply.code(404).send({ error: 'Project not found.' });
+        if (Number(req.query.version) !== db.versions.current())
+          return reply.code(409).send({ error: 'Configuration changed. Refresh and confirm deletion again.' });
+        if (db.listGoals().some(goal => goal.projectId === id))
+          return reply.code(409).send({ error: 'Move or delete this project’s goals first.' });
+        const routines = db.listRoutines().filter(r => r.projectId === id && r.projectId !== 'all');
+        if (db.projectBusy(id) || routines.some(r => routineRunning(r.id)))
+          return reply.code(409).send({ error: 'Finish active work and clear queued messages before deleting this project.' });
+        db.versions.commit('Deleted project · ' + project.name, () => {
+          for (const routine of routines) db.deleteRoutine(routine.id);
+          db.deleteProject(project);
+        }, Number(req.query.version));
+        broadcast({ type: 'state.updated' });
+        return { ok: true };
+      },
+    });
+  }
+
   app.post<{
     Body: Partial<Routine> & { title: string; projectId: string };
   }>('/api/routines', async (req, reply) => {
     const now = new Date().toISOString();
     const existing = req.body.id ? db.getRoutine(req.body.id) : undefined;
     if (req.body.id && !existing) return reply.code(404).send({ error: 'Routine not found' });
+    const choices = routineChoices.safeParse(req.body);
+    if (!choices.success)
+      return reply.code(400).send({ error: choices.error.issues[0].path[0] + ' is not supported here.' });
     const proj =
       req.body.projectId !== 'all' ? db.getProject(req.body.projectId) : db.listProjects(false)[0];
+    if (!proj && req.body.projectId !== 'all')
+      return reply.code(409).send({ error: 'Project unavailable. Choose another project.' });
     const targetRepo =
       req.body.targetRepo || existing?.targetRepo || proj?.primaryRepo || db.defaultRepoPath;
-    const shape = req.body.shape || existing?.shape || 'prompt';
-    const triggerKind = req.body.triggerKind || existing?.triggerKind || 'manual';
+    const shape = choices.data.shape ?? existing?.shape ?? 'prompt';
+    if (shape === 'pipeline' && (req.body.steps?.length ?? existing?.steps?.length ?? 0) > maxPipelineStages)
+      return reply.code(400).send({ error: `Pipeline routines support up to ${maxPipelineStages} steps.` });
+    const triggerKind = choices.data.triggerKind ?? existing?.triggerKind ?? 'manual';
+    const measured = savesReadings({ shape });
     const blueprint = shape === 'blueprint' ? req.body.blueprint || existing?.blueprint : undefined;
     const goalId = (req.body.goalId ?? existing?.goalId) || undefined;
     const cronExpr =
@@ -97,14 +146,27 @@ export function registerDefinitionRoutes(
       return reply.code(400).send({ error: 'Enter a valid five-field cron schedule.' });
     }
     const checkCommand =
-      triggerKind === 'check' || shape === 'saved_check'
-        ? (req.body.checkCommand ?? existing?.checkCommand)
-        : undefined;
+      shape === 'command' ? (req.body.checkCommand ?? existing?.checkCommand)?.trim() : undefined;
+    if (shape === 'command' && !checkCommand)
+      return reply.code(400).send({ error: 'Enter a command.' });
+    const reportSources =
+      shape === 'metrics' ? (choices.data.reportSources ?? existing?.reportSources) : undefined;
+    if (shape === 'metrics' && (!reportSources?.length || !db.getProject(req.body.projectId)))
+      return reply.code(400).send({ error: 'Choose a project and at least one metric.' });
+    const reportPeriod =
+      shape === 'metrics' ? (choices.data.reportPeriod ?? existing?.reportPeriod) : undefined;
+    const onFail = measured ? (choices.data.onFail ?? existing?.onFail ?? 'inbox') : undefined;
     const changedTrigger =
       triggerKind !== existing?.triggerKind ||
       targetRepo !== existing.targetRepo ||
       req.body.projectId !== existing.projectId ||
-      checkCommand !== existing.checkCommand;
+      shape !== existing.shape ||
+      checkCommand !== existing.checkCommand ||
+      reportSources?.join() !== existing.reportSources?.join() ||
+      reportPeriod !== existing.reportPeriod;
+    if (goalId && !goalsEnabled) {
+      return reply.code(404).send({ error: 'Goals are not enabled on this host.' });
+    }
     if (goalId && (goalId !== existing?.goalId || req.body.projectId !== existing?.projectId)) {
       const goal = db.getGoal(goalId);
       if (!goal || (req.body.projectId !== 'all' && goal.projectId !== req.body.projectId)) {
@@ -114,10 +176,12 @@ export function registerDefinitionRoutes(
     const promptTemplate =
       shape === 'blueprint' && blueprint
         ? compileRsiBlueprint({ title: req.body.title.trim(), targetRepo }, blueprint)
-        : req.body.promptTemplate?.trim() ||
-          existing?.promptTemplate ||
-          req.body.description?.trim() ||
-          req.body.title.trim();
+        : measured
+          ? (req.body.promptTemplate?.trim() ?? existing?.promptTemplate ?? '')
+          : req.body.promptTemplate?.trim() ||
+            existing?.promptTemplate ||
+            req.body.description?.trim() ||
+            req.body.title.trim();
 
     const rt: Routine = {
       id: existing?.id || `rt-${crypto.randomUUID().slice(0, 8)}`,
@@ -130,8 +194,15 @@ export function registerDefinitionRoutes(
       cronExpr,
       catchUpOnWake: req.body.catchUpOnWake ?? existing?.catchUpOnWake ?? true,
       checkCommand,
-      checkIntervalMin: req.body.checkIntervalMin ?? existing?.checkIntervalMin,
-      dedupeCursor: changedTrigger ? undefined : existing?.dedupeCursor,
+      reportSources,
+      reportPeriod,
+      reportView: shape === 'metrics' ? (choices.data.reportView ?? existing?.reportView) : undefined,
+      onFail,
+      // A known failure is news to whoever is told from now on. The CI poll keeps its position here.
+      dedupeCursor:
+        changedTrigger || (triggerKind !== 'event' && onFail !== existing.onFail)
+          ? undefined
+          : existing.dedupeCursor,
       lastScheduledSlot:
         changedTrigger || cronExpr !== existing?.cronExpr ? undefined : existing?.lastScheduledSlot,
       shape,
@@ -157,15 +228,17 @@ export function registerDefinitionRoutes(
           db.upsertGoal({ ...previous, routineId: undefined, updatedAt: now });
         }
       }
-      if (rt.shape === 'saved_check') {
-        const series = db
-          .listSavedChecks()
-          .find((s) => s.routineId === rt.id && s.projectId === rt.projectId);
-        if (series) db.upsertSavedCheckSeries({ ...series, command: rt.checkCommand });
-      }
     });
     broadcast({ type: 'state.updated' });
     return { routine: rt };
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/routines/:id', async (req, reply) => {
+    const routine = db.getRoutine(req.params.id);
+    if (!routine) return reply.code(404).send({ error: 'Routine not found' });
+    db.versions.commit(`Deleted routine · ${routine.title}`, () => db.deleteRoutine(routine.id));
+    broadcast({ type: 'state.updated' });
+    return { ok: true };
   });
 
   app.put<{
@@ -190,38 +263,5 @@ export function registerDefinitionRoutes(
     db.versions.commit(`Updated rule · ${title}`, () => db.upsertRule(rule));
     broadcast({ type: 'state.updated' });
     return { rule };
-  });
-
-  app.put<{
-    Params: { id: string };
-    Body: { title: string; command: string };
-  }>('/api/checks/:id', async (req, reply) => {
-    const series = db.listSavedChecks().find((s) => s.id === req.params.id);
-    if (!series) return reply.code(404).send({ error: 'Saved check not found' });
-    if (series.reportSources)
-      return reply.code(400).send({ error: 'Edit report sources in System Upgrades.' });
-    const { title, command } = req.body;
-    if (!title?.trim() || !command?.trim()) {
-      return reply.code(400).send({ error: 'Check title and command are required.' });
-    }
-    db.versions.commit(`Updated check · ${title}`, () =>
-      db.upsertSavedCheckSeries({ ...series, title, command })
-    );
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
-  });
-
-  app.delete<{ Params: { id: string } }>('/api/checks/:id', async (req, reply) => {
-    const series = db.listSavedChecks().find((s) => s.id === req.params.id);
-    if (!series) return reply.code(404).send({ error: 'Saved check not found' });
-    // A linked check routine would recreate this check on its next run.
-    const routine = series.routineId ? db.getRoutine(series.routineId) : undefined;
-    const linked = routine?.shape === 'saved_check' && routine.projectId === series.projectId;
-    db.versions.commit(`Deleted check · ${series.title}`, () => {
-      db.deleteSavedCheck(series.id);
-      if (linked) db.deleteRoutine(routine.id);
-    });
-    broadcast({ type: 'state.updated' });
-    return { ok: true };
   });
 }

@@ -20,7 +20,8 @@ export const safeFile = (file: string) =>
     ) &&
   !/secret|credentials?|private[-_]?key|password|\.env|token|\.min\./i.test(file) &&
   (instructions.includes(file) ||
-    /\.(md|[cm]?[jt]sx?|py|go|rs|sh|rb|sql|swift|kt|java)$/i.test(file));
+    file === 'go.mod' ||
+    /\.(md|[cm]?[jt]sx?|py|go|rs|sh|rb|sql|swift|kt|java|scala|gradle|toml|xml|ya?ml)$/i.test(file));
 export function safeLine(line: string) {
   return (
     line.length <= 500 &&
@@ -142,7 +143,12 @@ async function inspectRepo(root: string, terms: string[], budget: number): Promi
           (words.includes('test') && !terms.includes('test') ? 2 : 0);
         return { file, score };
       })
-      .filter(({ file, score }) => score || /^(docs|scripts|tools)\//.test(file))
+      .filter(
+        ({ file, score }) =>
+          score ||
+          /^(docs|scripts|tools)\//.test(file) ||
+          /^(pyproject\.toml|Cargo\.toml|pom\.xml|build\.gradle(\.kts)?|go\.mod)$/i.test(file)
+      )
       .sort((a, b) => b.score - a.score || a.file.length - b.file.length);
     repo.candidates = ranked.slice(0, 55).map((r) => r.file);
   } catch {
@@ -217,6 +223,8 @@ export async function collectContext(all: Config, projects: Definition[], prompt
         'fetch',
         'check',
         'checks',
+        'routine',
+        'routines',
         'product',
         'etc',
         'status',

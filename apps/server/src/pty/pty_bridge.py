@@ -10,6 +10,15 @@ import sys
 import termios
 import time
 
+def signal_tree(pid: int, sig: int):
+    try:
+        os.killpg(pid, sig)
+    except Exception:
+        try:
+            os.kill(pid, sig)
+        except Exception:
+            pass
+
 def set_winsize(fd: int, rows: int, cols: int):
     try:
         winsize = struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0)
@@ -78,10 +87,7 @@ def main():
                             c = int(msg.get("cols", 110))
                             r = int(msg.get("rows", 32))
                             set_winsize(master_fd, r, c)
-                            try:
-                                os.kill(pid, signal.SIGWINCH)
-                            except Exception:
-                                pass
+                            signal_tree(pid, signal.SIGWINCH)
                     except Exception:
                         pass
     finally:
@@ -92,14 +98,14 @@ def main():
         try:
             waited_pid, _ = os.waitpid(pid, os.WNOHANG)
             if waited_pid == 0:
-                os.kill(pid, signal.SIGTERM)
+                signal_tree(pid, signal.SIGTERM)
                 for _ in range(20):
                     time.sleep(0.05)
                     waited_pid, _ = os.waitpid(pid, os.WNOHANG)
                     if waited_pid != 0:
                         break
                 if waited_pid == 0:
-                    os.kill(pid, signal.SIGKILL)
+                    signal_tree(pid, signal.SIGKILL)
                     os.waitpid(pid, os.WNOHANG)
         except Exception:
             pass

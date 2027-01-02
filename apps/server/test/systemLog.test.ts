@@ -4,6 +4,19 @@ import { DatabaseSync } from 'node:sqlite';
 import Fastify from 'fastify';
 import { SystemLog, registerSystemLog } from '../src/db/systemLog.js';
 
+test('opening an existing log removes legacy Live exception details only', (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec('CREATE TABLE runs(project_id TEXT,origin TEXT,provider TEXT,status TEXT)');
+  const log = new SystemLog(db);
+  log.record('Server', 'Live lookup failed · private exception', 'warning');
+  log.record('Server', 'Live lookup failed (provider HTTP 500)', 'warning');
+  const reopened = new SystemLog(db);
+  assert.deepEqual(reopened.recent().map(row => row.message), [
+    'Live lookup failed (provider HTTP 500)', 'Live lookup failed',
+  ]);
+});
+
 test('logs retain 500 entries, capture transitions only and omit request and error contents', async (t) => {
   const db = new DatabaseSync(':memory:');
   db.exec(

@@ -2,8 +2,8 @@ import { modelArgs } from '../services/agentDefaults.js';
 import type { AgentDefaults } from '@rodeo/protocol';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import type { AutonomyMode, ProviderId, ServerWsMessage } from '@rodeo/protocol';
 import {
@@ -17,6 +17,7 @@ import { buildUnattendedAgentEnv, ensureWorkspacesTrusted } from '../adapters/ag
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_PATH = path.join(__dirname, 'pty_bridge.py');
 const MAX_RING_BYTES = 256 * 1024;
+const DETACHED_IDLE_TTL_MS = 30 * 60_000;
 
 interface ManagedPty {
   key: string;
@@ -24,14 +25,46 @@ interface ManagedPty {
   ringBuffer: string;
   cwd: string;
   provider: ProviderId | 'zsh';
+  autonomyMode: AutonomyMode;
   nativeSessionId?: string;
+  detachedSince?: number;
 }
 
 export class PtyManager {
   private ptys = new Map<string, ManagedPty>();
   private mirrorSubscribers = new Map<string, Set<string>>();
+  private reaperTimer?: NodeJS.Timeout;
 
-  constructor(private broadcast: (msg: ServerWsMessage) => void, private agents?: () => AgentDefaults) {}
+  constructor(
+    private broadcast: (msg: ServerWsMessage) => void,
+    private agents?: () => AgentDefaults,
+    private isAttached?: (ptyKey: string) => boolean,
+    detachedIdleTtlMs = DETACHED_IDLE_TTL_MS
+  ) {
+    if (isAttached && detachedIdleTtlMs > 0) {
+      this.reaperTimer = setInterval(() => this.reapIdleDetached(detachedIdleTtlMs), Math.min(60_000, Math.max(50, Math.floor(detachedIdleTtlMs / 2))));
+      this.reaperTimer.unref?.();
+    }
+  }
+
+  public activeCount(): number {
+    return this.ptys.size;
+  }
+
+  public reapIdleDetached(ttlMs = DETACHED_IDLE_TTL_MS, now = Date.now()) {
+    if (!this.isAttached) return;
+    for (const [key, pty] of this.ptys.entries()) {
+      if (this.isAttached(key)) {
+        pty.detachedSince = undefined;
+        continue;
+      }
+      if (pty.detachedSince === undefined) {
+        pty.detachedSince = now;
+      } else if (now - pty.detachedSince >= ttlMs) {
+        this.kill(key);
+      }
+    }
+  }
 
   /**
    * Fans out headless ANSI chunks both to the canonical `slotKey` AND to any
@@ -66,6 +99,7 @@ export class PtyManager {
     ptyKey: string;
     provider: ProviderId | 'zsh';
     cwd: string;
+    workspace?: import('../services/worktreeSetup.js').WorktreeEnvironment;
     nativeSessionId?: string;
     autonomyMode?: AutonomyMode;
     forceInteractive?: boolean;
@@ -99,7 +133,7 @@ export class PtyManager {
 
     if (params.mirrorOnly) {
       return { mode: 'headless_mirror', ringBuffer: (headlessStream?.buffer || '') +
-        '\r\nApple VM · Use the transcript for follow-ups. Interactive host shells are disabled for this run.\r\n' };
+        '\r\nIsolated container · Use the transcript for follow-ups. Interactive host shells are disabled for this run.\r\n' };
     }
 
     if (params.forceInteractive && headlessStream?.running) {
@@ -107,15 +141,19 @@ export class PtyManager {
     }
 
     const effectiveNativeId = params.nativeSessionId || headlessStream?.nativeSessionId;
-    const safeCwd = fs.existsSync(params.cwd) ? path.resolve(params.cwd) : os.homedir();
+    if (!fs.existsSync(params.cwd)) throw Error('Workspace directory is unavailable.');
+    const safeCwd = path.resolve(params.cwd);
+    const autonomyMode = params.autonomyMode || 'autonomous';
     const existing = this.ptys.get(params.ptyKey);
     if (existing) {
       // Verify identity & root CWD match 100%; if stale/mismatched, kill and respawn!
       if (
         existing.cwd === safeCwd &&
+        existing.autonomyMode === autonomyMode &&
         (existing.nativeSessionId || '') === (effectiveNativeId || '') &&
         existing.provider === params.provider
       ) {
+        existing.detachedSince = undefined;
         if (params.cols && params.rows) {
           this.resize(params.ptyKey, params.cols, params.rows);
         }
@@ -130,13 +168,13 @@ export class PtyManager {
     const cmdArgs = this.buildCommand(
       params.provider,
       effectiveNativeId,
-      params.autonomyMode || 'autonomous'
+      autonomyMode
     );
 
     const env = buildUnattendedAgentEnv({
       RODEO_COLS: String(params.cols || 110),
       RODEO_ROWS: String(params.rows || 32),
-    });
+    }, params.workspace?.env);
 
     const proc = spawn('python3', [BRIDGE_PATH, ...cmdArgs], {
       cwd: safeCwd,
@@ -150,10 +188,12 @@ export class PtyManager {
       ringBuffer: headlessStream?.buffer ? headlessStream.buffer + '\r\n' : '',
       cwd: safeCwd,
       provider: params.provider,
+      autonomyMode,
       nativeSessionId: effectiveNativeId,
     };
 
     const appendOutput = (text: string) => {
+      if (params.workspace) text = params.workspace.redact(text);
       managed.ringBuffer += text;
       if (managed.ringBuffer.length > MAX_RING_BYTES) {
         managed.ringBuffer = managed.ringBuffer.slice(managed.ringBuffer.length - MAX_RING_BYTES);
@@ -161,15 +201,23 @@ export class PtyManager {
       this.broadcast({ type: 'pty.output', ptyKey: params.ptyKey, data: text });
     };
 
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     proc.stdout.on('data', (chunk: Buffer) => {
-      appendOutput(chunk.toString('utf8'));
+      const text = stdoutDecoder.write(chunk);
+      if (text) appendOutput(text);
     });
     proc.stderr.on('data', (chunk: Buffer) => {
-      appendOutput(chunk.toString('utf8'));
+      const text = stderrDecoder.write(chunk);
+      if (text) appendOutput(text);
     });
     proc.on('error', (error) => appendOutput('Unable to open terminal: ' + error.message + '\r\n'));
     proc.stdin.on('error', () => {}); // The bridge may exit during a write.
     proc.on('close', (code) => {
+      const outTail = stdoutDecoder.end();
+      if (outTail) appendOutput(outTail);
+      const errTail = stderrDecoder.end();
+      if (errTail) appendOutput(errTail);
       const current = this.ptys.get(params.ptyKey);
       if (current && current !== managed) return;
       this.ptys.delete(params.ptyKey);
@@ -178,6 +226,15 @@ export class PtyManager {
 
     this.ptys.set(params.ptyKey, managed);
     return { ringBuffer: managed.ringBuffer, mode: 'interactive_pty' };
+  }
+
+  public activeSignature(): string {
+    if (this.ptys.size === 0) return '';
+    const parts: string[] = [];
+    for (const [key, pty] of this.ptys) {
+      parts.push(`${key}:${pty.proc.pid ?? 0}`);
+    }
+    return parts.join('|');
   }
 
   private buildCommand(
@@ -222,6 +279,7 @@ export class PtyManager {
     // agy
     const args = [bin, ...flags];
     if (skipPerms) args.push('--dangerously-skip-permissions');
+    else args.push('--mode', 'accept-edits');
     if (nativeSessionId) args.push('--resume', nativeSessionId);
     return args;
   }
@@ -261,6 +319,10 @@ export class PtyManager {
     }
   }
 
+  public usesWorktree(dir: string) {
+    return [...this.ptys.values()].some(pty => pty.cwd === dir || pty.cwd.startsWith(dir + path.sep));
+  }
+
   public hasSessions() {
     return this.ptys.size > 0;
   }
@@ -292,7 +354,8 @@ export class PtyManager {
 
   /**
    * Releases any attached agent TUI PTY for `targetId` (or matching `nativeSessionId`),
-   * awaiting process close (up to 400ms) so single-writer thread locks are cleanly unlinked first.
+   * awaiting process close (up to 1200ms, matching pty_bridge's 1000ms SIGTERM->SIGKILL grace)
+   * so single-writer thread locks are cleanly unlinked first.
    */
   public async releaseAgentPtysForTarget(targetId: string, nativeSessionId?: string): Promise<void> {
     const waiters: Promise<void>[] = [];
@@ -305,7 +368,7 @@ export class PtyManager {
       ) {
         waiters.push(
           new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 350);
+            const t = setTimeout(resolve, 1200);
             p.proc.once('close', () => {
               clearTimeout(t);
               resolve();
@@ -317,6 +380,17 @@ export class PtyManager {
     }
     if (waiters.length > 0) {
       await Promise.all(waiters);
+    }
+  }
+
+  public closeAll() {
+    if (this.reaperTimer) {
+      clearInterval(this.reaperTimer);
+      this.reaperTimer = undefined;
+    }
+    this.mirrorSubscribers.clear();
+    for (const key of [...this.ptys.keys()]) {
+      this.kill(key);
     }
   }
 }

@@ -1,8 +1,11 @@
-import { RunWave } from './ActivityMotion';
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, ChevronRight } from 'lucide-react';
-import type { LiveRunProgress, SwarmMessage } from '@rodeo/protocol';
+import { uiText } from '../workspaceText';
+import { Button } from './ui/button';
+import { ReplyStatus, RunWave, phaseLabels } from './ActivityMotion';
+import React, { memo, useMemo, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import { isReplyPlaceholder, type LiveRunProgress, type LiveStepItem, type SoloSession, type SwarmMessage } from '@rodeo/protocol';
 import { formatMessageTimestamp } from '../utils/time';
+import { sessionFiles, type FileSource } from '../api';
 import { MarkdownView } from './MarkdownView';
 import { UserPrompt } from './UserPrompt';
 import { ProviderTag } from './Icons';
@@ -76,11 +79,27 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
   if (agy) {
     // Journal results include timestamps even for a one-line reply.
     text = text.replace(/^Created At: [^\n]*\n(?:Completed At: [^\n]*\n)?/, '').trim();
+    if (text.startsWith('Encountered error in step execution: permission check failed for ')) {
+      return { ...base, kind: 'error', label: uiText('Error'), title: uiText('Antigravity blocked this tool because it needed approval.') };
+    }
   }
   if (text.startsWith('✻ Thinking:')) {
     const tool = text.match(/\n([\w:-]+ +\{[\s\S]*)$/);
-    if (!tool) return { ...base, kind: 'note', label: 'Thinking', title: '' };
+    if (!tool) {
+      const thought = text.slice('✻ Thinking:'.length).replace(/\s+/g, ' ').trim();
+      return { ...base, kind: 'note', label: uiText('Thinking'), title: thought.slice(0, 140) };
+    }
     text = tool[1];
+  }
+  if (text.startsWith('System: ')) {
+    const rest = text.slice('System: '.length).trim();
+    return {
+      ...base,
+      kind: 'note',
+      label: uiText('System'),
+      title: rest.split('\n', 1)[0].slice(0, 140),
+      body: rest.includes('\n') ? rest : undefined,
+    };
   }
   const command = text.startsWith('$ ');
   const call = text.match(/^([\w:-]+) +(\{[\s\S]*)$/);
@@ -88,8 +107,28 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
     const [, name, input] = call;
     const args = json(input);
     const { label, title } = toolLabel(name);
+    if (name === 'fileChange' && Array.isArray(args?.changes)) {
+      const paths = args.changes
+        .map((c: any) => String(c?.path || '').split('/').slice(-2).join('/'))
+        .filter(Boolean);
+      const diffs = args.changes
+        .map((c: any) => {
+          const header = c?.path ? `${c.kind ? `[${c.kind}] ` : ''}${c.path}` : '';
+          return [header, c?.diff].filter(Boolean).join('\n');
+        })
+        .filter(Boolean);
+      const summary =
+        paths.length > 1 ? `${paths[0]} +${paths.length - 1}` : paths[0] || uiText('Edited files');
+      return {
+        ...base,
+        kind: 'change',
+        label: uiText('File change'),
+        title: summary.slice(0, 160),
+        body: diffs.length ? diffs.join('\n\n') : undefined,
+      };
+    }
     const change =
-      ['Edit', 'MultiEdit', 'Write'].includes(name) ||
+      ['Edit', 'MultiEdit', 'Write', 'fileChange'].includes(name) ||
       (agy && ['write_file', 'edit_file'].includes(name));
     if (agy && name === 'ask_question' && Array.isArray(args?.questions)) {
       const questions: { question: string; options?: string[] }[] = args.questions.filter(
@@ -107,7 +146,7 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
         return {
           ...base,
           kind: 'call',
-          label: 'Question',
+          label: uiText('Question'),
           title: questions[0].question,
           preview: 'question',
           body,
@@ -123,7 +162,7 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
         return {
           ...base,
           kind: 'call',
-          label: 'Plan',
+          label: uiText('Plan'),
           title: current.title,
           preview: 'plan',
           body: plan.map((s) => words(String(s.status || 'pending')) + ' · ' + s.title).join('\n'),
@@ -153,23 +192,34 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
         : undefined,
     };
   }
+  if (command) {
+    const lines = text.split('\n');
+    const exit = lines[1]?.match(/^Exit code ([1-9]\d*)\b/i);
+    if (exit) {
+      return {
+        ...base,
+        kind: 'error',
+        label: uiText('Error'),
+        title: `${exit[0]} · ${lines[0].slice(2, 140)}`,
+      };
+    }
+    return { ...base, kind: 'call', label: 'Shell', title: lines[0].slice(2, 160) };
+  }
   const failure = errorSummary(text);
-  if (failure) return { ...base, kind: 'error', label: 'Error', title: failure };
+  if (failure) return { ...base, kind: 'error', label: uiText('Error'), title: failure };
   if (agy) {
     const exit = text.match(/^Command exited with code (\d+)\./);
     if (exit && Number(exit[1]) !== 0)
-      return { ...base, kind: 'error', label: 'Error', title: exit[0] };
+      return { ...base, kind: 'error', label: uiText('Error'), title: exit[0] };
     const output = text.replace(/^Command exited with code 0\.\s*Command output:\s*/, '');
     return {
       ...base,
       kind: 'result',
-      label: 'Output',
-      title: output.split('\n', 1)[0].slice(0, 140) || 'No output',
+      label: uiText('Output'),
+      title: output.split('\n', 1)[0].slice(0, 140) || uiText('No output'),
       preview: output ? 'output' : undefined,
     };
   }
-  if (command)
-    return { ...base, kind: 'call', label: 'Shell', title: text.slice(2, 160).split('\n')[0] };
   const lines = text.split('\n').length;
   const title =
     lines > 1
@@ -177,7 +227,19 @@ function parseStep(message: SwarmMessage, match: boolean): Step {
       : /^[{[]/.test(text)
         ? 'JSON'
         : text.slice(0, 120) || 'No output';
-  return { ...base, kind: 'result', label: 'Output', title };
+  return { ...base, kind: 'result', label: uiText('Output'), title };
+}
+
+const parsedStepCache = new WeakMap<SwarmMessage, { text: string; step: Step }>();
+
+function cachedParseStep(message: SwarmMessage, match: boolean): Step {
+  const cached = parsedStepCache.get(message);
+  if (cached && cached.text === message.text) {
+    return match ? { ...cached.step, match: true } : cached.step;
+  }
+  const baseStep = parseStep(message, false);
+  parsedStepCache.set(message, { text: message.text, step: baseStep });
+  return match ? { ...baseStep, match: true } : baseStep;
 }
 
 type Entry = { message: SwarmMessage; match: boolean; steps?: Step[] };
@@ -193,9 +255,9 @@ export function groupTranscript(messages: SwarmMessage[], highlight: string, hid
     const previous = entries.at(-1);
     if (!tool) entries.push({ message, match });
     else if (previous?.steps) {
-      previous.steps.push(parseStep(message, match));
+      previous.steps.push(cachedParseStep(message, match));
       previous.match ||= match;
-    } else entries.push({ message, match, steps: [parseStep(message, match)] });
+    } else entries.push({ message, match, steps: [cachedParseStep(message, match)] });
   }
   return entries;
 }
@@ -235,21 +297,32 @@ function ActivityTrace({ steps }: { steps: Step[] }) {
   );
 }
 
-function StepRow({ step, expanded, jump }: { step: Step; expanded: boolean; jump?: number }) {
+const MAX_STEP_PREVIEW_CHARS = 8_000;
+
+function BoundedPre({ text, className }: { text: string; className?: string }) {
+  const [showFull, setShowFull] = useState(false);
+  const clipped = !showFull && text.length > MAX_STEP_PREVIEW_CHARS;
+  return (
+    <>
+      <pre className={className}>
+        {clipped ? text.slice(0, MAX_STEP_PREVIEW_CHARS) + '\n…' : text}
+      </pre>
+      {clipped && (
+        <Button variant="ghost" size="xs" onClick={() => setShowFull(true)}>
+          {uiText('Show full output')} ({text.length.toLocaleString()} chars)
+        </Button>
+      )}
+    </>
+  );
+}
+
+const StepRow = memo(function StepRow({ step, expanded }: { step: Step; expanded: boolean }) {
   const [manual, setManual] = useState<boolean>();
-  const toggle = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!jump) return;
-    setManual(true);
-    toggle.current?.focus({ preventScroll: true });
-    toggle.current?.scrollIntoView({ block: 'center' });
-  }, [jump]);
   const open = manual ?? (step.match || expanded);
   const diff = typeof step.before === 'string' || typeof step.after === 'string';
   return (
     <div className={'activity-step' + (step.match ? ' msg-highlight' : '')} data-kind={step.kind}>
       <button
-        ref={toggle}
         className="step-toggle"
         aria-expanded={open}
         onClick={() => setManual(!open)}
@@ -266,41 +339,39 @@ function StepRow({ step, expanded, jump }: { step: Step; expanded: boolean; jump
           </div>
           {diff && (
             <>
-              {typeof step.before === 'string' && <pre className="removed">{step.before}</pre>}
-              {typeof step.after === 'string' && <pre className="added">{step.after}</pre>}
+              {typeof step.before === 'string' && <BoundedPre className="removed" text={step.before} />}
+              {typeof step.after === 'string' && <BoundedPre className="added" text={step.after} />}
             </>
           )}
-          {step.body && <pre>{step.body}</pre>}
+          {step.body && <BoundedPre text={step.body} />}
           {diff || step.body ? (
             <details open={step.match}>
-              <summary>Raw input</summary>
-              <pre>{step.raw}</pre>
+              <summary>{uiText('Raw input')}</summary>
+              <BoundedPre text={step.raw} />
             </details>
           ) : (
-            <pre>{step.raw}</pre>
+            <BoundedPre text={step.raw} />
           )}
         </div>
       )}
     </div>
   );
-}
+});
 
-function Activity({
+const Activity = memo(function Activity({
   steps,
   mode,
   recent,
+  answered,
   live,
 }: {
   steps: Step[];
   mode: StepExpandMode;
   recent: boolean;
+  answered?: boolean;
   live?: LiveRunProgress;
 }) {
   const [manual, setManual] = useState<boolean>();
-  const [jump, setJump] = useState(0);
-  const errors = steps.filter((s) => s.kind === 'error');
-  const nextError = errors.length ? errors[jump % errors.length] : null;
-  const targetId = errors.length && jump ? errors[(jump - 1) % errors.length].id : null;
   const open = manual ?? (mode === 'all' || recent || steps.some((s) => s.match));
   // Keep questions and the latest plan visible even after many subsequent calls.
   const plan = steps.findLast((s) => s.preview === 'plan');
@@ -311,7 +382,8 @@ function Activity({
     : manual === false
       ? []
       : steps.filter(
-          (s) => s.preview === 'question' || s === plan || actions.includes(s) || s === output
+          (s) => s.preview === 'question' ||
+            (!(answered && mode === 'compact') && (s === plan || actions.includes(s) || s === output))
         );
   const names = [
     ...new Set(steps.filter((s) => s.kind === 'call' || s.kind === 'change').map((s) => s.label)),
@@ -326,45 +398,25 @@ function Activity({
       <button
         className="activity-toggle"
         aria-expanded={open}
-        onClick={() => {
-          setManual(!open);
-          setJump(0);
-        }}
+        onClick={() => setManual(!open)}
       >
         <span className="activity-heading">
           {live && <RunWave />}
           <strong>
             {live ? 'Live · ' + live.stepCount : steps.length}{' '}
-            {(live?.stepCount ?? steps.length) === 1 ? 'step' : 'steps'}
+            {(live?.stepCount ?? steps.length) === 1 ? uiText('step') : uiText('steps')}
           </strong>
           <ActivityTrace steps={steps} />
           <span className="activity-tools">{live?.headline || summary}</span>
           <ChevronRight size={15} />
         </span>
       </button>
-      {nextError && (
-        <button
-          className="activity-warning"
-          onClick={() => {
-            setManual(true);
-            setJump(jump + 1);
-          }}
-        >
-          <CircleAlert size={14} />
-          <strong>
-            {errors.length} {errors.length === 1 ? 'error' : 'errors'}
-          </strong>
-          <span title={nextError.title}>{nextError.title}</span>
-          <strong>{jump && errors.length > 1 ? 'Next error' : 'View error'}</strong>
-        </button>
-      )}
       {visible.length > 0 && (
         <div className="activity-steps">
           {visible.map((step, i) => (
             <StepRow
               key={step.id}
               step={step}
-              jump={targetId === step.id ? jump : undefined}
               expanded={
                 mode === 'all' || (recent && i >= steps.length - 4) || step.preview === 'question'
               }
@@ -374,18 +426,47 @@ function Activity({
       )}
     </section>
   );
+});
+
+function activitySteps(steps: LiveStepItem[] = []): Step[] {
+  return steps.map((s): Step => ({
+    id: String(s.index),
+    number: s.index,
+    timestamp: s.timestamp,
+    match: false,
+    kind: s.isError
+      ? 'error'
+      : s.kind === 'tool_output'
+        ? 'result'
+        : s.kind === 'tool_call'
+          ? 'call'
+          : 'note',
+    label: s.isError
+      ? uiText('Error')
+      : s.toolName
+        ? toolLabel(s.toolName).label
+        : s.kind === 'tool_output'
+          ? uiText('Output')
+          : uiText('Agent'),
+    title: s.title,
+    raw: s.body || s.title,
+  }));
 }
 
 export const Transcript = memo(function Transcript({
   messages,
+  source,
   mode,
   highlight,
   live,
+  session,
 }: {
   messages: SwarmMessage[];
+  source?: FileSource;
   mode: StepExpandMode;
   highlight: string;
   live?: LiveRunProgress;
+  session?: Pick<SoloSession, 'status' | 'worktreeSetup'>;
 }) {
   const hideTools = mode === 'messages';
   const entries = useMemo(
@@ -393,44 +474,37 @@ export const Transcript = memo(function Transcript({
     [messages, highlight, hideTools]
   );
   const lastGroup = entries.findLastIndex((e) => e.steps);
-  const liveSteps =
-    live?.recentSteps?.map((s): Step => ({
-      id: String(s.index),
-      number: s.index,
-      timestamp: s.timestamp,
-      match: false,
-      kind: s.isError
-        ? 'error'
-        : s.kind === 'tool_output'
-          ? 'result'
-          : s.kind === 'tool_call'
-            ? 'call'
-            : 'note',
-      label: s.isError
-        ? 'Error'
-        : s.toolName
-          ? toolLabel(s.toolName).label
-          : s.kind === 'tool_output'
-            ? 'Output'
-            : 'Agent',
-      title: s.title,
-      raw: s.body || s.title,
-    })) || [];
+  const liveSteps = useMemo(() => activitySteps(live?.recentSteps), [live?.recentSteps]);
+  const last = messages.at(-1);
+  const active = live
+    ? live.phase !== 'done' && (!live.messageId || live.messageId === last?.id)
+    : session?.status === 'running';
+  const pending = active && last && isReplyPlaceholder(last, session?.worktreeSetup) ? last : undefined;
+  // Show a single status until either the reply or visible live steps take its place.
+  const starting = (live?.phase === 'starting' || live?.phase === 'thinking') &&
+    !live.stepCount && !liveSteps.length;
+  const showActivity = live && !hideTools && !starting && live.phase !== 'done';
+  const showStatus = pending ? !showActivity : starting && (!last || last.provider === 'user');
+  const fallback = pending?.text === 'Running tools…' ? 'Using tools' : 'Starting';
+  const label = live ? phaseLabels[live.phase] : fallback;
+  const status = showStatus ? <ReplyStatus label={label} /> : null;
   return (
     <div className="transcript">
-      {!entries.length && (!live || hideTools) && (
+      {!entries.length && !status && (!live || hideTools) && (
         <p className="transcript-empty">
           {hideTools
-            ? 'No messages to show. Switch to grouped activity to see tool steps.'
-            : 'No messages yet.'}
+            ? uiText('No messages to show. Switch to grouped activity to see tool steps.')
+            : uiText('No messages yet.')}
         </p>
       )}
       {entries.map(({ message: m, match, steps }, i) => {
+        if (m === pending && !status) return null;
         if (steps)
           return (
             <Activity
               key={m.id}
               steps={steps}
+              answered={entries[i + 1]?.message.roleKind === 'assistant'}
               mode={mode}
               recent={mode === 'recent' && i === lastGroup && !liveSteps.length}
             />
@@ -452,12 +526,19 @@ export const Transcript = memo(function Transcript({
                 {time.slice(-8, -3)}
               </time>
             </header>
-            {user ? <UserPrompt text={m.text} /> : <MarkdownView content={m.text} />}
+            {m.steps?.length && !hideTools && live?.messageId !== m.id ? (
+              <Activity answered={!!m.text.trim() && m !== pending} mode={mode} recent={mode === 'recent' && i === entries.length - 1} steps={activitySteps(m.steps)} />
+            ) : null}
+            {m === pending ? status : user ? (
+              <UserPrompt source={source ?? sessionFiles(m.targetId)} text={m.text} />
+            ) : (
+              <MarkdownView source={source ?? sessionFiles(m.targetId)} content={m.text} />
+            )}
           </article>
         );
       })}
-      {live &&
-        !hideTools &&
+      {!pending && status}
+      {showActivity &&
         (liveSteps.length ? (
           <Activity live={live} mode={mode} recent={mode === 'recent'} steps={liveSteps} />
         ) : (

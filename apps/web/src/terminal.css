@@ -4,12 +4,11 @@
   font-display: swap;
 }
 
-/* FitAddon measures the full size of xterm's parent, including its padding. */
 .pty-frame {
   display: flex;
   flex: 1;
   width: 100%;
-  padding: 8px 10px;
+  padding: 4px 8px;
   background: var(--bg-input);
   overflow: hidden;
   font-feature-settings: normal;

@@ -42,6 +42,4 @@ test('first launch uses local scripts and explicit rules, then preserves user ed
   assert.deepEqual(db.listProjects(false).map(p => p.name), ['App']);
   assert.deepEqual(db.listRules().map(r => r.title), ['Compile']);
   assert.deepEqual(db.listRoutines(), []);
-  assert.deepEqual(db.listSavedChecks(), []);
-  assert.deepEqual(db.listMonitors(), []);
 });

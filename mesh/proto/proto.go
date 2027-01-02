@@ -10,23 +10,30 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 const (
 	// Version 2 binds the rotating key exchange to both tunnel keys.
 	Version = 2
 	// Path and subprotocol of the relay endpoint.
-	Path        = "/v1/mesh"
-	Subprotocol = "rodeo-mesh.v2"
+	Path             = "/v1/mesh"
+	WebTransportPath = "/v1/mesh/wt"
+	Subprotocol      = "rodeo-mesh.v2"
 )
 
 const (
-	FramePacket  byte = 1 // an encrypted tunnel packet
-	FrameControl byte = 2 // a peer-to-peer control message, such as a key exchange
+	FramePacket       byte = 1 // an encrypted tunnel packet
+	FrameControl      byte = 2 // a peer-to-peer control message, such as a key exchange
+	FrameProbe        byte = 3 // a relay-echoed datagram reachability and liveness probe
+	FrameProbeConfirm byte = 4 // echo only, wait for FrameProbeAck before routing
+	FrameProbeAck     byte = 5 // first eight bytes of an echoed FrameProbeConfirm
+	FrameUntrusted    byte = 6 // an untrusted carrier stream frame (public web assets & E2E envelopes)
 )
 
 // Key is a device's current tunnel public key. It rotates; the device key does not.
@@ -82,10 +89,18 @@ type Challenge struct {
 type Hello struct {
 	Version     int    `json:"version"`
 	DeviceID    string `json:"device_id"`
+	DeviceKey   string `json:"device_key,omitempty"`  // optional for mobile/client peers not listed in public.devices
+	DeviceName  string `json:"device_name,omitempty"` // display name for mobile/client peers
 	AccessToken string `json:"access_token"`
 	TunnelKey   Key    `json:"tunnel_key"`
 	Binding     []byte `json:"binding"` // signature over Binding(DeviceID, TunnelKey)
 	Proof       []byte `json:"proof"`   // signature over Proof(nonce, DeviceID)
+}
+
+// Auth refreshes a connected device's access token without tearing down the tunnel.
+type Auth struct {
+	Type        string `json:"type"` // "auth"
+	AccessToken string `json:"access_token"`
 }
 
 // Peer describes another device of the same account.
@@ -97,12 +112,21 @@ type Peer struct {
 	Binding   []byte `json:"binding"`
 }
 
+// WebTransport describes an optional QUIC datagram endpoint for an active session.
+type WebTransport struct {
+	URL        string `json:"url"`
+	CertSHA256 []byte `json:"cert_sha256,omitempty"`
+	Token      string `json:"token"`
+	ProbeAck   bool   `json:"probe_ack,omitempty"`
+}
+
 // Event is a relay message after the handshake: "welcome", "join", "leave" or "error".
 type Event struct {
-	Type    string `json:"type"`
-	Peers   []Peer `json:"peers,omitempty"`
-	Peer    *Peer  `json:"peer,omitempty"`
-	Message string `json:"message,omitempty"`
+	Type         string        `json:"type"`
+	Peers        []Peer        `json:"peers,omitempty"`
+	Peer         *Peer         `json:"peer,omitempty"`
+	Message      string        `json:"message,omitempty"`
+	WebTransport *WebTransport `json:"webtransport,omitempty"`
 }
 
 // OverlayPrefix holds every device's overlay address: fd52:6f64:656f::/48.
@@ -116,15 +140,47 @@ func OverlayAddr(deviceID string) netip.Addr {
 	return netip.AddrFrom16(addr)
 }
 
-// ParseDeviceKey reads an algorithm-tagged device public key.
+// FormatDeviceKey encodes an Ed25519 public key as "ed25519:<b64(32B)>".
+func FormatDeviceKey(pub ed25519.PublicKey) string {
+	return AlgEd25519 + ":" + base64.StdEncoding.EncodeToString(pub)
+}
+
+// ParseDeviceKey reads a canonical Ed25519 algorithm-tagged device public key.
 func ParseDeviceKey(s string) (ed25519.PublicKey, error) {
 	encoded, ok := strings.CutPrefix(s, "ed25519:")
 	if !ok {
 		return nil, fmt.Errorf("unsupported device key type in %q", s)
 	}
-	raw, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid ed25519 device key")
+	return parseEd25519Raw(encoded)
+}
+
+// TokenExpiry extracts the Unix "exp" claim from a standard 3-segment JWT.
+// Non-JWT or claimless tokens (such as synthetic test tokens) return ok == false.
+func TokenExpiry(token string) (time.Time, bool) {
+	first := strings.IndexByte(token, '.')
+	if first <= 0 {
+		return time.Time{}, false
 	}
-	return ed25519.PublicKey(raw), nil
+	rest := token[first+1:]
+	second := strings.IndexByte(rest, '.')
+	if second <= 0 || second == len(rest)-1 || strings.IndexByte(rest[second+1:], '.') >= 0 {
+		return time.Time{}, false
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(rest[:second])
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims struct {
+		Exp *int64 `json:"exp"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Exp == nil || *claims.Exp <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(*claims.Exp, 0), true
+}
+
+// TokenExpired reports whether token is a JWT whose "exp" timestamp is at or before now.
+func TokenExpired(token string, now time.Time) bool {
+	exp, ok := TokenExpiry(token)
+	return ok && !exp.After(now)
 }

@@ -1,46 +1,49 @@
+import { uiText } from '../workspaceText';
 import type { ReactNode } from 'react';
 import {
-  agentNames,
+  agentName, isAcp,
+  type AgentDefaults,
+  type ProviderId,
+  type RunProvider,
   type PipelineStage,
   type PipelineStageKind,
   type PipelineTaskProvider,
   type StageGateMode,
   type StageWorkspacePolicy,
 } from '@rodeo/protocol';
-import { Picker, agentOptions } from './Controls';
+import { Picker, agentOptions, type Choice } from './Controls';
 import { RodeoIcon } from './Icons';
+import { PipelineAgentModelPicker } from './LaunchOptions';
 import { stageLocked } from './topologyLayout';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 
-const TASK_PROVIDER_OPTIONS = [
-  ...agentOptions,
-  {
-    value: 'deferred' as PipelineTaskProvider,
-    label: 'Decide Judge Later',
-    detail: 'Pause after solutions finish so you can choose who judges.',
-  },
-];
+const DEFERRED_OPTION: Choice<PipelineTaskProvider> = {
+  value: 'deferred',
+  get label() { return uiText('Decide Judge Later'); },
+  icon: <RodeoIcon name="pauseGate" size={14} />,
+  get detail() { return uiText('Pause after solutions finish so you can choose who judges.'); },
+};
 
 const WORKSPACE_POLICY_OPTIONS: { value: StageWorkspacePolicy; label: string }[] = [
-  { value: 'readonly', label: 'Read-Only Analysis' },
-  { value: 'isolated_worktrees', label: 'Isolated Worktrees' },
-  { value: 'integration_worktree', label: 'Integration Worktree' },
-  { value: 'shared_worktree', label: 'Shared Worktree' },
+  { value: 'readonly', get label() { return uiText('Read-Only Analysis'); } },
+  { value: 'isolated_worktrees', get label() { return uiText('Isolated Worktrees'); } },
+  { value: 'integration_worktree', get label() { return uiText('Integration Worktree'); } },
+  { value: 'shared_worktree', get label() { return uiText('Shared Worktree'); } },
 ];
 
 const STAGE_GATE_OPTIONS: { value: StageGateMode; label: string }[] = [
-  { value: 'auto', label: 'Auto-continue' },
-  { value: 'pause_before', label: 'Pause before stage' },
-  { value: 'pause_after', label: 'Pause after stage' },
+  { value: 'auto', get label() { return uiText('Auto-continue'); } },
+  { value: 'pause_before', get label() { return uiText('Pause before stage'); } },
+  { value: 'pause_after', get label() { return uiText('Pause after stage'); } },
 ];
 
 export const STAGE_KIND_OPTIONS: { value: PipelineStageKind; label: string }[] = [
-  { value: 'work', label: 'Solve / Analyze' },
-  { value: 'judge', label: 'Judge / Audit' },
-  { value: 'integrate', label: 'Integrate' },
-  { value: 'synthesize', label: 'Synthesize' },
+  { value: 'work', get label() { return uiText('Solve / Analyze'); } },
+  { value: 'judge', get label() { return uiText('Judge / Audit'); } },
+  { value: 'integrate', get label() { return uiText('Integrate'); } },
+  { value: 'synthesize', get label() { return uiText('Synthesize'); } },
 ];
 
 export type TopologySelection =
@@ -49,6 +52,9 @@ export type TopologySelection =
   | { type: 'task'; stageId: string; taskId: string };
 
 export type TopologyEditor = {
+  taskOptions?: Choice<RunProvider>[];
+  agentDefaults?: AgentDefaults;
+  agentModels?: Partial<Record<ProviderId, string[]>>;
   stages: PipelineStage[];
   objective: string;
   criteria: string[];
@@ -78,7 +84,7 @@ export function TopologyInspector({
     selection.type === 'task' && stage ? stage.tasks.findIndex((t) => t.id === selection.taskId) : -1;
 
   return (
-    <aside className="topology-inspector" aria-label="Topology details">
+    <aside className="topology-inspector" aria-label={uiText('Topology details')}>
       {selection.type === 'task' && stage && tIdx >= 0 ? (
         <TaskPanel editor={editor} select={select} sIdx={sIdx} tIdx={tIdx} />
       ) : selection.type !== 'brief' && stage ? (
@@ -112,8 +118,8 @@ function BriefPanel({ editor }: { editor: TopologyEditor }) {
   const { criteria, checks } = editor;
   return (
     <>
-      <PanelHead eyebrow="Brief" title="Problem statement & evaluation criteria" />
-      <Field label="Problem statement">
+      <PanelHead eyebrow="Brief" title={uiText('Problem statement & evaluation criteria')} />
+      <Field label={uiText('Problem statement')}>
         <Textarea
           rows={4}
           value={editor.objective}
@@ -123,7 +129,7 @@ function BriefPanel({ editor }: { editor: TopologyEditor }) {
       </Field>
 
       <div className="topology-field">
-        <span>Evaluation criteria</span>
+        <span>{uiText('Evaluation criteria')}</span>
         {criteria.map((crit, cIdx) => (
           <div key={cIdx} className="topology-criterion">
             <span className="mono">{cIdx + 1}.</span>
@@ -154,14 +160,13 @@ function BriefPanel({ editor }: { editor: TopologyEditor }) {
             size="sm"
             onClick={() => editor.setCriteria([...criteria, 'New acceptance criterion'])}
           >
-            <RodeoIcon name="plus" size={12.5} /> Add Criterion
-          </Button>
+            <RodeoIcon name="plus" size={12.5} /> {uiText('Add Criterion')}</Button>
         </div>
       </div>
 
       {editor.availableChecks.length > 0 && (
         <div className="topology-field">
-          <span>Automated verification checks</span>
+          <span>{uiText('Automated verification checks')}</span>
           <div className="topology-pills">
             {editor.availableChecks.map((cmd) => {
               const active = checks.includes(cmd);
@@ -194,8 +199,8 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
   return (
     <>
       <PanelHead eyebrow={`Stage ${sIdx + 1}`} title={stage.title} />
-      {locked && <span className="tag-soft">Locked ({stage.status})</span>}
-      <Field label="Title">
+      {locked && <span className="tag-soft">{uiText('Locked (')}{stage.status})</span>}
+      <Field label={uiText('Title')}>
         <Input
           value={stage.title}
           disabled={locked}
@@ -204,10 +209,10 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
       </Field>
       {!locked && (
         <>
-          <Field label="Kind">
+          <Field label={uiText('Kind')}>
             <Picker
               className="compact-select"
-              label="Kind"
+              label={uiText('Kind')}
               value={stage.kind}
               onChange={(kind) =>
                 update((s) => ({
@@ -226,19 +231,19 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
               options={STAGE_KIND_OPTIONS}
             />
           </Field>
-          <Field label="Workspace">
+          <Field label={uiText('Workspace')}>
             <Picker
               className="compact-select"
-              label="Workspace"
+              label={uiText('Workspace')}
               value={stage.workspacePolicy}
               onChange={(ws) => update((s) => ({ ...s, workspacePolicy: ws as StageWorkspacePolicy }))}
               options={WORKSPACE_POLICY_OPTIONS}
             />
           </Field>
-          <Field label="Gate">
+          <Field label={uiText('Gate')}>
             <Picker
               className="compact-select"
-              label="Gate"
+              label={uiText('Gate')}
               value={stage.gate}
               onChange={(g) => update((s) => ({ ...s, gate: g as StageGateMode }))}
               options={STAGE_GATE_OPTIONS}
@@ -258,7 +263,7 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
                   }))
                 }
               >
-                {stage.dynamicExpand ? '⚡ Dynamic Adapt On' : '+ Dynamic Adapt'}
+                {stage.dynamicExpand ? uiText('⚡ Dynamic Adapt On') : uiText('+ Dynamic Adapt')}
               </button>
             )}
           </div>
@@ -270,8 +275,7 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
                 select({ type: 'task', stageId: stage.id, taskId: editor.addTask(sIdx) })
               }
             >
-              <RodeoIcon name="plus" size={12.5} /> Add Agent
-            </Button>
+              <RodeoIcon name="plus" size={12.5} /> {uiText('Add Agent')}</Button>
             {editor.stages.length > 1 && (
               <Button
                 variant="ghost"
@@ -281,8 +285,7 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
                   select({ type: 'brief' });
                 }}
               >
-                <RodeoIcon name="trash" size={13} /> Delete Stage
-              </Button>
+                <RodeoIcon name="trash" size={13} /> {uiText('Delete Stage')}</Button>
             )}
           </div>
         </>
@@ -294,6 +297,11 @@ function StagePanel({ editor, select, sIdx }: PanelProps & { sIdx: number }) {
 function TaskPanel({ editor, select, sIdx, tIdx }: PanelProps & { sIdx: number; tIdx: number }) {
   const stage = editor.stages[sIdx];
   const task = stage.tasks[tIdx];
+  const options: Choice<RunProvider>[] = editor.taskOptions ?? agentOptions;
+  const choice = options.find(option => option.value === task.provider);
+  const reason = isAcp(task.provider) && !choice
+    ? agentName(task.provider) + ' is disconnected. Connect it in System → Overview or choose another agent.'
+    : choice?.disabled ? choice.detail : undefined;
   const locked = stageLocked(stage);
   const patchTask = (patch: Partial<typeof task>) =>
     editor.updateStage(sIdx, (s) => ({
@@ -303,13 +311,17 @@ function TaskPanel({ editor, select, sIdx, tIdx }: PanelProps & { sIdx: number; 
   return (
     <>
       <PanelHead eyebrow={`Stage ${sIdx + 1} · Agent ${tIdx + 1}`} title={task.label} />
-      <Field label="Agent">
-        <Picker
-          className="compact-select"
-          label="Agent"
+      <Field label={uiText('Agent & model')}>
+        <PipelineAgentModelPicker
+          layout="stacked"
+          label={uiText('Agent')}
           disabled={locked}
-          value={(task.provider || 'claude') as PipelineTaskProvider}
-          onChange={(prov) =>
+          provider={(task.provider || 'claude') as PipelineTaskProvider}
+          providerChoices={stage.kind === 'judge' ? [...options, DEFERRED_OPTION] : options}
+          agentDefaults={editor.agentDefaults}
+          agentModels={editor.agentModels}
+          options={task.agentOptions}
+          onProviderChange={(prov) =>
             editor.updateStage(sIdx, (s) => ({
               ...s,
               gate: prov === 'deferred' && s.gate === 'auto' ? 'pause_before' : s.gate,
@@ -318,38 +330,44 @@ function TaskPanel({ editor, select, sIdx, tIdx }: PanelProps & { sIdx: number; 
                   ? {
                       ...t,
                       provider: prov,
+                      agentOptions: undefined,
                       label:
                         prov === 'deferred'
-                          ? 'Judge (Choose Later)'
+                          ? uiText('Judge (Choose Later)')
                           : stage.kind === 'judge'
-                            ? `${agentNames[prov]} Judge`
-                            : `${agentNames[prov]} Contender`,
+                            ? `${agentName(prov)} Judge`
+                            : `${agentName(prov)} Contender`,
                     }
                   : t
               ),
             }))
           }
-          options={stage.kind === 'judge' ? TASK_PROVIDER_OPTIONS : agentOptions}
+          onOptionsChange={(next) =>
+            patchTask({
+              agentOptions: next.model || next.effort ? next : undefined,
+            })
+          }
         />
       </Field>
-      <Field label="Role">
+      {reason && <p className="section-hint" role="alert">{reason}</p>}
+      <Field label={uiText('Role')}>
         <Input
           value={task.label}
           disabled={locked}
           onChange={(e) => patchTask({ label: e.target.value })}
         />
       </Field>
-      <Field label="Instruction">
+      <Field label={uiText('Instruction')}>
         <Textarea
           rows={8}
           disabled={locked}
           value={task.instruction}
           onChange={(e) => patchTask({ instruction: e.target.value })}
-          placeholder="Assigned perspective, role directive, or scope…"
+          placeholder={uiText('Assigned perspective, role directive, or scope…')}
         />
       </Field>
       {stage.kind === 'work' && (
-        <Field label="File scope">
+        <Field label={uiText('File scope')}>
           <Input
             disabled={locked}
             value={(task.allowedPaths || []).join(', ')}
@@ -360,7 +378,7 @@ function TaskPanel({ editor, select, sIdx, tIdx }: PanelProps & { sIdx: number; 
                 .filter(Boolean);
               patchTask({ allowedPaths: paths.length ? paths : undefined });
             }}
-            placeholder="Optional globs (e.g. apps/server/**, docs/**)"
+            placeholder={uiText('Optional globs (e.g. apps/server/**, docs/**)')}
           />
         </Field>
       )}
@@ -377,8 +395,7 @@ function TaskPanel({ editor, select, sIdx, tIdx }: PanelProps & { sIdx: number; 
               select({ type: 'stage', stageId: stage.id });
             }}
           >
-            <RodeoIcon name="trash" size={13} /> Remove Agent
-          </Button>
+            <RodeoIcon name="trash" size={13} /> {uiText('Remove Agent')}</Button>
         </div>
       )}
     </>

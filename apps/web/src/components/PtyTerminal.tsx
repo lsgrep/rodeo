@@ -90,8 +90,22 @@ export function PtyTerminal({
       wsHub.send({ type: 'pty.input', ptyKey, data });
     });
 
+    let disposed = false;
+    let symbolsRequested = false;
+    const ensureSymbolFont = (text: string) => {
+      if (symbolsRequested || !document.fonts || !/[\uE000-\uF8FF]/.test(text)) return;
+      symbolsRequested = true;
+      void document.fonts.load(`${fontSize}px "Rodeo Symbols"`, '\uF07C').then(() => {
+        if (disposed) return;
+        term.options.fontFamily = terminalFonts;
+        fit();
+        term.refresh(0, term.rows - 1);
+      }, () => {});
+    };
+
     const unsub = wsHub.subscribe((msg) => {
       if (msg.type === 'pty.output' && msg.ptyKey === ptyKey) {
+        ensureSymbolFont(msg.data);
         term.write(msg.data);
       } else if (msg.type === 'pty.exit' && msg.ptyKey === ptyKey) {
         term.writeln(`\r\n\x1b[33m[Rodeo PTY exited with code ${msg.exitCode}]\x1b[0m`);
@@ -104,14 +118,11 @@ export function PtyTerminal({
     const ro = new ResizeObserver(fit);
     ro.observe(el);
 
-    // Attach immediately. Switching families after loading also invalidates
-    // xterm's cached character dimensions, including widths of private glyphs.
-    let disposed = false;
+    // Attach immediately. Load JetBrains Mono up front; defer 902 KB NerdSymbols until PUA glyphs appear.
     if (document.fonts) {
       void Promise.allSettled([
         document.fonts.load(`400 ${fontSize}px "JetBrains Mono NL"`),
         document.fonts.load(`700 ${fontSize}px "JetBrains Mono NL"`),
-        document.fonts.load(`${fontSize}px "Rodeo Symbols"`, '\uF07C'),
       ]).then(() => {
         if (disposed) return;
         term.options.fontFamily = terminalFonts;

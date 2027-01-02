@@ -11,6 +11,21 @@ export function RunWave() {
   );
 }
 
+// A traveling crest echoes the bars in the transcript's activity trace.
+export function ReplyStatus({ label }: { label: string }) {
+  return (
+    <div className="reply-status" role="status">
+      <svg width="43" height="20" viewBox="0 0 43 20" fill="currentColor" aria-hidden="true">
+        {[6, 10, 16, 12, 20, 14, 16, 10, 6].map((height, i) => (
+          <rect key={i} x={i * 5} y={10 - height / 2} width="3" height={height} rx="1.5"
+            style={{ animationDelay: `${i * 90 - 1050}ms` }} />
+        ))}
+      </svg>
+      {label}
+    </div>
+  );
+}
+
 export function Orbit() {
   return (
     <svg className="orbit" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true">
@@ -23,22 +38,38 @@ export function Orbit() {
   );
 }
 
+const slowWave = 'M0 24q18-14 36 0t36 0t36 0t36 0t36 0t36 0t36 0t36 0';
+
+export function PingWave() {
+  return (
+    <svg className="loading-waves" width="36" height="16" viewBox="0 7 144 34" preserveAspectRatio="none" fill="none" aria-hidden="true">
+      <path d={slowWave} stroke="currentColor" strokeWidth="1.5" vectorEffect="non-scaling-stroke" />
+    </svg>
+  );
+}
+
+export function LoadingWaves() {
+  return (
+    <svg className="loading-waves" width="144" height="34" viewBox="0 12 144 34" preserveAspectRatio="none" fill="none" aria-hidden="true">
+      <g stroke="currentColor" strokeWidth="1.6">
+        <path opacity=".36" d={slowWave} />
+        <path opacity=".65" d="M0 28c22 0 25 10 48 3s18-14 36-9 35 6 60 6c22 0 25 10 48 3s18-14 36-9 35 6 60 6" />
+        <path d="M0 35c25 0 34-16 60-6s19 14 47 7 23-1 37-1c25 0 34-16 60-6s19 14 47 7 23-1 37-1" />
+      </g>
+    </svg>
+  );
+}
+
 export function LoadingScene({ children }: { children: string }) {
   return (
     <span className="loading-scene">
-      <svg width="144" height="34" viewBox="0 12 144 34" fill="none" aria-hidden="true">
-        <g stroke="currentColor" strokeWidth="1.6">
-          <path opacity=".36" d="M0 24q18-14 36 0t36 0t36 0t36 0t36 0t36 0t36 0t36 0" />
-          <path opacity=".65" d="M0 28c22 0 25 10 48 3s18-14 36-9 35 6 60 6c22 0 25 10 48 3s18-14 36-9 35 6 60 6" />
-          <path d="M0 35c25 0 34-16 60-6s19 14 47 7 23-1 37-1c25 0 34-16 60-6s19 14 47 7 23-1 37-1" />
-        </g>
-      </svg>
+      <LoadingWaves />
       {children}
     </span>
   );
 }
 
-const phases = {
+export const phaseLabels = {
   starting: 'Starting',
   thinking: 'Thinking',
   tool_running: 'Using tool',
@@ -49,7 +80,7 @@ const phases = {
 } satisfies Record<LiveRunProgress['phase'], string>;
 
 export function runActivity(run: Pick<RunRecord, 'status'>, progress?: Pick<LiveRunProgress, 'phase'>) {
-  if (progress) return phases[progress.phase];
+  if (progress) return phaseLabels[progress.phase];
   if (run.status === 'collaborating') return 'Collaborating';
   return run.status === 'running' ? 'Running' : '';
 }

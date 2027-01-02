@@ -1,7 +1,8 @@
 import type {
+  AdminHealthSnapshot,
   VmAccount, VmAccountProvider, VmAccountAction,
-  ActiveMonitor,
   LaunchReference,
+  LaunchAttachment,
   LaunchMention,
   AgentOptions,
   AgentQuota,
@@ -9,9 +10,9 @@ import type {
   AgentDefaults,
   MrReviewSettings,
   LaunchPreferences,
+  LiveStepItem,
   SystemInventory,
   AutonomyMode,
-  BootstrapStatus,
   ClientWsMessage,
   DashboardSnapshot,
   DefinitionDraft,
@@ -28,22 +29,15 @@ import type {
   PipelinePattern,
   PipelinePlanPatch,
   PipelineTaskProvider,
-  Playbook,
-  WorkRecord,
-  InvestigationAction,
-  PlanningOptions,
-  ExecutionPlan,
-  ProblemAction,
-  WorkSummary, ProblemSuggestion, SuggestionChoice, ProblemAdjustment,
-  TrashedProblem,
-  ProblemStreamEvent,
   Project,
   ProjectIcon,
-  ProviderId,
+  ProjectVcs,
+  ProjectWorktrees, WorktreeRecipe,
+  TransferExport, TransferImport, TransferPreview, TransferResult,
+  ProviderId, RunProvider, AcpConfig, AcpAgent, AcpId,
   Routine,
   RoutineGateMode,
   RsiBlueprint,
-  RsiLoop,
   RunRecord,
   SearchHit,
   SearchStats,
@@ -51,16 +45,78 @@ import type {
   SessionSortMode,
   SmartShipPreview,
   SoloSession,
-  WorkspaceMode,
   IntegrationId,
   IntegrationSettings,
+  ReviewSource,
   WorkQueue,
 } from '@rodeo/protocol';
+import { BrowserTransport } from './browserTransport';
+import { BrowserE2eSocket, isBrowserE2eActive } from './e2e/browserE2eClient';
 import { apiFetch, localToken } from './localAccess';
 
-export class MissingApiRoute extends Error {}
+export type CloudTrustedDevice = {
+  deviceId: string;
+  publicKey: string;
+  role: 'admin' | 'browser' | 'peer';
+  name?: string;
+  addedAt: string;
+  expiresAt?: string;
+  expired: boolean;
+};
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+export type CloudActiveBrowserSession = {
+  sessionId: string;
+  browserDeviceId: string;
+  browserName: string;
+  mode: 'allow_once' | 'remember_30d';
+  approvedByDeviceId?: string;
+  createdAt: string;
+  expiresAt: string;
+};
+
+export type CloudTrustedDevicesResponse = {
+  enforced: boolean;
+  devices: CloudTrustedDevice[];
+  activeSessions?: CloudActiveBrowserSession[];
+};
+
+export type CloudPendingBrowserApproval = {
+  challengeId: string;
+  browserDeviceId: string;
+  browserName: string;
+  requestedAt: string;
+  expiresAt: string;
+};
+
+export type CloudPairingSession = {
+  sessionId: string;
+  state: 'waiting' | 'pending_confirm' | 'completed' | 'cancelled' | 'expired';
+  macId: string;
+  macName: string;
+  macPublicKey: string;
+  expiresAt: string;
+  uri?: string;
+  claim?: {
+    deviceId: string;
+    publicKey: string;
+    deviceName: string;
+    claimedAt: string;
+    confirmCode: string;
+  };
+};
+
+// Fastify uses this 404 for an unregistered route. A registered preview route
+// can also return 404 when the requested file or session no longer exists.
+export class MissingApiRoute extends Error {}
+export class RemoteSessionExpired extends Error {}
+
+// A stalled remote read must eventually release any refreshes queued behind it.
+function workspaceSignal(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(60_000);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+export async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const headers = new Headers(init?.headers);
   if (init?.body != null && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -80,6 +136,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(message || `HTTP ${res.status}`);
   }
+  if (res.status === 204) return undefined as T;
   return res.json() as Promise<T>;
 }
 
@@ -98,10 +155,13 @@ async function previewUpgrade(
   return streamActivity('/api/upgrades/preview', body, update, 'preview', signal);
 }
 
-function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'preview', signal: AbortSignal): Promise<UpgradePreview>;
-function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'problem'): Promise<ExecutionPlan>;
-function streamActivity(url:string,body:unknown,update:(event:UpgradeActivity)=>void,kind:'discovery'):Promise<number>;
-async function streamActivity(url: string, body: unknown, update: (event: UpgradeActivity) => void, kind: 'preview'|'problem'|'discovery', signal?:AbortSignal): Promise<ExecutionPlan|UpgradePreview|number> {
+async function streamActivity(
+  url: string,
+  body: unknown,
+  update: (event: UpgradeActivity) => void,
+  kind: 'preview',
+  signal?: AbortSignal
+): Promise<UpgradePreview> {
   const response = await apiFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/x-ndjson' },
@@ -120,26 +180,55 @@ async function streamActivity(url: string, body: unknown, update: (event: Upgrad
   try {
     while (true) {
       const { done, value } = await reader.read();
-      pending += decoder.decode(value, {stream: !done});
+      pending += decoder.decode(value, { stream: !done });
       const lines = pending.split('\n');
       pending = done ? '' : lines.pop()!;
       for (const line of lines) {
         if (!line.trim()) continue;
-        const frame: UpgradeStreamEvent | ProblemStreamEvent = JSON.parse(line);
+        const frame: UpgradeStreamEvent = JSON.parse(line);
         if (frame.type === 'error') throw new Error(frame.message);
-        if (frame.type === 'preview' && kind==='preview') return frame.preview;
-        if (frame.type === 'problem' && kind==='problem') return frame.problem;
-        if (frame.type==='discovery' && kind==='discovery') return frame.discovery;
+        if (frame.type === 'preview' && kind === 'preview') return frame.preview;
         if (frame.type === 'activity') update(frame.event);
       }
-      if (done) throw new Error(kind==='preview' ? 'The preview stream ended early. No changes were saved.' : 'Lost connection to Rodeo. Check recent problems before retrying.');
+      if (done) throw new Error('The preview stream ended early. No changes were saved.');
     }
   } finally {
     reader.releaseLock();
   }
 }
 
+export const sessionFiles = (id: string) => `/api/sessions/${encodeURIComponent(id)}/files` as const;
+export const pipelineFiles = (id: string, taskId: string) =>
+  `/api/pipelines/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/files` as const;
+export type FileSource = ReturnType<typeof sessionFiles | typeof pipelineFiles>;
+
+export interface WorkspaceFile {
+  path: string;
+  id: string;
+  version?: string;
+  snapshot?: string;
+  snapshots: { id: string; savedAt: number }[];
+  grants?: { id: string; recipient: string; expires: number }[];
+  canManage: boolean;
+  content: string;
+  truncated: boolean;
+  binary?: boolean;
+  mediaType?: string;
+  isDirectory?: boolean;
+  entries?: string[];
+}
+
+function readPreview(source: FileSource, id: string, snapshot?: string, signal?: AbortSignal) {
+  const query = snapshot ? '?snapshot=' + encodeURIComponent(snapshot) : '';
+  return jsonFetch<WorkspaceFile>(`${source}/${encodeURIComponent(id)}/preview${query}`, { signal });
+}
+
 export const api = {
+  briefing: (id: string) => jsonFetch<{ body: string }>(`/api/inbox/${encodeURIComponent(id)}/briefing`),
+  setBriefing: (id: string, status: import('@rodeo/protocol').Briefing['status'] | 'restore') =>
+    jsonFetch<{ ok: boolean }>(`/api/inbox/${encodeURIComponent(id)}/briefing`, {
+      method: 'POST', body: JSON.stringify({ status }),
+    }),
   goalGraph: (goalId: string, signal?: AbortSignal, runId?: string) =>
     jsonFetch<import('@rodeo/protocol').GoalGraph>(
       '/api/goals/' +
@@ -148,44 +237,44 @@ export const api = {
         (runId ? '?run=' + encodeURIComponent(runId) : ''),
       { signal }
     ),
-  goalApproaches: () => jsonFetch<import('@rodeo/protocol').GoalApproach[]>('/api/goal-approaches'),
-  checkGoal: (id: string, command: import('@rodeo/protocol').GoalCheckCommand) =>
-    jsonFetch<{ok:boolean}>('/api/goals/'+encodeURIComponent(id)+'/check', {method:'POST',body:JSON.stringify(command)}),
-  findProblems: (id:string, update:(event:UpgradeActivity)=>void) =>
-    streamActivity('/api/goals/'+encodeURIComponent(id)+'/find-problems',{},update,'discovery'),
-  chooseSuggestion:(s:ProblemSuggestion,choice:SuggestionChoice)=>
-    jsonFetch<{problemId?:string}>('/api/suggestions/'+encodeURIComponent(s.id),{method:'POST',body:JSON.stringify({revision:s.revision,choice})}),
-  adjustProblem:(p:WorkSummary,adjust:ProblemAdjustment)=>
-    jsonFetch('/api/goal-problems/'+encodeURIComponent(p.id),{method:'POST',body:JSON.stringify({revision:p.revision,adjust})}),
-  newInvestigation: (projectId: string, prompt: string, goalId?: string) =>
-    jsonFetch<WorkRecord>('/api/investigations', { method:'POST', body:JSON.stringify({projectId,prompt,goalId}) }),
-  deleteProblem: (item: WorkSummary) =>
-    jsonFetch<{ ok: boolean }>(
-      `/api/${item.investigation ? 'investigations' : 'problems'}/${encodeURIComponent(item.id)}?revision=${item.revision}`,
-      { method: 'DELETE' }
+  goalParts: (id: string, signal?: AbortSignal, runId?: string) =>
+    jsonFetch<import('@rodeo/protocol').GoalPartsView>(
+      `/api/goals/${encodeURIComponent(id)}/parts${runId ? '?run=' + encodeURIComponent(runId) : ''}`,
+      { signal }
     ),
-  restoreProblem: (item: TrashedProblem) =>
-    jsonFetch<{ ok: boolean }>(
-      `/api/${item.collection}/${encodeURIComponent(item.id)}/restore?revision=${item.revision}`,
-      { method: 'POST' }
+  goalPartsHistory: (id: string, signal?: AbortSignal) =>
+    jsonFetch<{
+      pastRuns: import('@rodeo/protocol').ClaimRunSummary[];
+      trackRecords: import('@rodeo/protocol').FlowTrackRecord[];
+    }>(`/api/goals/${encodeURIComponent(id)}/parts/history`, { signal }),
+  goalPartsDiff: (id: string, runId?: string, signal?: AbortSignal) =>
+    jsonFetch<import('@rodeo/protocol').GoalPartsDiff>(
+      `/api/goals/${encodeURIComponent(id)}/parts/diff${runId ? '?run=' + encodeURIComponent(runId) : ''}`,
+      { signal }
     ),
-  planningOptions: (id: string) => jsonFetch<PlanningOptions>('/api/investigations/' + encodeURIComponent(id) + '/planning'),
-  investigation: (id: string) => jsonFetch<WorkRecord>('/api/investigations/' + encodeURIComponent(id)),
-  recordResult: (id: string, input: import('@rodeo/protocol').ResultInput) =>
-    jsonFetch<import('@rodeo/protocol').GoalResult>('/api/actions/' + encodeURIComponent(id) + '/results', {method:'POST',body:JSON.stringify(input)}),
-  investigate: (id: string, input: InvestigationAction) =>
-    jsonFetch<WorkRecord>('/api/investigations/' + encodeURIComponent(id), { method:'POST', body:JSON.stringify(input) }),
-  planProblem: (projectId: string, prompt: string, update: (event: UpgradeActivity) => void, compare = false, goalId?: string) =>
-    streamActivity('/api/problems', {projectId, prompt, compare, goalId}, update, 'problem'),
-  problem: (id: string) => jsonFetch<ExecutionPlan>('/api/problems/' + encodeURIComponent(id)),
-  problemAction: (id: string, action: ProblemAction, update: (event: UpgradeActivity) => void) =>
-    streamActivity('/api/problems/' + encodeURIComponent(id), action, update, 'problem'),
+  openGoalPartsStudio: (id: string) =>
+    jsonFetch<{ runId: string; branch?: string; worktreePath?: string }>(
+      `/api/goals/${encodeURIComponent(id)}/parts/studio`,
+      { method: 'POST', body: '{}' }
+    ),
+  goalPartsLive: (id: string, signal?: AbortSignal) =>
+    jsonFetch<import('@rodeo/protocol').GoalPartsLive>(`/api/goals/${encodeURIComponent(id)}/parts/live`, { signal }),
+  sendGoalParts: (id: string, command: import('@rodeo/protocol').GoalPartsCommand) =>
+    jsonFetch<import('@rodeo/protocol').GoalPartsView | { ok: true }>(`/api/goals/${encodeURIComponent(id)}/parts`, {
+      method: 'POST',
+      body: JSON.stringify(command),
+    }),
   getSystemLogs: (after: number) => jsonFetch<SystemLogEntry[]>('/api/system/logs?after=' + after),
   vmAccounts: () => jsonFetch<Record<VmAccountProvider, VmAccount>>('/api/system/vm-accounts'),
   vmAccountAction: (provider: VmAccountProvider, action: VmAccountAction) =>
     jsonFetch<VmAccount>('/api/system/vm-accounts', {
       method: 'POST', headers: { 'x-rodeo-account': '1' }, body: JSON.stringify({ provider, action }),
     }),
+  acpConfigs: () => jsonFetch<AcpConfig[]>('/api/system/acp'),
+  connectAcp: (config: AcpConfig) => jsonFetch<AcpAgent>('/api/system/acp', {
+    method: 'PUT', body: JSON.stringify(config),
+  }),
+  removeAcp: (id: AcpId) => jsonFetch('/api/system/acp/' + encodeURIComponent(id), { method: 'DELETE' }),
   getAgentModels: () => jsonFetch<Record<ProviderId, string[]>>('/api/system/models'),
   saveAgentDefaults: (settings: AgentDefaults, baseVersion: number) =>
     jsonFetch<{ version: number; settings: AgentDefaults }>('/api/system/agents', {
@@ -202,8 +291,12 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(preferences),
     }),
-  getTokenUsage: () => jsonFetch<TokenUsageHistory>('/api/system/token-usage'),
   getSystemInventory: () => jsonFetch<SystemInventory>('/api/system/inventory'),
+  getTokenUsage: () => jsonFetch<TokenUsageHistory>('/api/system/token-usage'),
+  getAdminHealth: (probe = false) =>
+    jsonFetch<AdminHealthSnapshot>(`/api/system/admin-health${probe ? '?probe=1' : ''}`),
+  resetAdminHealth: () =>
+    jsonFetch<AdminHealthSnapshot>('/api/system/admin-health/reset', { method: 'POST' }),
   getQuota: (provider: ProviderId, refresh = false) =>
     jsonFetch<AgentQuota>(`/api/system/quota/${provider}${refresh ? '?refresh=1' : ''}`),
   getUpgrades: () => jsonFetch<{ versions: SystemVersion[] }>('/api/upgrades'),
@@ -215,20 +308,32 @@ export const api = {
   // Time a fresh request to the Mac itself, including the gateway and mesh.
   async pingMachine(signal: AbortSignal) {
     const start = performance.now();
-    const response = await apiFetch('/api/health', { cache: 'no-store', redirect: 'error', signal });
+    const response = await apiFetch('/api/health', {
+      headers: { 'X-Rodeo-Session': 'check' }, cache: 'no-store', redirect: 'error', signal,
+    });
+    if (response.status === 401 && response.headers.get('X-Rodeo-Session') === 'expired') {
+      throw new RemoteSessionExpired();
+    }
     if (!response.ok || (await response.json()).ok !== true) throw Error('Health check failed');
     const name = response.headers.get('X-Rodeo-Device-Name');
     return { name: name && decodeURIComponent(name), ms: Math.round(performance.now() - start) };
   },
 
-  getSnapshot: () => jsonFetch<DashboardSnapshot>('/api/snapshot'),
+  getSnapshot: (signal?: AbortSignal) => jsonFetch<DashboardSnapshot>('/api/snapshot', { signal: workspaceSignal(signal) }),
+
+  sessionCommands: (id: string, signal: AbortSignal) =>
+    jsonFetch<string[]>(`/api/sessions/${encodeURIComponent(id)}/commands`, { signal: workspaceSignal(signal) }),
+
+  sessionCost: (id: string, signal: AbortSignal) =>
+    jsonFetch<{ usd?: number; partial?: boolean }>(`/api/sessions/${encodeURIComponent(id)}/cost`, { signal: workspaceSignal(signal) }),
 
   getSessionDetail: (
     id: string,
     q?: string,
     touch = false,
     limit?: number,
-    includeTools = true
+    includeTools = true,
+    signal?: AbortSignal
   ) => {
     const qs = new URLSearchParams();
     if (q) qs.set('q', q);
@@ -239,7 +344,7 @@ export const api = {
     return jsonFetch<
       | { kind: 'pipeline'; pipeline: Pipeline; run?: RunRecord }
       | { kind: 'solo'; solo: SoloSession; run?: RunRecord }
-    >(`/api/sessions/${encodeURIComponent(id)}${suffix}`);
+    >(`/api/sessions/${encodeURIComponent(id)}${suffix}`, { signal: workspaceSignal(signal) });
   },
 
   rescanDisk: () =>
@@ -254,25 +359,16 @@ export const api = {
       body: '{}',
     }),
 
-  pretrustAll: () =>
-    jsonFetch<{ ok: boolean; bootstrap: BootstrapStatus }>('/api/bootstrap/pretrust', {
-      method: 'POST',
-      body: '{}',
-    }),
-
-  dispatchSolo: (body: {
-    provider: ProviderId;
-    title?: string;
-    prompt: string;
-    repoPath?: string;
-    useWorktree?: boolean;
-    autonomyMode?: AutonomyMode;
-  }) => jsonFetch<{ solo: SoloSession }>('/api/solos', { method: 'POST', body: JSON.stringify(body) }),
-
   stopSolo: (soloId: string) =>
     jsonFetch<{ ok: boolean; killed: number }>(`/api/solos/${encodeURIComponent(soloId)}/stop`, {
       method: 'POST',
       body: '{}',
+    }),
+
+  setSoloAutonomy: (soloId: string, autonomyMode: AutonomyMode) =>
+    jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/autonomy`, {
+      method: 'POST',
+      body: JSON.stringify({ autonomyMode }),
     }),
 
   setSoloSettings: (soloId: string, settings: AgentOptions) =>
@@ -281,77 +377,21 @@ export const api = {
       body: JSON.stringify(settings),
     }),
 
-  sendSoloMessage: (soloId: string, text: string, images?: string[], texts?: string[], mentions?: LaunchMention[]) =>
-    jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/messages`, {
+  sendSoloMessage: (soloId: string, text: string, images?: LaunchAttachment[], texts?: string[], mentions?: LaunchMention[]) =>
+    jsonFetch<{ ok: boolean; queued?: boolean; queuedId?: string }>(`/api/solos/${encodeURIComponent(soloId)}/messages`, {
       method: 'POST',
       body: JSON.stringify({ text, images, texts, mentions }),
+    }),
+
+  updateSoloQueue: (soloId: string, messageId: string, action: 'remove' | 'resume' | 'retry') =>
+    jsonFetch<{ ok: boolean }>(`/api/solos/${encodeURIComponent(soloId)}/queue/${encodeURIComponent(messageId)}/${action}`, {
+      method: 'POST',
+      body: '{}',
     }),
 
   getGitDiff: (targetPath: string, baseBranch = 'main') =>
     jsonFetch<GitDiffSummary>(
       `/api/git/diff?path=${encodeURIComponent(targetPath)}&base=${encodeURIComponent(baseBranch)}`
-    ),
-
-  mergeWorktree: (body: {
-    targetId?: string;
-    worktreePath: string;
-    repoPath: string;
-    branchName: string;
-    baseBranch?: string;
-    commitTitle?: string;
-  }) => jsonFetch<{ ok: boolean; message: string }>('/api/git/merge', { method: 'POST', body: JSON.stringify(body) }),
-
-  createApproval: (body: {
-    targetType: 'solo';
-    targetId: string;
-    provider: ProviderId;
-    agentLabel: string;
-    title: string;
-    command: string;
-    cwd: string;
-  }) => jsonFetch('/api/approvals', { method: 'POST', body: JSON.stringify(body) }),
-
-  resolveApproval: (id: string, allow: boolean) =>
-    jsonFetch<{ ok: boolean; output: string }>(`/api/approvals/${encodeURIComponent(id)}/resolve`, {
-      method: 'POST',
-      body: JSON.stringify({ allow }),
-    }),
-
-  createPlaybook: (body: {
-    title: string;
-    tag?: string;
-    description: string;
-    steps: Playbook['steps'];
-    cronSchedule?: string;
-  }) => jsonFetch<{ playbook: Playbook }>('/api/playbooks', { method: 'POST', body: JSON.stringify(body) }),
-
-  updatePlaybookConfig: (
-    id: string,
-    body: {
-      cronSchedule?: string;
-      workspaceMode?: WorkspaceMode;
-      autonomyMode?: AutonomyMode;
-      defaultRepoPath?: string;
-    }
-  ) =>
-    jsonFetch<{ playbook: Playbook }>(`/api/playbooks/${encodeURIComponent(id)}/config`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-
-  createMonitor: (body: Partial<ActiveMonitor> & { title: string }) =>
-    jsonFetch<{ monitor: ActiveMonitor }>('/api/monitors', { method: 'POST', body: JSON.stringify(body) }),
-
-  toggleMonitor: (id: string) =>
-    jsonFetch<{ monitor: ActiveMonitor }>(`/api/monitors/${encodeURIComponent(id)}/toggle`, {
-      method: 'POST',
-      body: '{}',
-    }),
-
-  triggerMonitor: (id: string) =>
-    jsonFetch<{ triggered: boolean; session?: SoloSession; output: string }>(
-      `/api/monitors/${encodeURIComponent(id)}/trigger`,
-      { method: 'POST', body: '{}' }
     ),
 
   createRule: (body: { title: string; ruleContent: string; impact?: string; targetRepo?: string }) =>
@@ -376,45 +416,13 @@ export const api = {
     }),
 
   draftRsiBlueprint: (body: { title: string; targetRepo?: string; goalHint?: string }) =>
-    jsonFetch<{ tag: string; description: string; blueprint: RsiBlueprint; warning?: string }>(
-      '/api/rsi-loops/draft',
+    jsonFetch<{ blueprint: RsiBlueprint; warning?: string }>(
+      '/api/routines/blueprint/draft',
       {
         method: 'POST',
         body: JSON.stringify(body),
       }
     ),
-
-  saveRsiLoop: (body: {
-    id?: string;
-    title: string;
-    tag?: string;
-    description?: string;
-    provider?: ProviderId;
-    targetRepo?: string;
-    workspaceMode?: WorkspaceMode;
-    blueprint: RsiBlueprint;
-  }) =>
-    jsonFetch<{ loop: RsiLoop }>('/api/rsi-loops', {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-
-  runRsiLoop: (
-    id: string,
-    opts?: { focusOverride?: string; provider?: ProviderId; workspaceMode?: WorkspaceMode }
-  ) =>
-    jsonFetch<{ ok: boolean; solo: SoloSession; loop: RsiLoop }>(
-      `/api/rsi-loops/${encodeURIComponent(id)}/run`,
-      {
-        method: 'POST',
-        body: JSON.stringify(opts || {}),
-      }
-    ),
-
-  deleteRsiLoop: (id: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/rsi-loops/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
 
   search: (params: {
     q: string;
@@ -424,7 +432,7 @@ export const api = {
     sort?: SessionSortMode;
     hideInternal?: boolean;
     limit?: number;
-  }) => {
+  }, signal?: AbortSignal) => {
     const qs = new URLSearchParams();
     qs.set('q', params.q);
     if (params.provider) qs.set('provider', params.provider);
@@ -433,7 +441,9 @@ export const api = {
     if (params.sort) qs.set('sort', params.sort);
     if (params.hideInternal === false) qs.set('hideInternal', '0');
     if (params.limit) qs.set('limit', String(params.limit));
-    return jsonFetch<{ hits: SearchHit[]; stats: SearchStats }>(`/api/search?${qs.toString()}`);
+    return jsonFetch<{ hits: SearchHit[]; stats: SearchStats }>(`/api/search?${qs.toString()}`, {
+      signal: workspaceSignal(signal),
+    });
   },
 
   getSearchStats: () => jsonFetch<SearchStats>('/api/search/stats'),
@@ -441,17 +451,20 @@ export const api = {
   // ---- V2 ENDPOINTS: RUNS, PROJECTS, GOALS, ROUTINES, INBOX & SMART SHIP ----
   launchReferences: () => jsonFetch<LaunchReference[]>('/api/runs/references'),
   launchRun: (body: {
+    memories?: import('@rodeo/protocol').MemoryRef[];
     mentions?: LaunchMention[];
+    githubIssueId?: string;
+    ticketId?: string;
     projectId?: string;
     goalId?: string;
-    provider?: ProviderId;
+    provider?: RunProvider;
     mode?: 'auto' | 'solo' | 'pipeline';
     pipelinePattern?: PipelinePattern;
-    contenders?: ProviderId[];
+    contenders?: RunProvider[];
     judgeProvider?: PipelineTaskProvider;
     useAiArchitect?: boolean;
     instruction: string;
-    images?: string[];
+    images?: LaunchAttachment[];
     texts?: string[];
     title?: string;
     repoPath?: string;
@@ -463,6 +476,7 @@ export const api = {
       ok: boolean;
       run?: RunRecord;
       pipeline?: Pipeline;
+      solo?: SoloSession;
       reasoning?: string;
       targetId: string;
       targetKind: 'solo' | 'pipeline';
@@ -471,22 +485,34 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  setRunTicket: (id: string, url: string | null) =>
+    jsonFetch<{ ok: boolean }>(`/api/runs/${encodeURIComponent(id)}/ticket`, {
+      method: 'PUT', body: JSON.stringify({ url }),
+    }),
+
   getPipeline: (id: string) =>
     jsonFetch<{ pipeline: Pipeline; run?: RunRecord }>(`/api/pipelines/${encodeURIComponent(id)}`),
 
-  getPipelineTaskFile: (id: string, taskId: string, relPath: string) =>
-    jsonFetch<{
-      path: string;
-      content: string;
-      truncated: boolean;
-      binary?: boolean;
-      isDirectory?: boolean;
-      entries?: string[];
-    }>(
-      `/api/pipelines/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/file?path=${encodeURIComponent(relPath)}`
-    ),
+  async getWorkspaceFile(source: FileSource, path: string, signal?: AbortSignal, parentId?: string) {
+    const selector = localToken() ? { path } : {
+      key: Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(path))),
+        byte => byte.toString(16).padStart(2, '0')).join(''),
+    };
+    const { id } = await jsonFetch<{ id: string }>(source + '/resolve', {
+      method: 'POST', body: JSON.stringify({ ...selector, parentId }), signal,
+    });
+    return readPreview(source, id, undefined, signal);
+  },
+  readPreview,
+  saveSnapshot: (source: FileSource, file: WorkspaceFile) =>
+    jsonFetch<{ id: string }>(`${source}/${file.id}/snapshots`, {
+      method: 'POST', body: JSON.stringify({ version: file.version }),
+    }),
+  deleteSnapshot: (source: FileSource, file: WorkspaceFile) =>
+    jsonFetch(`${source}/${file.id}/snapshots/${file.snapshot}`, { method: 'DELETE' }),
 
   createPipelineDraft: (body: {
+    sourceRunId?: string;
     projectId?: string;
     goalId?: string;
     problemId?: string;
@@ -494,7 +520,7 @@ export const api = {
     objective: string;
     repoPath?: string;
     pattern?: PipelinePattern;
-    contenders?: ProviderId[];
+    contenders?: RunProvider[];
     workspacePolicy?: 'readonly' | 'isolated_worktrees';
     judgeProvider?: PipelineTaskProvider;
     criteria?: string[];
@@ -533,7 +559,8 @@ export const api = {
     id: string,
     body?: {
       approveGateForStageId?: string;
-      judgeProvider?: ProviderId;
+      judgeProvider?: RunProvider;
+      judgeAgentOptions?: AgentOptions;
       judgeInstruction?: string;
     }
   ) =>
@@ -544,7 +571,12 @@ export const api = {
 
   runPipelineJudge: (
     id: string,
-    body: { provider: ProviderId; instruction?: string; addAsSecondOpinion?: boolean }
+    body: {
+      provider: RunProvider;
+      agentOptions?: AgentOptions;
+      instruction?: string;
+      addAsSecondOpinion?: boolean;
+    }
   ) =>
     jsonFetch<{ ok: boolean; pipeline: Pipeline }>(
       `/api/pipelines/${encodeURIComponent(id)}/judge`,
@@ -560,7 +592,8 @@ export const api = {
   synthesizePipeline: (
     id: string,
     body: {
-      provider?: ProviderId;
+      provider?: RunProvider;
+      agentOptions?: AgentOptions;
       sourceTaskIds?: string[];
       instruction?: string;
       autoExecute?: boolean;
@@ -577,7 +610,12 @@ export const api = {
       { method: 'POST', body: '{}' }
     ),
 
-  convertPipelineToSolo: (id: string, provider?: ProviderId, useWorktree = true) =>
+  convertPipelineToSolo: (
+    id: string,
+    provider?: RunProvider,
+    useWorktree = true,
+    agentOptions?: AgentOptions
+  ) =>
     jsonFetch<{
       ok: boolean;
       solo: SoloSession;
@@ -586,7 +624,7 @@ export const api = {
       targetKind: 'solo';
     }>(`/api/pipelines/${encodeURIComponent(id)}/switch-to-solo`, {
       method: 'POST',
-      body: JSON.stringify({ provider, useWorktree }),
+      body: JSON.stringify({ provider, useWorktree, agentOptions }),
     }),
 
   assignRunGoal: (runId: string, goalId: string | null) =>
@@ -618,12 +656,12 @@ export const api = {
   dismissWorkItem: (itemId: string, dismissed: boolean) =>
     jsonFetch<{ ok: boolean }>('/api/integrations/dismiss', { method: 'POST', body: JSON.stringify({ itemId, dismissed }) }),
 
-  approveMergeRequest: (itemId: string) =>
-    jsonFetch<{ ok: boolean }>('/api/integrations/gitlab/approve', { method: 'POST', body: JSON.stringify({ itemId }) }),
+  approveRequest: (source: ReviewSource, itemId: string, head?: string) =>
+    jsonFetch<{ ok: boolean }>(`/api/integrations/${source}/approve`, { method: 'POST', body: JSON.stringify({ itemId, head }) }),
 
-  // Pass an item ID from the Merge Requests page, or the run ID of an open review session.
-  reviewMergeRequest: (target: { itemId: string } | { runId: string }) =>
-    jsonFetch<{ ok: boolean; runId: string; repoPath: string | null; reused: boolean }>('/api/integrations/gitlab/review', {
+  // Pass a queue item ID or the run ID of an open review session.
+  reviewRequest: (source: ReviewSource, target: { itemId: string } | { runId: string }) =>
+    jsonFetch<{ ok: boolean; runId: string; repoPath: string | null; reused: boolean }>(`/api/integrations/${source}/review`, {
       method: 'POST',
       body: JSON.stringify(target),
     }),
@@ -640,6 +678,32 @@ export const api = {
     jsonFetch<{ ok: boolean }>('/api/projects/suggestions/dismiss', {
       method: 'POST',
       body: JSON.stringify({ repoPath }),
+    }),
+
+  transferDownloads: () => jsonFetch<string[]>('/api/system/transfer/downloads'),
+  exportWorkspace: (options: TransferExport) =>
+    jsonFetch<TransferResult>('/api/system/transfer/export', { method: 'POST', body: JSON.stringify(options) }),
+  previewWorkspace: (file: string) =>
+    jsonFetch<TransferPreview>('/api/system/transfer/preview', { method: 'POST', body: JSON.stringify({ file }) }),
+  importWorkspace: (options: TransferImport) =>
+    jsonFetch<TransferResult>('/api/system/transfer/import', { method: 'POST', body: JSON.stringify(options) }),
+  getProjectWorktrees: (id: string) =>
+    jsonFetch<ProjectWorktrees>(`/api/projects/${encodeURIComponent(id)}/worktrees`),
+  saveWorktreeRecipe: (id: string, repo: string, recipe: WorktreeRecipe | null) =>
+    jsonFetch(`/api/projects/${encodeURIComponent(id)}/worktrees`, { method: 'PUT', body: JSON.stringify({ repo, recipe }) }),
+  setWorktreeRetention: (id: string, days: ProjectWorktrees['autoCleanupDays']) =>
+    jsonFetch(`/api/projects/${encodeURIComponent(id)}/worktrees/retention`,
+      { method: 'PUT', body: JSON.stringify({ days }) }),
+  cleanWorktree: (id: string, path: string) =>
+    jsonFetch<{ removed: boolean; reason?: string }>(`/api/projects/${encodeURIComponent(id)}/worktrees/cleanup`,
+      { method: 'POST', body: JSON.stringify({ path }) }),
+  retryWorktreeSetup: (id: string) =>
+    jsonFetch(`/api/solos/${encodeURIComponent(id)}/retry-setup`, { method: 'POST' }),
+  getProjectVcs: () => jsonFetch<ProjectVcs>('/api/projects/vcs'),
+
+  deleteProject: (id: string, version: number) =>
+    jsonFetch<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}?version=${version}`, {
+      method: 'DELETE',
     }),
 
   saveProject: (body: Partial<Project> & { name: string; primaryRepo: string }) =>
@@ -682,14 +746,21 @@ export const api = {
       body: '{}',
     }),
 
+  /** Commands and metrics start in the background. Only an agent has a run to open. */
   invokeRoutine: (routineId: string, opts?: { repoOverride?: string; focusOverride?: string }) =>
-    jsonFetch<{ ok: boolean; kind: string; solo?: SoloSession; run?: RunRecord }>(
+    jsonFetch<{ ok: boolean; solo?: SoloSession; run?: RunRecord }>(
       `/api/routines/${encodeURIComponent(routineId)}/invoke`,
       {
         method: 'POST',
         body: JSON.stringify(opts || {}),
       }
     ),
+
+  runRoutines: (projectId: string, shape: 'command' | 'metrics') =>
+    jsonFetch<{ ok: boolean; started: number }>('/api/routines/run', {
+      method: 'POST',
+      body: JSON.stringify({ projectId, shape }),
+    }),
 
   deleteRoutine: (routineId: string) =>
     jsonFetch<{ ok: boolean }>(`/api/routines/${encodeURIComponent(routineId)}`, {
@@ -734,68 +805,191 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  deleteCheck: (checkId: string) =>
-    jsonFetch<{ ok: boolean }>(`/api/checks/${encodeURIComponent(checkId)}`, {
-      method: 'DELETE',
-    }),
-
-  runChecksNow: (projectId?: string, checkId?:string) =>
-    jsonFetch<{ ok: boolean; executed: number }>('/api/checks/run', {
+  cloudDevices: () => jsonFetch<CloudTrustedDevicesResponse>('/api/cloud/devices'),
+  setCloudDevicesEnforced: (enforced: boolean) =>
+    jsonFetch<CloudTrustedDevicesResponse>('/api/cloud/devices/enforce', {
       method: 'POST',
-      body: JSON.stringify({ projectId, checkId }),
+      body: JSON.stringify({ enforced }),
     }),
+  revokeCloudDevice: (deviceId: string) =>
+    jsonFetch<CloudTrustedDevicesResponse & { removed: boolean }>(
+      `/api/cloud/devices/${encodeURIComponent(deviceId)}`,
+      { method: 'DELETE' },
+    ),
+  resetCloudDevices: () =>
+    jsonFetch<CloudTrustedDevicesResponse>('/api/cloud/devices/reset', { method: 'POST' }),
+  startCloudPairing: () => jsonFetch<CloudPairingSession>('/api/cloud/pair/start', { method: 'POST' }),
+  cloudPairingStatus: (sessionId: string) =>
+    jsonFetch<CloudPairingSession>(`/api/cloud/pair/${encodeURIComponent(sessionId)}/status`),
+  confirmCloudPairing: (sessionId: string) =>
+    jsonFetch<CloudPairingSession>(`/api/cloud/pair/${encodeURIComponent(sessionId)}/confirm`, {
+      method: 'POST',
+    }),
+  cancelCloudPairing: (sessionId: string) =>
+    jsonFetch<CloudPairingSession>(`/api/cloud/pair/${encodeURIComponent(sessionId)}/cancel`, {
+      method: 'POST',
+    }),
+  cloudPendingApprovals: () =>
+    jsonFetch<{ approvals: CloudPendingBrowserApproval[]; activeSessions: CloudActiveBrowserSession[] }>(
+      '/api/cloud/approvals',
+    ),
+  denyCloudApproval: (challengeId: string) =>
+    jsonFetch<{ challengeId: string; state: string }>(
+      `/api/cloud/approvals/${encodeURIComponent(challengeId)}/deny`,
+      { method: 'POST' },
+    ),
 };
 
 type WsListener = (msg: ServerWsMessage) => void;
 
-class RodeoWsHub {
-  private ws?: WebSocket;
+export class RodeoWsHub extends EventTarget {
+  private ws?: WebSocket | BrowserTransport | BrowserE2eSocket;
+  private useBaseline = false;
   private listeners = new Set<WsListener>();
   private queue: ClientWsMessage[] = [];
   private terminals = new Map<string, () => void>();
   private reconnectTimer?: number;
+  private failures = 0;
+  private lastActivity = 0;
+  private lastMessage = -Infinity;
+  private progress: 'summary' | 'delta' = 'delta';
+
+  public receivedSince(start: number) {
+    return this.connected && this.lastMessage >= start;
+  }
+
+  public watchProgress(mode: 'summary' | 'delta') {
+    if (this.progress === mode) return;
+    this.progress = mode;
+    if (this.connected) this.send({ type: 'session.watch', mode });
+  }
+
+  public get transportMeasurement() {
+    return this.ws instanceof BrowserTransport ? this.ws.measurement : undefined;
+  }
 
   public get connected() {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
-  public connect() {
+  public wake() {
+    if ((this.listeners.size || this.terminals.size) && !this.connected) {
+      this.connect();
+    }
+  }
+
+  public recover(outageStart: number) {
+    if (!this.listeners.size && !this.terminals.size) return;
+    // A socket can still report OPEN after sleep or a network change. Keep
+    // any connection that started or delivered events during the outage.
+    if (this.ws && !this.transportMeasurement && this.lastActivity <= outageStart) {
+      const stale = this.ws;
+      this.ws = undefined;
+      stale.close();
+    }
+    this.connect();
+    // Refresh over HTTP even if the WebSocket upgrade remains unavailable.
+    for (const listener of this.listeners) listener({ type: 'state.updated' });
+  }
+
+  public connect = () => {
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
+    this.cancelRetry();
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const token = localToken();
-    this.ws = new WebSocket(`${proto}://${window.location.host}/ws`, token ? ['rodeo', token] : []);
+    const mode = this.progress;
+    const e2e = isBrowserE2eActive();
+    const upgrade = !e2e && !this.useBaseline && !token && proto === 'wss' && typeof WebTransport !== 'undefined'
+      && window.location.hostname.endsWith('.remote.rdo.run')
+      && window.location.hostname !== 'guest.remote.rdo.run'
+      && new URLSearchParams(window.location.search).get('webtransport') !== '0';
+    const ws = e2e
+      ? new BrowserE2eSocket(mode)
+      : upgrade
+        ? new BrowserTransport(mode)
+        : new WebSocket(`${proto}://${window.location.host}/ws?progress=${mode}`, token ? ['rodeo', token] : []);
+    this.ws = ws;
+    this.lastMessage = -Infinity;
+    this.lastActivity = performance.now();
+    // Progress replay starts with a full window, independent of the old socket.
+    const steps = new Map<string, LiveStepItem[]>();
 
-    this.ws.onopen = () => {
+    ws.onopen = () => {
+      if (this.ws !== ws) return;
+      this.lastActivity = performance.now();
+      this.failures = 0;
+      if (mode !== this.progress) this.send({ type: 'session.watch', mode: this.progress });
       for (const attach of this.terminals.values()) attach();
       for (const listener of this.listeners) listener({ type: 'state.updated' });
-      while (this.queue.length > 0) {
-        const m = this.queue.shift()!;
-        this.ws?.send(JSON.stringify(m));
-      }
+      this.dispatchEvent(new Event('open'));
+      for (const m of this.queue) ws.send(JSON.stringify(m));
+      this.queue.length = 0;
     };
 
-    this.ws.onmessage = (ev) => {
+    ws.onmessage = (ev: { data: string }) => {
+      if (this.ws !== ws) return;
+      this.lastActivity = performance.now();
       try {
         const msg = JSON.parse(String(ev.data)) as ServerWsMessage;
+        this.lastMessage = this.lastActivity;
+        if (msg.type === 'session.progress') {
+          const p = msg.progress;
+          if (msg.retainedSteps) {
+            const retained = steps.get(p.targetId)?.slice(-msg.retainedSteps) ?? [];
+            p.recentSteps = retained.concat(p.recentSteps ?? []);
+            delete msg.retainedSteps;
+          }
+          if (p.phase === 'done' || !p.recentSteps) steps.delete(p.targetId);
+          else steps.set(p.targetId, p.recentSteps);
+        }
         for (const fn of this.listeners) fn(msg);
       } catch {
         // ignore
       }
     };
 
-    this.ws.onclose = () => {
-      if (this.reconnectTimer) window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = window.setTimeout(() => this.connect(), 1500);
+    ws.onclose = () => {
+      if (this.ws !== ws) return;
+      if (upgrade) this.useBaseline = true;
+      this.ws = undefined;
+      if (!this.listeners.size && !this.terminals.size) return;
+      // Retry a short interruption quickly. Spread out retries during outages.
+      const delay = Math.min(20_000, 500 * 2 ** this.failures++);
+      this.reconnectTimer = window.setTimeout(this.connect, delay * (0.75 + Math.random() * 0.25));
+      window.addEventListener('online', this.connect, { once: true });
     };
+  };
+
+  private cancelRetry() {
+    if (this.reconnectTimer === undefined) return;
+    window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    window.removeEventListener('online', this.connect);
+  }
+
+  private releaseIfIdle() {
+    if (this.listeners.size || this.terminals.size) return;
+    this.cancelRetry();
+    // React may resubscribe in the same commit. Leaving the workspace should
+    // close its transport without affecting the host's running shells.
+    queueMicrotask(() => {
+      if (this.listeners.size || this.terminals.size) return;
+      const ws = this.ws;
+      this.ws = undefined;
+      this.queue.length = 0;
+      this.failures = 0;
+      ws?.close();
+    });
   }
 
   public subscribe(fn: WsListener): () => void {
-    this.connect();
+    if (this.reconnectTimer === undefined) this.connect();
     this.listeners.add(fn);
     return () => {
       this.listeners.delete(fn);
+      this.releaseIfIdle();
     };
   }
 
@@ -810,7 +1004,10 @@ class RodeoWsHub {
     this.connect();
     if (this.connected) attach();
     return () => {
-      if (this.terminals.get(ptyKey) === attach) this.terminals.delete(ptyKey);
+      if (this.terminals.get(ptyKey) !== attach) return;
+      this.terminals.delete(ptyKey);
+      if (this.connected) this.send({ type: 'pty.detach', ptyKey });
+      this.releaseIfIdle();
     };
   }
 
@@ -825,3 +1022,12 @@ class RodeoWsHub {
 }
 
 export const wsHub = new RodeoWsHub();
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('rodeo:e2e-lock', () => {
+    (wsHub as unknown as { cancelRetry: () => void; ws?: { close: () => void } }).cancelRetry();
+    const current = (wsHub as unknown as { ws?: { close: () => void } }).ws;
+    (wsHub as unknown as { ws?: undefined }).ws = undefined;
+    current?.close();
+  });
+}

@@ -1,3 +1,5 @@
+@import './loadingWaves.css';
+
 /* The resting frame also carries the status when motion is disabled. */
 .run-activity {
   display: inline-flex;
@@ -16,8 +18,18 @@
   overflow: hidden;
 }
 .run-wave { mask-image: linear-gradient(90deg, transparent, black 15% 85%, transparent); }
-.run-wave path, .loading-scene path { transform-box: view-box; }
+.run-wave path { transform-box: view-box; }
 .activity-heading .run-wave { color: var(--success); }
+.reply-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 23.1px; /* One line of 14px transcript text at 1.65 line height. */
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+}
+.reply-status svg { flex: none; color: var(--accent-bright); }
 .loading-scene {
   display: flex;
   flex-direction: column;
@@ -25,11 +37,6 @@
   gap: 10px;
   color: var(--text-secondary);
   font-size: 12px;
-}
-.loading-scene svg {
-  color: var(--accent-bright);
-  overflow: hidden;
-  mask-image: linear-gradient(90deg, transparent, black 25% 75%, transparent);
 }
 .workspace-loading {
   display: grid;
@@ -41,18 +48,47 @@
 }
 .btn[aria-busy=true]:disabled { opacity: .9; cursor: progress; }
 @media (prefers-reduced-motion: no-preference) {
+  .reply-status rect {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: reply-wave 1.5s ease-in-out infinite;
+  }
+  @keyframes reply-wave {
+    0%, 100% { transform: scaleY(.45); opacity: .45; }
+    28% { transform: scaleY(1); opacity: 1; }
+    60% { transform: scaleY(.38); opacity: .4; }
+    80% { transform: scaleY(.65); opacity: .7; }
+  }
   .run-wave path { animation: wave-travel 1.65s linear infinite; }
   .run-wave path:first-child { animation-direction: reverse; animation-duration: 2.4s; }
   .orbit ellipse:last-child { animation: orbit-travel 1.12s ease-in-out infinite; }
   .orbit circle { transform-origin: center; animation: orbit-beat 1.12s ease-in-out infinite; }
+  /* Keep the Wi-Fi dot solid and light the three arcs from the inside out. */
+  .machine-ping[data-connection="reconnecting"] path:not(:first-child) {
+    animation: signal-search 1.65s ease-in-out infinite both;
+  }
+  .machine-ping[data-connection="reconnecting"] path:nth-child(3) { animation-delay: .18s; }
+  .machine-ping[data-connection="reconnecting"] path:nth-child(2) { animation-delay: .36s; }
+  .machine-ping[data-connection="reconnected"] svg { animation: signal-lock .36s ease-out; }
+  .machine-ping[data-connection="reconnected"] path {
+    stroke-dasharray: 12;
+    animation: signal-check .26s .12s both var(--ease-out);
+  }
+  .machine-ping[data-connection="reconnected"]::before,
+  .machine-ping .loading-waves { animation: scene-in .28s var(--ease-out); }
+  @keyframes signal-search {
+    0%, 72%, 100% { opacity: .22; }
+    22%, 38% { opacity: 1; }
+  }
+  @keyframes signal-lock {
+    from { opacity: 0; transform: scale(.55); }
+    65% { transform: scale(1.12); }
+  }
+  @keyframes signal-check { from { stroke-dashoffset: 12; } }
   .loading-scene { animation: scene-in .22s .12s both var(--ease-out); }
-  .loading-scene path { animation: wave-travel 8s linear infinite; }
-  .loading-scene path:nth-child(2) { animation-duration: 5.5s; }
-  .loading-scene path:last-child { animation-duration: 3.8s; }
   .run-item[aria-current=true]::after { animation: run-select .24s var(--ease-out); }
   .activity-event.running { animation: scene-in .2s var(--ease-out); }
   .studio-right { animation: details-enter .22s var(--ease-out); }
-  @keyframes wave-travel { to { transform: translateX(-100%); } }
   @keyframes orbit-travel { to { stroke-dashoffset: -100; } }
   @keyframes orbit-beat { 50% { transform: scale(.62); } }
   @keyframes scene-in { from { opacity: 0; transform: translateY(4px); } }

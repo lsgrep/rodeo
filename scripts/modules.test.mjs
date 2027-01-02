@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { build } from 'esbuild';
 
-// Check both the session host and the dashboard, including lazy imports.
+// Inspect inputs before tree shaking, including lazy chunks. A runtime flag cannot
+// hide a private import from this check.
 async function inputs(entry, platform) {
   const result = await build({
     entryPoints: [entry],
@@ -19,6 +20,7 @@ async function inputs(entry, platform) {
     metafile: true,
     packages: 'external',
     alias: {
+      '@rodeo/protocol/pro': resolve('packages/protocol/src/pro.ts'),
       '@rodeo/protocol': resolve('packages/protocol/src/index.ts'),
       '@': resolve('apps/web/src'),
     },
@@ -28,24 +30,35 @@ async function inputs(entry, platform) {
   return Object.keys(result.metafile.inputs);
 }
 
-test('the distributed entry points include the Goals engine and workspace', async () => {
-  for (const [platform, host, entry, modules] of [
+test('only the Pro entry points import the Goals engine and workspace', async () => {
+  for (const [platform, host, pro, modules] of [
     ['node', 'apps/server/src/index.ts', 'apps/server/src/sessionHost.ts', [
-      'goals/index.ts', 'goals/routes.ts', 'goals/references.ts', 'problemRoutes.ts',
-      'investigationRoutes.ts', 'goalChecks.ts', 'goalProblems.ts', 'services/goalDirector.ts',
+      'goals/index.ts', 'goals/routes.ts', 'goals/references.ts',
+      'goals/parts/index.ts', 'goals/parts/runner.ts', 'goals/parts/rules.ts',
     ]],
     ['browser', 'apps/web/src/App.tsx', 'apps/web/src/main.tsx', [
-      'goals/index.tsx', 'components/GoalsWorkspace.tsx', 'components/Problems.tsx',
-      'components/GoalResults.tsx', 'components/GoalMetricsPanel.tsx', 'components/InvestigationView.tsx',
+      'goals/index.tsx', 'components/GoalsWorkspace.tsx',
+      'components/GoalMetricsPanel.tsx',
+      'goals/parts/index.ts', 'goals/parts/PartsPage.tsx',
     ]],
   ]) {
-    const hostInputs = await inputs(host, platform);
-    const entryInputs = await inputs(entry, platform);
-    assert.ok(entryInputs.includes(host), entry + ' must reuse ' + host);
+    const coreInputs = await inputs(host, platform);
+    const proInputs = await inputs(pro, platform);
+    assert.ok(proInputs.includes(host), pro + ' must reuse ' + host);
     for (const path of modules) {
       const file = host.slice(0, host.lastIndexOf('/') + 1) + path;
-      assert.ok(entryInputs.includes(file), 'Missing module ' + file);
-      assert.ok(!hostInputs.includes(file), 'Unexpected host dependency ' + file);
+      assert.ok(proInputs.includes(file), 'Missing Pro module ' + file);
+      assert.ok(!coreInputs.includes(file), 'Unexpected host dependency ' + file);
+    }
+    for (const proProto of [
+      'packages/protocol/src/pro.ts',
+      'packages/protocol/src/claims.ts',
+      'packages/protocol/src/goalParts.ts',
+      'packages/protocol/src/goalGraph.ts',
+      'packages/protocol/src/investigation.ts',
+    ]) {
+      assert.ok(proInputs.includes(proProto), 'Expected Pro protocol module ' + proProto + ' in ' + pro);
+      assert.ok(!coreInputs.includes(proProto), 'Unexpected Pro protocol leak ' + proProto + ' in ' + host);
     }
   }
 });
@@ -75,6 +88,7 @@ test('the server can boot without registering the Goals extension', async (t) =>
     if (!url) continue;
     const headers = { authorization: 'Bearer ' + readFileSync(join(home, '.rodeo/auth.token'), 'utf8').trim() };
     const snapshot = await (await fetch(url + '/api/snapshot', { headers })).json();
+    assert.equal(snapshot.machinePlatform, (process.platform === 'darwin' ? 'macOS' : process.platform) + ' ' + process.arch);
     assert.equal(snapshot.investigationsEnabled, false);
     assert.deepEqual(snapshot.goals, []);
     assert.equal(snapshot.problems, undefined);
@@ -87,6 +101,19 @@ test('the server can boot without registering the Goals extension', async (t) =>
       assert.equal(response.status, 404, path);
       assert.match((await response.json()).message, /not found/i);
     }
+    const jsonHeaders = { ...headers, 'content-type': 'application/json' };
+    const goalDraft = await fetch(url + '/api/definitions/draft', {
+      headers: jsonHeaders,
+      method: 'POST',
+      body: JSON.stringify({ kind: 'goal', projectId: snapshot.projects[0]?.id ?? 'rodeo', prompt: 'Add a goal' }),
+    });
+    assert.equal(goalDraft.status, 404);
+    const goalUpgrade = await fetch(url + '/api/upgrades/preview', {
+      headers: jsonHeaders,
+      method: 'POST',
+      body: JSON.stringify({ baseVersion: snapshot.systemVersion ?? 1, scope: { kind: 'goal', id: 'g1' }, prompt: 'Update goal' }),
+    });
+    assert.equal(goalUpgrade.status, 404);
     return;
   }
   assert.fail('Host exited before listening');

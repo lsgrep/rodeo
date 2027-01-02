@@ -1,0 +1,8 @@
+{"type":"attachment","attachment":{"type":"skill_listing","content":"Git help"}}
+{"type":"attachment","attachment":{"type":"instructions","files":[{"path":"CLAUDE.md","content":"Use git."}]}}
+{"type":"user","message":{"role":"user","content":"Test"}}
+{"type":"assistant","message":{"model":"model-b","id":"msg1","role":"assistant","content":[{"type":"tool_use","name":"Read","id":"read","input":{"file_path":"test.ts"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":13707,"cache_read_input_tokens":9446,"output_tokens":200}}}
+{"type":"assistant","message":{"model":"model-b","id":"msg1","role":"assistant","content":[{"type":"tool_use","name":"Bash","id":"bash","input":{"command":"npm test"}}],"usage":{"input_tokens":2,"cache_creation_input_tokens":13707,"cache_read_input_tokens":9446,"output_tokens":200}}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"read","content":"test contents"},{"type":"tool_result","tool_use_id":"bash","content":[{"type":"text","text":"PASS"}]}]}}
+{"type":"assistant","message":{"model":"model-b","id":"msg2","role":"assistant","content":[{"type":"text","text":"Done"}],"usage":{"input_tokens":2,"cache_creation_input_tokens":13707,"cache_read_input_tokens":9446,"output_tokens":200}}}
+{"type":"cost-state","modelUsage":{"model-b":{"inputTokens":44,"outputTokens":19487,"cacheReadInputTokens":1044153,"cacheCreationInputTokens":72049}}}

@@ -21,6 +21,7 @@ test('a launched prompt splits back into the request and its attachments', () =>
   const prompt = withImagePaths(pasted, ['/home/.rodeo/attachments/launch-AbC123/image-1.png', '/tmp/x.webp']);
   const parts = promptParts(prompt);
   assert.equal(parts.request, request);
+  assert.deepEqual(promptParts(prompt + launchPromptBlocks.codexToolingSuffix), parts);
   assert.deepEqual(
     parts.references.map((r) => [r.token, r.kind, r.title, r.context]),
     [
@@ -40,6 +41,8 @@ test('ordinary messages and look-alike text stay in the request', () => {
   for (const text of [
     'Plain request',
     'Talk about [Rodeo references] and [Pasted text 1] inline',
+    'Explain this' + launchPromptBlocks.codexToolingSuffix + '\n\nWhy is it here?',
+    'Use this rule\n\n[CLI Tooling Rule: Run tests locally.]',
     'Broken\n\n[Pasted text 1]\n```\nnever closed',
   ])
     assert.deepEqual(promptParts(text), { request: text, references: [], texts: [], images: [] });
@@ -105,4 +108,12 @@ test('a shortened pipeline preview keeps its exact identity and snapshot path in
   assert.equal(parts.references[0].truncated, true);
   assert.deepEqual(parts.references[0].inspect, inspect);
   assert.deepEqual(parts.references[0].details, record.details);
+});
+
+test('mixed media paths stay out of the displayed request', () => {
+  const files = ['/tmp/image-1.png', '/tmp/video-1.mov'];
+  const parts = promptParts(withPastedText('Compare', ['notes']) + '\n\n' + launchPromptBlocks.media + files.join('\n'));
+  assert.equal(parts.request, 'Compare');
+  assert.deepEqual(parts.texts, ['notes']);
+  assert.deepEqual(parts.images, files);
 });

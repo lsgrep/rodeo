@@ -1,18 +1,10 @@
-import { projectDefaults, projectIdForName } from '../services/projectRegistration.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  compileRsiBlueprint,
-  type Goal,
-  type LearnedRule,
-  type Playbook,
-  type Project,
-  type Routine,
-  type RsiBlueprint,
-  type RsiLoop,
-} from '@rodeo/protocol';
+import { projectDefaults, projectIdForName } from '../services/projectRegistration.js';
+import { githubSlug } from '../services/projectVcs.js';
+import type { LearnedRule, Project, Routine } from '@rodeo/protocol';
 
 const HOME = os.homedir();
 const USER_SEEDS_PATH =
@@ -20,9 +12,8 @@ const USER_SEEDS_PATH =
 
 export interface UserSeedsFile {
   workspaceRoots?: string[];
-  playbooks?: Playbook[];
-  rsiLoops?: RsiLoop[];
   learnedRules?: LearnedRule[];
+  routines?: Partial<Routine>[];
 }
 
 function expandHome(p: string): string {
@@ -49,8 +40,7 @@ export function detectGithubRemoteSlug(repoDir: string): string | undefined {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    const m = raw.match(/github\.com[:/]([^/\s]+\/[^/\s]+?)(?:\.git)?$/i);
-    return m ? m[1] : undefined;
+    return githubSlug(raw);
   } catch {
     return undefined;
   }
@@ -181,174 +171,18 @@ export function workspaceProject(directory: string): Project {
   };
 }
 
-/**
- * Converts an existing custom `RsiLoop` into a stateful v2 `Goal` + `Routine` pair
- * without losing any user-authored blueprint instructions.
- */
-export function convertRsiLoopToGoalAndRoutine(
-  loop: RsiLoop,
-  projectId: string
-): { goal: Goal; routine: Routine } {
+export function buildDefaultProjects(fallbackRepo: string): Project[] {
+  return [workspaceProject(fallbackRepo)];
+}
+
+// A new install starts without routines unless the owner's seed file lists some.
+export function buildDefaultRoutines([project]: Project[]): Routine[] {
   const now = new Date().toISOString();
-  const cleanTitle = loop.title.replace(/\s+RSI$/i, '').trim();
-  const lowerTitle = cleanTitle.toLowerCase();
-
-  let metricLabel = 'Primary Optimization Metric';
-  let baselineValue = 'Baseline';
-  let currentValue = 'Measuring';
-  let targetValue = 'Target';
-  let direction: 'higher' | 'lower' = 'higher';
-  let progressPct = 15;
-  let trendPoints = [15, 18];
-
-  if (lowerTitle.includes('turn reliability')) {
-    metricLabel = 'Failed + degraded turn rate';
-    baselineValue = '2.4%';
-    currentValue = '2.4%';
-    targetValue = '< 0.8%';
-    direction = 'lower';
-    progressPct = 12;
-    trendPoints = [24, 24];
-  } else if (lowerTitle.includes('useful-memory') || lowerTitle.includes('brain')) {
-    metricLabel = 'useful_memory_rate (BIP-0006 cited & non-dismissed)';
-    baselineValue = '50%';
-    currentValue = '50%';
-    targetValue = '68%';
-    direction = 'higher';
-    progressPct = 12;
-    trendPoints = [50, 50];
-  } else if (lowerTitle.includes('preference') || lowerTitle.includes('profile')) {
-    metricLabel = 'repeat_instruction_rate';
-    baselineValue = '4.5%';
-    currentValue = '4.5%';
-    targetValue = '< 1.5%';
-    direction = 'lower';
-    progressPct = 12;
-    trendPoints = [45, 45];
-  } else if (lowerTitle.includes('search demand') || lowerTitle.includes('content')) {
-    metricLabel = 'Non-brand Search Console clicks (28d)';
-    baselineValue = '1,140';
-    currentValue = '1,140';
-    targetValue = '2,500';
-    direction = 'higher';
-    progressPct = 12;
-    trendPoints = [1140, 1140];
-  } else if (lowerTitle.includes('wordsmith') || lowerTitle.includes('engagement')) {
-    metricLabel = 'Round completion rate (start → engaged)';
-    baselineValue = '62%';
-    currentValue = '62%';
-    targetValue = '74%';
-    direction = 'higher';
-    progressPct = 12;
-    trendPoints = [62, 62];
-  } else {
-    const firstBullet = loop.blueprint.objective
-      .split('\n')
-      .map((l) => l.trim())
-      .find((l) => l.startsWith('- Primary:'));
-    if (firstBullet) {
-      metricLabel = firstBullet.replace(/^- Primary:\s*/i, '').slice(0, 80);
-    }
-  }
-
-  const goalId = `goal-${loop.id.replace(/^rsi-/, '')}`;
-  const routineId = `rt-${loop.id.replace(/^rsi-/, '')}`;
-
-  // Clean any legacy glab references in promotionGate
-  const cleanedBlueprint: RsiBlueprint = {
-    ...loop.blueprint,
-    promotionGate: (loop.blueprint.promotionGate || '').replace(
-      /glab mr create --draft/g,
-      'gh pr create --draft'
-    ),
-  };
-
-  const goal: Goal = {
-    id: goalId,
-    projectId,
-    title: cleanTitle,
-    brief: (loop.blueprint.objective || loop.description).split('\n')[0].trim(),
-    metricLabel,
-    baselineValue,
-    currentValue,
-    targetValue,
-    direction,
-    progressPct,
-    trendPoints,
-    checklist: [
-      { id: 'c1', text: 'Measure baseline & log first Run metric', done: loop.runCount > 0 },
-      { id: 'c2', text: 'Verify worktree fitness gates & open Draft PR', done: false },
-      { id: 'c3', text: 'Grade cohort delta on subsequent cycle', done: false },
-    ],
-    links: [],
-    status: 'active',
-    routineId,
-    ledger: [],
-    createdAt: loop.createdAt || now,
-    updatedAt: now,
-  };
-
-  const routine: Routine = {
-    id: routineId,
-    projectId,
-    goalId,
-    title: `${cleanTitle} Cycle`,
-    description: loop.description || goal.brief,
-    triggerKind: 'manual',
-    catchUpOnWake: true,
-    shape: 'blueprint',
-    provider: loop.provider || 'claude',
-    workspaceMode: loop.workspaceMode || 'worktree',
-    gateMode: 'worktree_inbox',
-    promptTemplate: compileRsiBlueprint(
-      { title: cleanTitle, targetRepo: loop.targetRepo },
-      cleanedBlueprint
-    ),
-    blueprint: cleanedBlueprint,
-    targetRepo: loop.targetRepo,
-    enabled: true,
-    runCount: loop.runCount || 0,
-    lastRunAt: loop.lastRunAt,
-    lastStatus: loop.lastRunAt ? `Last run ${loop.lastRunAt}` : 'Ready (6-pillar blueprint)',
-    createdAt: loop.createdAt || now,
-    updatedAt: now,
-  };
-
-  return { goal, routine };
-}
-
-export function buildDefaultPlaybooks(fallbackRepo: string): Playbook[] {
-  const userSeeds = loadUserSeedsFile();
-  if (Array.isArray(userSeeds?.playbooks) && userSeeds.playbooks.length > 0) {
-    return userSeeds.playbooks.map((pb) => ({
-      ...pb,
-      defaultRepoPath: pb.defaultRepoPath || fallbackRepo,
-    }));
-  }
-  return [];
-}
-
-export function buildDefaultRsiLoops(fallbackRepo: string): RsiLoop[] {
-  const userSeeds = loadUserSeedsFile();
-  if (Array.isArray(userSeeds?.rsiLoops) && userSeeds.rsiLoops.length > 0) {
-    return userSeeds.rsiLoops.map((loop) => {
-      const targetRepo = loop.targetRepo || fallbackRepo;
-      const promptTemplate = loop.blueprint
-        ? compileRsiBlueprint({ title: loop.title, targetRepo }, loop.blueprint)
-        : loop.promptTemplate;
-      return { ...loop, targetRepo, promptTemplate };
-    });
-  }
-  return [];
+  return (loadUserSeedsFile()?.routines ?? []).map(routine => ({
+    projectId: project.id, targetRepo: project.primaryRepo, createdAt: now, updatedAt: now, ...routine,
+  }) as Routine);
 }
 
 export function buildDefaultLearnedRules(fallbackRepo: string): LearnedRule[] {
-  const userSeeds = loadUserSeedsFile();
-  if (Array.isArray(userSeeds?.learnedRules) && userSeeds.learnedRules.length > 0) {
-    return userSeeds.learnedRules.map((rule) => ({
-      ...rule,
-      targetRepo: rule.targetRepo || fallbackRepo,
-    }));
-  }
-  return [];
+  return (loadUserSeedsFile()?.learnedRules ?? []).map(rule => ({ ...rule, targetRepo: rule.targetRepo || fallbackRepo }));
 }

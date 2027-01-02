@@ -9,9 +9,10 @@ import { resolveCliBinary } from '../adapters/cliRunner.js';
 const exec = promisify(execFile);
 const timeout = 15000;
 const percent = z.number().finite().min(0).max(100);
+const amount = z.number().finite().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const label = z.string().min(1).max(120);
 const remaining = (used: number) => Math.round((100 - used) * 10) / 10;
-type Result = Pick<AgentQuota, 'groups' | 'notice'>;
+type Result = Omit<AgentQuota, 'provider' | 'checkedAt'>;
 
 function reset(value?: string | number | null) {
   if (!value) return undefined;
@@ -24,10 +25,24 @@ const codexWindow = z.object({
   windowDurationMins: z.number().nullish(),
   resetsAt: z.number().nullish(),
 });
+const codexCredits = z
+  .object({
+    balance: z
+      .union([amount, z.string().regex(/^\d+(\.\d+)?$/).transform(Number).pipe(amount)])
+      .nullish(),
+    hasCredits: z.boolean().optional(),
+    unlimited: z.boolean().optional(),
+  })
+  .transform((credits): AgentQuota['credits'] => {
+    if (credits.unlimited) return 'unlimited';
+    if (credits.balance != null) return { balance: credits.balance };
+    if (credits.hasCredits != null) return credits.hasCredits ? 'available' : 'none';
+  });
 const codexGroup = z.object({
   limitName: label.nullish(),
   primary: codexWindow.nullish(),
   secondary: codexWindow.nullish(),
+  credits: codexCredits.catch(undefined),
 });
 
 export function codexQuota(data: unknown): Result {
@@ -36,6 +51,7 @@ export function codexQuota(data: unknown): Result {
       ordinaryUsageAllowed: z.boolean().nullish(),
       rateLimits: codexGroup,
       rateLimitsByLimitId: z.record(codexGroup).nullish(),
+      rateLimitResetCredits: z.object({ availableCount: amount.int() }).optional().catch(undefined),
     })
     .parse(data);
   const buckets =
@@ -73,6 +89,13 @@ export function codexQuota(data: unknown): Result {
     .filter((g) => g.windows.length);
   return {
     groups,
+    // The single-bucket view and the model buckets can repeat the same balance.
+    credits:
+      result.rateLimits.credits ??
+      buckets.codex?.credits ??
+      Object.values(buckets).find((group) => group.credits)?.credits ??
+      'unavailable',
+    resetCredits: result.rateLimitResetCredits?.availableCount,
     notice: result.ordinaryUsageAllowed === false ? 'Included usage is blocked.' : undefined,
   };
 }
@@ -111,6 +134,70 @@ export function agyQuota(data: unknown): Result {
   };
 }
 
+export async function readAgyQuota(bin: string): Promise<Result> {
+  const options = { signal: AbortSignal.timeout(timeout), cwd: tmpdir(), maxBuffer: 1024 * 1024 };
+  const { stdout } = await exec(bin, ['usage', '--json'], options);
+  const quota = agyQuota(JSON.parse(stdout));
+  // Only after "agy usage" succeeds (1.5.22+). These versions handle /credits
+  // as a read-only command in print mode, without starting a model turn.
+  try {
+    const response = await exec(bin, ['-p', '/credits', '--output-format', 'json'], options);
+    const { command } = z
+      .object({
+        status: z.literal('SUCCESS').optional(),
+        command: z.object({
+          name: z.literal('credits'),
+          data: z.object({ remaining_credits: amount }),
+        }),
+      })
+      .parse(JSON.parse(response.stdout));
+    quota.credits = { balance: command.data.remaining_credits };
+  } catch {
+    quota.credits = 'unavailable';
+  }
+  return quota;
+}
+
+const currencyCode = z.string().regex(/^[A-Z]{3}$/);
+const exponent = z.number().int().min(0).max(6);
+
+function claudeCredits(limits?: Record<string, unknown> | null) {
+  const result: Pick<Result, 'credits' | 'extraUsage'> = { credits: 'unavailable' };
+  const spend = z
+    .object({ balance: z.object({ amount_minor: amount, currency: currencyCode, exponent }) })
+    .safeParse(limits?.spend);
+  if (spend.success) {
+    const { amount_minor, currency, exponent } = spend.data.balance;
+    result.credits = { balance: amount_minor / 10 ** exponent, currency };
+  }
+
+  // The extra-usage cap is a spending limit, independent of any purchased balance.
+  const extra = z
+    .object({
+      is_enabled: z.boolean(),
+      used_credits: amount.nullish(),
+      monthly_limit: amount.nullish(),
+      currency: currencyCode.nullish(),
+      decimal_places: exponent.nullish(),
+    })
+    .safeParse(limits?.extra_usage);
+  if (!extra.success) return result;
+  const { is_enabled, used_credits, monthly_limit, decimal_places } = extra.data;
+  if (!is_enabled) result.extraUsage = 'disabled';
+  else if (used_credits != null) {
+    const currency = extra.data.currency ?? 'USD';
+    const digits = decimal_places ??
+      new Intl.NumberFormat('en', { style: 'currency', currency }).resolvedOptions().maximumFractionDigits;
+    const unit = 10 ** (digits ?? 2);
+    result.extraUsage = {
+      used: used_credits / unit,
+      limit: monthly_limit == null ? undefined : monthly_limit / unit,
+      currency,
+    };
+  }
+  return result;
+}
+
 export function claudeQuota(data: unknown): Result {
   const result = z.object({ rate_limits: z.record(z.unknown()).nullish() }).parse(data);
   const labels: Record<string, string> = {
@@ -135,9 +222,15 @@ export function claudeQuota(data: unknown): Result {
     if (used != null)
       windows.push({ label: name, remainingPercent: remaining(used), resetsAt: reset(resets_at) });
   }
-  return windows.length
-    ? { groups: [{ name: 'Claude', windows }] }
-    : { groups: [], notice: 'No limits reported. Check /usage in Claude Code.' };
+  const { credits, extraUsage } = claudeCredits(result.rate_limits);
+  return {
+    credits,
+    extraUsage,
+    groups: windows.length ? [{ name: 'Claude', windows }] : [],
+    notice: !windows.length && credits === 'unavailable' && !extraUsage
+      ? 'No limits reported. Check /usage in Claude Code.'
+      : undefined,
+  };
 }
 
 // These requests read account usage only. Never start a model turn or return raw account data.
@@ -224,14 +317,7 @@ function controlRequest(bin: string, provider: 'claude' | 'codex') {
 async function read(provider: ProviderId): Promise<Result> {
   const bin = resolveCliBinary(provider);
   if (!bin) return { groups: [], notice: 'CLI not installed.' };
-  if (provider === 'agy') {
-    const { stdout } = await exec(bin, ['usage', '--json'], {
-      timeout,
-      cwd: tmpdir(),
-      maxBuffer: 1024 * 1024,
-    });
-    return agyQuota(JSON.parse(stdout));
-  }
+  if (provider === 'agy') return readAgyQuota(bin);
   const data = await controlRequest(bin, provider);
   return provider === 'codex' ? codexQuota(data) : claudeQuota(data);
 }

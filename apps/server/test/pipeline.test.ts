@@ -233,7 +233,9 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
   }
 
   // 3. Complex cross-stack request -> Architect proposes Dynamic Pipeline at Approval Gate (`draft`) + Inbox item!
+  const githubIssue = { id: 'github-I_42', reference: 'acme/web#42' };
   const gated = await orchestrator.intakeRequest({
+    githubIssue,
     objective:
       'Build end-to-end webhook retry queues across backend server routes, database schema, protocol types, and frontend React UI with tests',
     repoPath: repoDir,
@@ -241,11 +243,13 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
   assert.equal(gated.route, 'pipeline');
   if (gated.route !== 'pipeline') throw new Error('Expected pipeline');
   assert.equal(gated.pipeline.status, 'draft');
+  assert.deepEqual(db.getPipeline(gated.pipeline.id)?.githubIssue, githubIssue);
   assert.equal(gated.pipeline.plannerSource, 'ai');
   assert.equal(gated.pipeline.baseCommit, undefined); // Zero worktrees cloned before approval!
 
   const openInbox = db.listOpenInbox();
   assert.ok(openInbox.some((i) => i.sessionId === gated.pipeline.id && i.kind === 'plan_approval'));
+  assert.ok(openInbox.find(i => i.sessionId === gated.pipeline.id)?.summary.includes(githubIssue.reference));
 
   // 4. Test 1-click "Switch to Solo" escape hatch on a second draft pipeline
   const secondDraft = await orchestrator.intakeRequest({
@@ -270,11 +274,22 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
   // 5. Approve & execute `gated.pipeline`:
   //    - Resolves Inbox Approval Gate item
   //    - Runs Stage 1 (Discovery) -> Dynamically expands Stage 2 into 2 parallel worktree tasks -> pauses for approval!
+  const activity: string[] = [];
+  orchestrator.onPipelineRunning = (id, pipeline) => {
+    assert.equal(id, gated.pipeline.id);
+    const stage = pipeline?.stages.find(s => s.id === pipeline.activeStageId);
+    activity.push(stage ? stage.tasks.map(t => t.status).join(',') : 'ended');
+  };
+  let settled = 0;
+  orchestrator.onPipelineSettled = () => settled++;
   const afterDiscovery = await orchestrator.execute(gated.pipeline.id);
+  assert.ok(activity.includes('running'));
+  assert.equal(activity.at(-1), 'ended');
   assert.ok(
     !db.listOpenInbox().some((i) => i.sessionId === gated.pipeline.id)
   );
   assert.equal(afterDiscovery.status, 'paused_at_gate');
+  assert.equal(settled, 1);
   assert.equal(afterDiscovery.stages[1].tasks.length, 2);
   assert.match(afterDiscovery.stages[1].dynamicAdaptationNote || '', /Split Stage 2/);
 
@@ -283,6 +298,9 @@ test('Unified intake uses semantic AI judgment (any language, no regex false pos
     approveGateForStageId: afterDiscovery.stages[1].id,
   });
   assert.equal(completed.status, 'completed');
+  assert.equal(settled, 2);
+  assert.ok(activity.includes('completed,completed'));
+  assert.equal(activity.at(-1), 'ended');
   const srvTask = completed.stages[1].tasks[0];
   const webTask = completed.stages[1].tasks[1];
   assert.equal(srvTask.status, 'completed');
@@ -324,6 +342,7 @@ test('A late task or planner response cannot revive a deleted pipeline or overri
           return { exitCode: 0, text };
         },
       });
+      orchestrator.onPipelineSettled = () => assert.fail('The owner stopped it and needs no notice');
       const { pipeline, run } = orchestrator.createDraft({
         objective: 'Inspect the modules',
         repoPath: repoDir,
@@ -536,7 +555,10 @@ test('Compare & Judge Pipeline: topology iteration & undo -> isolated concurrent
     payload: { taskId: synthTask.id, cleanupUnselectedWorktrees: true },
   });
   assert.equal(promoteRes.statusCode, 200);
-  assert.equal(fs.existsSync(loserWt), false);
+  // Promotion must keep uncommitted contenders, while the failed, untouched
+  // contender is safe to remove.
+  assert.match(fs.readFileSync(join(loserWt, 'solver.ts'), 'utf8'), /Claude Contender/);
+  assert.equal(fs.existsSync(agyTask.worktreePath!), false);
   assert.equal(fs.existsSync(synthTask.worktreePath!), true);
 });
 
@@ -769,6 +791,8 @@ test('Auto-repair preserves primary deliverable, upstream Release Audit parses r
   });
 
   const app = Fastify();
+  const { registerFileRoutes } = await import('../src/services/fileSnapshots.js');
+  registerFileRoutes(app, db);
   registerPipelineRoutes(app, db, orchestrator);
 
   t.after(async () => {
@@ -827,4 +851,173 @@ test('Auto-repair preserves primary deliverable, upstream Release Audit parses r
     url: `/api/pipelines/${result.id}/tasks/${serverTask.id}/file?path=../../outside.txt`,
   });
   assert.equal(traversalBlock.statusCode, 400);
+
+  // The completed task saved its own deliverable, even if another task
+  // produced a different file with the same name.
+  const files = (task: string) => `/api/pipelines/${result.id}/tasks/${task}/files`;
+  const resolved = await app.inject({ method: 'POST', url: files(serverTask.id) + '/resolve',
+    payload: { path: 'apps/server/monetization.md' } });
+  const preview = '/' + resolved.json().id + '/preview';
+  const live = (await app.inject({ url: files(serverTask.id) + preview })).json();
+  assert.equal(live.snapshots.length, 1);
+  assert.equal((await app.inject({ url: files(auditTask.id) + preview })).statusCode, 404);
+  await rm(serverTask.worktreePath!, { recursive: true, force: true });
+  const saved = (await app.inject({ url: files(serverTask.id) + preview })).json();
+  assert.equal(saved.snapshot, live.snapshots[0].id);
+  assert.equal(saved.content, '# Guided $200 Pilot\n');
+  db.deletePipeline(result.id);
+  assert.equal(db.db.prepare('SELECT id FROM file_snapshots WHERE id=?').get(saved.snapshot), undefined);
+});
+
+test('Pipeline promotion rules reject failed/unknown/missing required checks, failed tasks, and scope violations, and Audit Judge prose FAIL blocks auto-promotion', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'rodeo-pipe-promo-'));
+  const dataDir = join(root, 'data');
+  const repoDir = join(root, 'repo');
+  initGitRepo(repoDir);
+
+  process.env.HOME = dataDir;
+  process.env.RODEO_DATA_DIR = dataDir;
+  process.env.RODEO_SEEDS_PATH = join(dataDir, 'seeds.json');
+
+  const { RodeoDb } = await import('../src/db/database.js');
+  const { GitService } = await import('../src/git/gitService.js');
+  const { PipelineOrchestrator } = await import('../src/orchestrator/pipelineOrchestrator.js');
+  const { registerPipelineRoutes } = await import('../src/pipelineRoutes.js');
+
+  const db = new RodeoDb(repoDir);
+  const git = new GitService();
+  const orchestrator = new PipelineOrchestrator(db, git, () => {});
+  const app = Fastify();
+  registerPipelineRoutes(app, db, orchestrator);
+
+  t.after(async () => {
+    await app.close();
+    db.db.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  // 1. Audit Judge prose "Verdict: FAIL" with failed heading must parse as `request_changes` (never default to `approve`)!
+  const proseFailJudgment = orchestrator.parseJudgeOutput(
+    [
+      '## Audit Summary',
+      'Verdict: FAIL — candidate drops integration coverage.',
+      '### 1. Test Integrity — fail',
+      '- **Restore integration suite** before merging.',
+    ].join('\n\n'),
+    'codex',
+    {},
+    [{ id: 't1', label: 'Builder', provider: 'claude', instruction: 'Fix', status: 'completed' }],
+    1
+  );
+  assert.equal(proseFailJudgment.verdict, 'request_changes');
+  assert.equal(proseFailJudgment.recommendation.action, 'request_changes');
+
+  // 2. All 6 promotion cases from rodeo-product-backlog.md: ONLY the passing control candidate qualifies!
+  const now = new Date().toISOString();
+  const wtDir = join(root, 'wt-stub');
+  fs.mkdirSync(wtDir, { recursive: true });
+  db.upsertPipeline({
+    id: 'pipe-promo-6',
+    projectId: db.listProjects()[0].id,
+    title: '6-Case Promotion Gate',
+    objective: 'Enforce promotion rules',
+    repoPath: repoDir,
+    baseBranch: 'main',
+    pattern: 'compare',
+    status: 'awaiting_pick',
+    criteria: ['Passes test'],
+    checkCommands: ['npm test'],
+    stages: [
+      {
+        id: 's1',
+        title: 'Contenders',
+        kind: 'work',
+        workspacePolicy: 'isolated_worktrees',
+        visibility: 'blinded',
+        gate: 'auto',
+        tasks: [
+          {
+            id: 'c-pass',
+            label: 'Passing Control',
+            provider: 'claude',
+            instruction: 'Fix',
+            status: 'completed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-pass',
+            checks: [{ command: 'npm test', status: 'pass', exitCode: 0, outputSnippet: 'ok' }],
+          },
+          {
+            id: 'c-fail-chk',
+            label: 'Failed Check',
+            provider: 'codex',
+            instruction: 'Fix',
+            status: 'completed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-fail-chk',
+            checks: [{ command: 'npm test', status: 'fail', exitCode: 1, outputSnippet: 'ERR' }],
+          },
+          {
+            id: 'c-unknown-chk',
+            label: 'Unknown Check',
+            provider: 'agy',
+            instruction: 'Fix',
+            status: 'completed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-unknown-chk',
+            checks: [{ command: 'npm test', status: 'skipped' as never, exitCode: null, outputSnippet: 'skipped' }],
+          },
+          {
+            id: 'c-missing-chk',
+            label: 'Missing Check',
+            provider: 'claude',
+            instruction: 'Fix',
+            status: 'completed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-missing-chk',
+            checks: [],
+          },
+          {
+            id: 'c-failed-task',
+            label: 'Failed Task',
+            provider: 'codex',
+            instruction: 'Fix',
+            status: 'failed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-failed-task',
+            checks: [{ command: 'npm test', status: 'pass', exitCode: 0, outputSnippet: 'ok' }],
+          },
+          {
+            id: 'c-out-of-scope',
+            label: 'Out-of-Scope Edit',
+            provider: 'agy',
+            instruction: 'Fix',
+            status: 'completed',
+            worktreePath: wtDir,
+            branchName: 'rodeo/c-scope',
+            checks: [{ command: 'npm test', status: 'pass', exitCode: 0, outputSnippet: 'ok' }],
+            scopeViolations: ['README.md'],
+          },
+        ],
+      },
+    ],
+    createdAt: now,
+    updatedAt: now,
+  } as never);
+
+  for (const invalidId of ['c-fail-chk', 'c-unknown-chk', 'c-missing-chk', 'c-failed-task', 'c-out-of-scope']) {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/pipelines/pipe-promo-6/promote',
+      payload: { taskId: invalidId, cleanupUnselectedWorktrees: false },
+    });
+    assert.equal(res.statusCode, 400, `must reject invalid promotion candidate ${invalidId}`);
+  }
+
+  const okRes = await app.inject({
+    method: 'POST',
+    url: '/api/pipelines/pipe-promo-6/promote',
+    payload: { taskId: 'c-pass', cleanupUnselectedWorktrees: false },
+  });
+  assert.equal(okRes.statusCode, 200, 'promoted passing control candidate');
+  assert.equal(okRes.json().pipeline.promotedTaskId, 'c-pass');
 });

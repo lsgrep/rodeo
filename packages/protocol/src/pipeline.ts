@@ -1,4 +1,7 @@
-import type { AgentOptions, ProviderId } from './index.js';
+import { agentName } from './agents.js';
+import type { AgentOptions, RoutineGateMode, RunProvider, TicketLink, WorktreeSetup } from './index.js';
+
+export const maxPipelineStages = 12;
 
 export type PipelinePattern = 'dynamic' | 'compare' | 'split_integrate' | 'sequential' | 'custom';
 export type StageWorkspacePolicy =
@@ -9,7 +12,7 @@ export type StageWorkspacePolicy =
 export type StageVisibilityPolicy = 'blinded' | 'upstream' | 'blinded_anonymized';
 export type StageGateMode = 'auto' | 'pause_before' | 'pause_after';
 export type PipelineStageKind = 'work' | 'verify' | 'judge' | 'integrate' | 'synthesize';
-export type PipelineTaskProvider = ProviderId | 'deferred';
+export type PipelineTaskProvider = RunProvider | 'deferred';
 
 export type PipelineStatus =
   | 'draft'
@@ -67,7 +70,7 @@ export type PipelineRecommendation =
   | { action: 'request_changes'; taskId?: string; requiredChanges: string[] };
 
 export interface PipelineJudgment {
-  judgeProvider: ProviderId;
+  judgeProvider: RunProvider;
   mode?: 'comparison' | 'audit';
   verdict?: 'approve' | 'request_changes' | 'promote' | 'synthesize' | 'tie';
   headline?: string;
@@ -92,6 +95,7 @@ export interface PipelineTask {
   repairNote?: string;
   sessionId?: string;
   worktreePath?: string;
+  worktreeSetup?: WorktreeSetup;
   branchName?: string;
   baseCommitOverride?: string;
   diffStat?: string;
@@ -152,6 +156,11 @@ export interface Pipeline {
   goalId?: string;
   problemId?: string;
   approvalInboxId?: string;
+  /** Captured at dispatch so edits to a routine cannot change a running pipeline's review. */
+  routineGateMode?: RoutineGateMode;
+  ticket?: TicketLink;
+  // Only a GitHub Work on it launch authorizes assignment at approval.
+  githubIssue?: { id: string; reference: string };
   title: string;
   objective: string;
   criteria: string[];
@@ -201,13 +210,7 @@ export interface IntakeRouteSuggestion {
   };
 }
 
-const PROVIDER_DISPLAY: Record<ProviderId, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  agy: 'Antigravity',
-};
-
-const ALL_PROVIDERS: ProviderId[] = ['claude', 'codex', 'agy'];
+const ALL_PROVIDERS: RunProvider[] = ['claude', 'codex', 'agy'];
 
 export function defaultCriteriaForObjective(
   _objective: string,
@@ -235,11 +238,10 @@ export function buildPipelinePreset(params: {
   objective: string;
   repoModules?: string[];
   criteria?: string[];
-  contenders?: ProviderId[];
+  contenders?: RunProvider[];
   workspacePolicy?: 'readonly' | 'isolated_worktrees';
   judgeProvider?: PipelineTaskProvider;
   wantsDynamicDiscoveryFirst?: boolean;
-  wantsDirectSynthesis?: boolean;
 }): { strategySummary: string; criteria: string[]; stages: PipelineStage[] } {
   const pfx = params.idPrefix || 'stg';
   const wsPolicy = params.workspacePolicy ?? 'isolated_worktrees';
@@ -297,7 +299,7 @@ export function buildPipelinePreset(params: {
                     const prov = ALL_PROVIDERS[idx % ALL_PROVIDERS.length];
                     return {
                       id: `${s2}-t${idx + 1}`,
-                      label: `${mod} (${PROVIDER_DISPLAY[prov]})`,
+                      label: `${mod} (${agentName(prov)})`,
                       provider: prov,
                       allowedPaths: [`${mod}/**`],
                       instruction: `Implement the changes inside \`${mod}/**\` following Stage 1's interface contract and verify locally.`,
@@ -354,7 +356,7 @@ export function buildPipelinePreset(params: {
     const workTasks: PipelineTask[] =
       modules.length >= 2
         ? modules.slice(0, 3).map((mod, idx) => {
-            const prov = (['codex', 'claude', 'agy'] as ProviderId[])[idx % 3];
+            const prov = (['codex', 'claude', 'agy'] as RunProvider[])[idx % 3];
             return {
               id: `${stage1Id}-t${idx + 1}`,
               label: `${mod} Workstream`,
@@ -533,72 +535,17 @@ export function buildPipelinePreset(params: {
     };
   }
 
-  // 'compare': N independent agents solving the same problem + blinded Judge (or direct Synthesizer)
+  // 'compare': N independent agents solving the same problem + blinded Judge
   const contenders =
     params.contenders && params.contenders.length >= 2 ? params.contenders : [...ALL_PROVIDERS];
   const judge = params.judgeProvider ?? 'deferred';
   const stage1Id = `${pfx}-s1`;
   const stage2Id = `${pfx}-s2`;
 
-  if (params.wantsDirectSynthesis) {
-    const synthProv: ProviderId = contenders.includes('claude') ? 'claude' : contenders[0];
-    return {
-      strategySummary: `${contenders.length}-Agent Blinded Exploration → Unified Synthesis`,
-      criteria,
-      stages: [
-        {
-          id: stage1Id,
-          title:
-            wsPolicy === 'readonly'
-              ? '1. Independent Exploration (Read-Only, Blinded)'
-              : '1. Independent Prototype Solutions (Isolated Worktrees)',
-          kind: 'work',
-          workspacePolicy: wsPolicy,
-          visibility: 'blinded',
-          gate: 'auto',
-          continueRule: 'min_two_settled',
-          autoRepairOnCheckFail: wsPolicy !== 'readonly',
-          status: 'pending',
-          tasks: contenders.map((prov, idx) => ({
-            id: `${stage1Id}-t${idx + 1}`,
-            label: `${PROVIDER_DISPLAY[prov]} Approach`,
-            provider: prov,
-            instruction:
-              wsPolicy === 'readonly'
-                ? 'Independently analyze the problem and propose a complete technical design, mechanisms, tradeoffs, and verification strategy without modifying files.'
-                : 'Independently solve the objective in your isolated worktree, verify changes, and summarize your core mechanism and tradeoffs.',
-            status: 'draft' as const,
-          })),
-        },
-        {
-          id: stage2Id,
-          title: '2. Synthesize Best-of-Breed Solution',
-          kind: 'synthesize',
-          workspacePolicy: wsPolicy === 'readonly' ? 'readonly' : 'integration_worktree',
-          visibility: 'upstream',
-          gate: 'pause_before',
-          continueRule: 'all_succeeded',
-          autoRepairOnCheckFail: wsPolicy !== 'readonly',
-          status: 'pending',
-          tasks: [
-            {
-              id: `${stage2Id}-t1`,
-              label: `${PROVIDER_DISPLAY[synthProv]} Synthesizer`,
-              provider: synthProv,
-              instruction:
-                'Combine the strongest ideas, edge-case protections, and design choices from the independent Stage 1 approaches into one cohesive deliverable.',
-              status: 'draft',
-            },
-          ],
-        },
-      ],
-    };
-  }
-
   return {
     strategySummary: `${contenders.length} Independent ${
       wsPolicy === 'readonly' ? 'Approaches' : 'Worktree Solutions'
-    } → ${judge === 'deferred' ? 'Pick Judge / Winner' : `Blinded ${PROVIDER_DISPLAY[judge]} Judge`}`,
+    } → ${judge === 'deferred' ? 'Pick Judge / Winner' : `Blinded ${agentName(judge)} Judge`}`,
     criteria,
     stages: [
       {
@@ -616,7 +563,7 @@ export function buildPipelinePreset(params: {
         status: 'pending',
         tasks: contenders.map((prov, idx) => ({
           id: `${stage1Id}-t${idx + 1}`,
-          label: `${PROVIDER_DISPLAY[prov]} Contender`,
+          label: `${agentName(prov)} Contender`,
           provider: prov,
           instruction:
             wsPolicy === 'readonly'
@@ -637,7 +584,7 @@ export function buildPipelinePreset(params: {
         tasks: [
           {
             id: `${stage2Id}-t1`,
-            label: judge === 'deferred' ? 'Judge (Choose After Stage 1)' : `${PROVIDER_DISPLAY[judge]} Judge`,
+            label: judge === 'deferred' ? 'Judge (Choose After Stage 1)' : `${agentName(judge)} Judge`,
             provider: judge,
             instruction:
               'Compare the anonymized candidate solutions side-by-side against the acceptance criteria and verification evidence. Explain how each approach differs, rank them fairly, and recommend either promoting a clear winner or synthesizing the strongest parts.',

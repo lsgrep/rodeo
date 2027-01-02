@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -50,6 +50,19 @@ test('selected Codex thread tracks WAL changes even with a frozen thread clock a
   append.run('userMessage', JSON.stringify({ content: [{ text: 'Check' }] }), time, 1, 1);
   append.run('agentMessage', JSON.stringify({ text: 'Checking', phase: 'commentary' }), time + 1, 2, 2);
   assert.equal(read().at(-1)?.text, 'Checking');
+  await t.test('a selected live thread can read context before the batch scanner attaches its rollout', async () => {
+    const { buildSoloTelemetry } = await import('../src/discovery/liveSessionTelemetry.js');
+    const state = new DatabaseSync(join(home, '.codex/state_5.sqlite'));
+    const rollout = join(home, 'rollout.jsonl');
+    writeFileSync(rollout, JSON.stringify({ type: 'event_msg', payload: { type: 'token_count',
+      info: { last_token_usage: { total_tokens: 37 }, model_context_window: 100 } } }));
+    state.exec('CREATE TABLE threads(id TEXT, rollout_path TEXT)');
+    state.prepare('INSERT INTO threads VALUES(?,?)').run('native', rollout);
+    state.close();
+    const telemetry = buildSoloTelemetry({ solo, totalTurns: 2, loadedTurns: 2,
+      hasRodeoPty: false, isRunningHeadless: true, liveClaudeMap: new Map() });
+    assert.equal(telemetry.contextWindow?.remainingTokens, 63);
+  });
   assert.equal(db.getSolo('s')?.status, 'idle');
   append.run('commandExecution', JSON.stringify({ command: 'wait' }), time + 2, 3, 3);
   assert.equal(read().at(-1)?.text, '$ wait');
@@ -57,12 +70,31 @@ test('selected Codex thread tracks WAL changes even with a frozen thread clock a
     `UPDATE thread_items SET updated_at_ordinal=4,item_json='{"command":"wait","aggregatedOutput":"success"}' WHERE rollout_ordinal=3`
   );
   assert.match(read().at(-1)!.text, /success/);
+  append.run('commandExecution', JSON.stringify({ command: 'false', exitCode: 1, aggregatedOutput: 'nope' }), time + 3, 4, 5);
+  assert.equal(read().at(-1)?.text, '$ false\nExit code 1\nnope');
+  append.run(
+    'fileChange',
+    JSON.stringify({ changes: [{ path: '/repo/a.ts', kind: { type: 'update' }, diff: '@@ -1 +1 @@\n-a\n+b' }] }),
+    time + 4,
+    5,
+    6
+  );
+  assert.match(read().at(-1)!.text, /^fileChange \{"changes":\[/);
+  append.run('reasoning', JSON.stringify({ summary: ['Weighing options'], content: [] }), time + 5, 6, 7);
+  assert.equal(read().at(-1)?.text, '✻ Thinking: Weighing options');
+  append.run('webSearch', JSON.stringify({ query: 'codex schema' }), time + 6, 7, 8);
+  assert.equal(read().at(-1)?.text, 'web_search {"query":"codex schema"}');
+  append.run('mcpToolCall', JSON.stringify({ server: 'github', tool: 'get_pr', arguments: { id: 1 }, error: '403' }), time + 7, 8, 9);
+  assert.equal(read().at(-2)?.text, 'mcp__github__get_pr {"id":1}');
+  assert.equal(read().at(-1)?.text, 'error: 403');
+  append.run('contextCompaction', JSON.stringify({ id: 'c1' }), time + 8, 9, 10);
+  assert.equal(read().at(-1)?.text, 'System: Context compacted');
   append.run(
     'agentMessage',
     JSON.stringify({ text: 'Both passed', phase: 'final_answer' }),
     time + 500000,
-    5,
-    5
+    10,
+    11
   );
   assert.equal(read().at(-1)?.text, 'Both passed');
   db.upsertSolo({ ...solo, id: 'disc-codex-native', origin: 'discovered' });
@@ -105,6 +137,17 @@ test('an older Web turn stays visible during index lag without duplicating nativ
     messages: [user, msg('codex', 'Checking\nDone')],
   } as SoloSession;
   const rows = [user, msg('codex', 'Checking')];
+  const placeholder = { ...msg('codex', '…'), id: 'stream-id' };
+  const pending = { ...solo, messages: [user, placeholder] };
+  const nativePrompt = { ...user, id: 'native-id' };
+  assert.deepEqual(sessionMessages([nativePrompt], pending, true), [nativePrompt, placeholder]);
+  assert.deepEqual(sessionMessages([nativePrompt], pending, false), [nativePrompt]);
+  assert.deepEqual(sessionMessages(rows, pending, true), rows);
+  const next = { ...msg('user', 'Follow up'), createdAt: '2020-01-01T00:00:00.500Z' };
+  const queued = { ...solo, messages: [...rows, next, placeholder] };
+  assert.deepEqual(sessionMessages(rows, queued, true), [...rows, next, placeholder]);
+  const caughtUp = [...rows, { ...next, id: 'next-native-id' }];
+  assert.deepEqual(sessionMessages(caughtUp, queued, true), [...caughtUp, placeholder]);
   assert.deepEqual(
     sessionMessages(rows, solo, true).map((m) => m.text),
     ['Check', 'Checking', 'Done']
